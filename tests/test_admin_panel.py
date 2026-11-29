@@ -157,6 +157,35 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('🔄 手动同步')
         self.assertIn(self.session.prompt_id, self.messages)
 
+    async def test_channel_input_buttons_cancel_and_reject_late_replies(self):
+        self.bot.channel_pairs = {SOURCE: (TARGET, True, 0)}
+        pair_menu = ('📡 监听频道', '🔀 频道配对')
+        paths = [
+            ('🎯 目标频道', '✏️ 更换目标'),
+            ('📡 监听频道', '➕ 添加'),
+            (*pair_menu, '➕ 新增配对'),
+            (*pair_menu, f'{SOURCE} → {TARGET} · 启用', '✏️ 更改目标'),
+        ]
+        for path in paths:
+            with self.subTest(input=path[-1]):
+                for label in path:
+                    await self.click(label)
+                controls, prompt = self.session.sync_controls_mid, self.session.prompt_id
+                self.assertEqual(list(self.messages)[-2:], [controls, prompt])
+                self.assertIsInstance(self.messages[prompt].buttons, types.ReplyKeyboardForceReply)
+                await self.click('⬅️ 取消并返回')
+                self.assertNotIn(controls, self.messages)
+                self.assertNotIn(prompt, self.messages)
+                self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
+                for mid in (controls, prompt):
+                    old = await self.text(f'https://t.me/c/{SOURCE}/42', reply=mid)
+                    self.assertIn('已失效', old.respond.await_args.args[0])
+        self.assertEqual(self.bot.target_chat_id, TARGET)
+        self.assertEqual(self.bot.monitor_chat_ids, [SOURCE])
+        self.assertEqual(self.bot.channel_pairs, {SOURCE: (TARGET, True, 0)})
+        self.assertTrue(self.bot.task_queue.queue.empty())
+        self.bot.do_forward.assert_not_awaited()
+
     async def test_replayed_cancel_after_restart_never_reports_missing_prompt(self):
         await self.click('🔄 手动同步')
         prompt = self.session.prompt_id

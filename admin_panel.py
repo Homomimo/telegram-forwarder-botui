@@ -42,6 +42,12 @@ QUESTIONS = {
     'pair-edit': '请回复新的目标频道 ID、@用户名或 t.me 链接。',
     'file-download': '请回复要下载的 Telegram 帖子链接，例如 https://t.me/c/1234567890/42。',
 }
+CHANNEL_INPUT_TITLES = {
+    'target': '🎯 更换目标频道',
+    'add': '📡 添加监听频道',
+    'pair-add': '🔀 新增频道配对',
+    'pair-edit': '🔀 更改配对目标',
+}
 DANGERS = {
     'reviewclear': (('/queue', 'done', 'all'), '从列表移除全部待核对记录。不会删除频道消息，也不会重新发送。'),
     'logclear': (('/flog', 'clear'), '清空全部本地转发记录。不会删除频道消息或同步映射。'),
@@ -676,12 +682,10 @@ class AdminPanel:
             text += f'\n当前目标：{self.bot.channel_label(s.guard)}'
             await self._prompt_with_cancel(s, text, f'📦 批量转发 · {step}\n\n输入 5 分钟内有效。', reply_to=reply_to)
             return
-        text += '\n5 分钟内有效；回复「取消」可退出。'
-        prompt = await self.bot.client.send_message(s.owner, text, buttons=Button.force_reply(single_use=True),
-                                                    link_preview=False, reply_to=reply_to)
-        await self._activate(s, prompt.id, 'prompt')
-        s.prompt = prompt
-        self._arm_wait(s)
+        await self._prompt_with_cancel(
+            s, text, f'{CHANNEL_INPUT_TITLES[stage]}\n\n输入 5 分钟内有效。',
+            reply_to=reply_to,
+        )
 
     async def _prompt_with_cancel(self, s, text, description, *, reply_to=None, actions=()):
         client = self.bot.client
