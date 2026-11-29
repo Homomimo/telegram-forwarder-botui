@@ -1,0 +1,3882 @@
+﻿import os
+import re
+import json
+import logging
+import math
+from logging.handlers import RotatingFileHandler
+import asyncio
+import time
+import sys
+from collections import deque
+from itertools import islice
+from contextlib import closing
+from pathlib import Path
+from textwrap import wrap
+from urllib.parse import parse_qsl
+import tempfile
+import secrets
+import signal
+import socket
+import sqlite3
+import threading
+from pyrogram import __version__ as KURIGRAM_VERSION, errors, utils
+from pyrogram.raw import functions, types
+from typing import Awaitable, Callable, Optional
+from dataclasses import dataclass, replace
+from enum import Enum
+from functools import partial
+
+from forward_records import Delivery, UNKNOWN, FAILED, MANUAL_TDL_ROUTE, counts as delivery_counts, post_url
+from channel_input import MAX_CHANNEL_ID, numeric_channel, parse_reference
+import manual_forward
+import relay_delivery
+import accounts
+from admin_panel import AdminPanel, Session as PanelSession
+from file_staging import size_label, tdl_transfer_bytes
+from queue_view import queue_excerpt, render_queue_status
+from task_journal import TaskJournal
+from telegram_client import EventKind, FLOOD_WAIT, SERVER_ERRORS, MessageEvent, RelayClient, input_media
+from monitor_clone import AlbumNotReady, read_members, media_key, source_posts, upload_batch, uploaded_media_key, publish_request, receipt_pairs
+
+# ─────────────────────────── Logging ───────────────────────────
+logger = logging.getLogger(__name__)
+
+
+def configure_logging() -> None:
+    handlers = [logging.StreamHandler()]
+    try:
+        handlers.append(RotatingFileHandler("bot.log", maxBytes=5 * 1024 * 1024, backupCount=3,
+                                            encoding="utf-8", errors="backslashreplace"))
+    except OSError as exc:
+        file_error = type(exc).__name__
+    else:
+        file_error = None
+    logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO, handlers=handlers)
+    logging.getLogger('pyrogram').setLevel(logging.WARNING)
+    logging.getLogger('asyncio').setLevel(logging.WARNING)
+    if file_error:
+        logger.warning("无法打开 bot.log（%s），日志仅写入标准错误", file_error)
+
+
+if __name__ == "__main__":
+    configure_logging()
+    logger.info("[启动/环境] Python %s | Kurigram %s | SQLite %s | 本地时区 %s；开始读取配置",
+                sys.version.split()[0], KURIGRAM_VERSION, sqlite3.sqlite_version, time.strftime('%Z %z'))
+
+# ─────────────────────────── Config ────────────────────────────
+try:
+    API_ID = int(os.getenv("API_ID") or 0)
+except ValueError:
+    raise SystemExit("配置错误：API_ID 必须是正整数") from None
+API_HASH = os.getenv("API_HASH", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+USER_SESSION_STRING = os.getenv("KURIGRAM_USER_SESSION_STRING", "").strip()
+USER_SESSION_FILE = os.getenv("KURIGRAM_USER_SESSION_FILE", "").strip()
+USER_MONITOR_ENABLED = os.getenv("USER_MONITOR_ENABLED", "1").lower() not in ("0", "false", "no", "off")
+TDL_PATH = "/usr/local/bin/tdl"
+MONITOR_TDL_FALLBACK = os.getenv("MONITOR_TDL_FALLBACK", "").strip().lower() in ("1", "true", "yes", "on")
+MANUAL_FORWARD_MODE = (os.getenv('MANUAL_FORWARD_MODE') or 'auto').strip().lower()
+if MANUAL_FORWARD_MODE not in ('auto', 'tdl'):
+    raise SystemExit('MANUAL_FORWARD_MODE 必须为 auto 或 tdl')
+FORWARD_LOG_FILE = os.getenv("FORWARD_LOG_FILE") or "forward_history.json"
+FORWARD_LOG_MAX_DAYS = 7  # 保留最近7天
+MONITOR_MAP_FILE = os.getenv("MONITOR_MAP_FILE", "").strip() or "monitor_message_map.sqlite3"
+MONITOR_ADMISSION_DELAYS = (1, 3)
+MONITOR_ALERT_WINDOW = 1.0
+MANUAL_ALBUM_CACHE_SIZE = 500
+BOT_MESSAGE_CACHE_SIZE = 1024
+MONITOR_ALBUM_WAIT = 1.0  # seconds from the first grouped NewMessage
+MONITOR_EARLY_EDIT_LIMIT = 4096
+USER_MONITOR_RETRY_SECONDS = 30
+MONITOR_CLEANUP_INTERVAL = 7 * 86400
+try:
+    MONITOR_MAP_RETENTION_DAYS = int(os.getenv("MONITOR_MAP_RETENTION_DAYS") or 7)
+    if not 0 <= MONITOR_MAP_RETENTION_DAYS <= 36500:
+        raise ValueError
+except ValueError:
+    raise SystemExit("MONITOR_MAP_RETENTION_DAYS 必须是 0 到 36500 之间的整数（0 表示不清理）") from None
+TELEGRAM_LINK_PATTERN = re.compile(
+    r"https://t\.me/(?:c/[1-9][0-9]*|(?!c/)[A-Za-z0-9_]+)/[1-9][0-9]*(?=/(?:[?#\s]|$)|(?![A-Za-z0-9_/%-]))"
+)
+EXCLUDE_KEYWORDS = ["addlist"]
+AUTO_DELETE_BOT_MESSAGES = os.getenv("AUTO_DELETE_BOT_MESSAGES", "1").lower() not in ("0", "false", "no", "off")
+
+
+def delete_delay(name: str, default: int, *, zero="不删除") -> int:
+    value = os.getenv(name, '').strip()
+    if not value:
+        return default
+    if not re.fullmatch(r'[0-9]{1,10}', value) or int(value) > 2_147_483_647:
+        raise SystemExit(f"配置错误：{name} 必须是 0 到 2147483647 之间的秒数（0 表示{zero}）")
+    return int(value)
+
+
+AUTO_DELETE_STATUS_SECONDS = delete_delay("AUTO_DELETE_STATUS_SECONDS", 300)
+AUTO_DELETE_COMMAND_SECONDS = delete_delay("AUTO_DELETE_COMMAND_SECONDS", 120)
+AUTO_DELETE_ERROR_SECONDS = delete_delay("AUTO_DELETE_ERROR_SECONDS", 600)
+AUTO_DELETE_SYNC_RECEIPT_SECONDS = delete_delay("AUTO_DELETE_SYNC_RECEIPT_SECONDS", 0)
+TDL_TIMEOUT_SECONDS = delete_delay("TDL_TIMEOUT_SECONDS", 7200, zero="不限时")
+STATUS_RPC_TIMEOUT = 5
+TDL_REAP_GRACE_SECONDS = 5
+
+
+def monitor_visual_media(media) -> Optional[types.InputMediaPhoto | types.InputMediaDocument]:
+    """可原地同步的图片/视频；网页预览、贴纸、视频留言等仍只同步文字。"""
+    if isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo):
+        result = input_media(media)
+    elif isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document):
+        doc = media.document
+        if any(isinstance(a, types.DocumentAttributeSticker) or
+               (isinstance(a, types.DocumentAttributeVideo) and a.round_message) for a in doc.attributes):
+            return None
+        if not (doc.mime_type.startswith(("video/", "image/")) or
+                any(isinstance(a, types.DocumentAttributeVideo) for a in doc.attributes)):
+            return None
+        result = input_media(media)
+    else:
+        return None
+    # 显式沿用源帖的剧透标记。
+    result.spoiler = media.spoiler
+    return result
+
+
+class TaskStatus(Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    UNCONFIRMED = "unconfirmed"
+
+
+def target_post_ref(channel_id: int, message_id: Optional[int], *, album_member=False) -> str:
+    return post_url(channel_id, message_id, album_member) or str(channel_id)
+
+
+
+class CopyOutcomeUnknown(Exception):
+    """已保留发送意图，不能证明 Telegram 未发送。"""
+
+    def __init__(self, message: str, *, confirmed_pairs: Optional[dict[int, int]] = None):
+        super().__init__(message)
+        self.confirmed_pairs = confirmed_pairs or {}
+
+    @classmethod
+    def missing_confirmations(cls, operation, unknown, pairs):
+        status = '部分消息已确认，其余待核对' if pairs else '尚未确认消息是否送达'
+        return cls(f'{operation}：{status}。不会自动重发。\n待核对的源消息 ID：{unknown}', confirmed_pairs=pairs)
+
+
+class ClippedTDLRecord(str):
+    """Diagnostic excerpt; the omitted bytes cannot be checked for delivery errors."""
+
+
+class TDLNotStarted(Exception):
+    """The OS rejected the executable before it could attempt delivery."""
+
+
+class UnconfirmedReceipt(str):
+    """TDL diagnostics without proof of complete delivery (still JSON-compatible)."""
+
+
+def sqlite_is_busy(exc) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 0xff) in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
+    # Python 3.10 has no sqlite_errorcode. Only recognize SQLite's lock messages.
+    return str(exc).lower().partition(':')[0] in {
+        'database is locked', 'database is busy', 'database table is locked', 'database schema is locked'}
+
+
+class MonitorPeerMissing(ValueError):
+    """A channel ID is known but this session cannot yet resolve its input peer."""
+
+
+@dataclass(frozen=True)
+class RejectedCopy:
+    # InputPeer access hashes and random IDs must stay with the account that made the request.
+    client: RelayClient
+    request: functions.messages.ForwardMessages
+
+
+@dataclass
+class ForwardTask:
+    event: MessageEvent | None
+    link: str
+    status_msg_id: Optional[int]
+    chat_id: int
+    target_chat_id: int
+    status_client: Optional[RelayClient] = None
+    status: TaskStatus = TaskStatus.PENDING
+    error_msg: str = ""
+    created_at: float = 0
+    grouped_id: Optional[int] = None
+    album_event_ids: Optional[list[int]] = None  # Album event or source IDs verified against an admin-confirmed count
+    mode: str = "clone"  # clone、export_range、monitor_copy、monitor_edit
+    message_ids: Optional[list[int]] = None
+    source_chat_id: Optional[int] = None
+    retries: int = 0
+    store_retries: int = 0  # Lock contention must not consume RPC/album retry budgets.
+    edit_dirty: bool = False
+    # Only set while waiting after an explicit RPC rejection, never during an in-flight send.
+    rejected_copy: Optional[RejectedCopy] = None
+    job_id: Optional[int] = None
+    ready_at: float = 0
+    send_started: bool = False
+    followup: Optional['ForwardTask'] = None
+    observer: Optional[str] = None  # Account role only. Never persist a session or access hash.
+    verify_edit: bool = False
+    edit_media_intent: Optional[list[str]] = None  # Source and uploaded target keys for an interrupted edit.
+    waiting_for_album: bool = False  # transient: restored waiters re-read the source once
+    delivery_recorded: bool = False
+    manual_meta: Optional[dict] = None  # Durable checkpoint; no peers, credentials or media.
+    refused_role: Optional[str] = None
+    started_at: float = 0  # Monotonic, not journaled.
+    origin: str = "bot"
+    message_count: Optional[int] = None  # Verified manual source count, when available.
+
+    @property
+    def edit_key(self):
+        return (self.source_chat_id, self.message_ids[0], self.target_chat_id)
+
+
+async def edit_status(message, text: str) -> bool:
+    if message is None:
+        return False
+    try:
+        await asyncio.wait_for(message.edit(text, parse_mode=None, link_preview=False), STATUS_RPC_TIMEOUT)
+    except Exception as exc:
+        logger.debug("状态提示未更新：%s", type(exc).__name__)
+        return False
+    return True
+
+
+async def send_status(event, text: str):
+    try:
+        return await asyncio.wait_for(event.respond(text), STATUS_RPC_TIMEOUT)
+    except Exception as exc:
+        logger.warning("无法发送状态提示（%s），不影响任务执行", type(exc).__name__)
+        return None
+
+
+class TaskQueue:
+    def __init__(self, bot_instance):
+        self.bot = bot_instance
+        self.queue: asyncio.Queue[ForwardTask] = asyncio.Queue()
+        self.current_task: Optional[ForwardTask] = None
+        self.worker_task: Optional[asyncio.Task] = None
+        self.running = False
+        self._control = asyncio.Lock()
+        self._resume = asyncio.Event()
+        self._resume.set()
+        self._albums: dict[tuple[int, int, int], tuple[ForwardTask, asyncio.TimerHandle]] = {}
+        self._early_edits: dict[tuple[int, int, int], int] = {}
+        self._retry_timers: dict[asyncio.TimerHandle, ForwardTask] = {}
+        self._edits: dict[tuple[int, int, int], ForwardTask] = {}
+        self.journal = TaskJournal(MONITOR_MAP_FILE)
+        self._loaded = False
+        self._peer_wait = {}
+        self._store_wait = {}  # Retry on restart, not on every new channel event.
+        self.admission_epoch = 0
+
+    def record_copy_result(self, task, unresolved, *, represented=None, already_review=False):
+        if unresolved:
+            if represented is None:
+                represented = self.journal.reviewed_copy_ids(task)
+            unresolved = [mid for mid in unresolved if mid not in represented]
+        if unresolved:
+            if not already_review or unresolved != task.message_ids:
+                task.message_ids = unresolved
+                task.link = f'https://t.me/c/{task.source_chat_id}/{unresolved[0]}'
+                self.journal.save(task, 'review')
+            represented.update(unresolved)
+        else:
+            self.journal.discard([task.job_id])
+        task.delivery_recorded = True
+
+    def _restore(self):
+        if self._loaded:
+            return
+        rows = self.journal.restore()
+        # Do not rewrite or replay newer/invalid states as pending, even partially.
+        for jid, state, _ in rows:
+            if state not in ('pending', 'early', 'wait_peer', 'wait_album', 'wait_store', 'sending', 'review', 'retry_rejected'):
+                raise RuntimeError(f'队列任务 #{jid} 的状态无法识别；已保留原记录，未恢复，请核对数据库或程序版本')
+        ready, early, edits = [], {}, {}
+        reviewed_members = {}
+        for jid, state, fields in rows:
+            task = ForwardTask(event=None, job_id=jid, **fields)
+            if state == 'wait_store':
+                task.store_retries = 0
+            if state in ('sending', 'review', 'retry_rejected'):
+                if task.mode == 'monitor_copy':
+                    m = self.bot.monitor_message_map()
+                    # A FloodWait request is account-bound: on restart review its retained intent, never replay it.
+                    # Explicit /tdlstop may already have released it before a crash; then there is nothing to review.
+                    unresolved_states = {TaskStatus.UNCONFIRMED}
+                    if state != 'retry_rejected':
+                        unresolved_states.add(TaskStatus.PENDING)
+                    unresolved = [mid for mid in task.message_ids if m.copy_state(
+                        task.source_chat_id, mid, task.target_chat_id) in unresolved_states]
+                    # Rows are ordered by job ID, so legacy overlaps retain the first record.
+                    scope = (task.source_chat_id, task.target_chat_id)
+                    self.record_copy_result(task, unresolved, represented=reviewed_members.setdefault(scope, set()),
+                                            already_review=state == 'review')
+                    continue
+                if task.manual_meta:
+                    self._recover_manual(task)
+                    continue
+                if state == 'review':
+                    continue
+                if task.mode != 'monitor_edit':
+                    self.journal.save(task, 'review')
+                    continue
+                task.verify_edit = True  # Interrupted in-place edit: compare first, never copy.
+                self.journal.save(task)
+            if state == 'early':
+                m = self.bot.monitor_message_map()
+                if m.get(*task.edit_key) is None:
+                    if m.can_await_mapping(*task.edit_key):
+                        old = early.get(task.edit_key)
+                        self.journal.discard([old])
+                        early[task.edit_key] = jid
+                    else:
+                        self.journal.discard([jid])
+                    continue
+                self.journal.save(task)
+            if task.mode == 'monitor_edit':
+                if task.edit_key in edits:
+                    self.journal.discard([jid])  # One latest-source read covers both admissions.
+                    continue
+                edits[task.edit_key] = task
+            ready.append(task)  # Publish only after all fallible recovery operations.
+        count, _ = self.journal.reviews()
+        self._edits.update(edits)
+        self._early_edits.update(early)
+        delayed = 0
+        for task in ready:
+            if task.ready_at > time.time():
+                self._schedule_retry(task, task.ready_at - time.time())
+                delayed += 1
+            else:
+                self.queue.put_nowait(task)
+        self._loaded = True
+        logger.info('[启动/队列] 读取 %d 条持久化记录：立即入队 %d，定时重试 %d，等待编辑映射 %d，待核对 %d（不重发）',
+                    len(rows), len(ready) - delayed, delayed, len(early), count)
+
+    def begin_send(self, task):
+        self.journal.save(task, 'sending')
+        task.send_started = True
+
+    async def start(self):
+        async with self._control:
+            if self.worker_task is not None and not self.worker_task.done():
+                return
+            self._restore()
+            self.running = True
+            self.worker_task = asyncio.create_task(self._worker())
+            logger.info("任务队列已启动")
+
+    async def stop(self):
+        async with self._control:
+            self.running = False
+            if self.worker_task and not self.worker_task.done():
+                self.worker_task.cancel()
+                await asyncio.gather(self.worker_task, return_exceptions=True)
+            # Service shutdown is not an operator cancellation. In particular, keep a
+            # retry_rejected row and its account-bound reservation for recovery into review.
+            self._take_pending()
+            self._edits.clear()
+            self.journal.close()
+            self._loaded = False
+            logger.info("任务队列已停止")
+
+    async def _get_status(self, task: ForwardTask):
+        if task.status_msg_id is not None:
+            try:
+                client = task.status_client or self.bot.client
+                return await asyncio.wait_for(client.get_messages(task.chat_id, ids=task.status_msg_id), STATUS_RPC_TIMEOUT)
+            except Exception as exc:
+                logger.debug("无法读取状态提示：%s", type(exc).__name__)
+        return None
+
+    def retry_later(self, task: ForwardTask, delay: float, *, store=False) -> None:
+        if store:
+            task.store_retries += 1
+        else:
+            task.retries += 1
+        self.defer_until(task, time.time() + delay)
+
+    def defer_until(self, task: ForwardTask, ready_at: float) -> None:
+        task.ready_at = ready_at
+        state = 'retry_rejected' if task.rejected_copy is not None else 'sending' if task.send_started else 'pending'
+        self.journal.save(task, state)
+        self._schedule_retry(task, max(0, ready_at - time.time()))
+
+    def defer_album(self, task, exc):
+        if task.retries < 2:
+            self.retry_later(task, 2 ** (task.retries + 1))
+        else:
+            self.journal.save(task, 'wait_album')
+            task.status = TaskStatus.PENDING
+            task.waiting_for_album = True
+            self._peer_wait[task.job_id] = task
+            logger.warning('相册未收齐，等待同组更新：%s（%s）', task.link, exc)
+
+    async def recover_album(self, job_id, expected_count):
+        task = self._peer_wait.get(job_id)
+        if task is None or not task.waiting_for_album:
+            raise ValueError('该任务不在等待相册补齐，请用 /queue 核对任务 ID。')
+        observed = sorted(set(task.message_ids).union(task.album_event_ids or ()))
+        client, source_peer, _ = await self.bot.monitor_route(task)
+        posts = await read_members(client, source_peer, observed, task.grouped_id)
+        ids = [post.id for post in posts]
+        # A real Album event, /tdlstop or another recovery may win while reading Telegram.
+        if self.bot._stopping or self._peer_wait.get(job_id) is not task:
+            raise ValueError('等待任务状态已改变，请用 /queue 查看；本次未重复入队。')
+        if len(ids) != expected_count:
+            raise ValueError(f'源频道回读到 {len(ids)} 项，与确认的 {expected_count} 项不符；本次未入队。')
+        if not set(task.message_ids).issubset(ids) or not set(task.album_event_ids or ()).issubset(ids):
+            raise ValueError('回读结果未包含全部已观察成员，本次未入队。')
+        ready = replace(task, message_ids=ids, album_event_ids=ids, waiting_for_album=False,
+                        link=f'https://t.me/c/{task.source_chat_id}/{ids[0]}')
+        self.journal.save(ready)  # Same job ID; publish to the worker only after the durable write.
+        del self._peer_wait[job_id]
+        self.queue.put_nowait(ready)
+
+    def _schedule_retry(self, task, delay):
+        task.status = TaskStatus.PENDING
+        def requeue():
+            self._retry_timers.pop(timer, None)
+            self.queue.put_nowait(task)
+
+        timer = asyncio.get_running_loop().call_later(delay, requeue)
+        self._retry_timers[timer] = task
+
+    def _take_pending(self) -> list[ForwardTask]:
+        pending = list(self._retry_timers.values())
+        pending.extend(self._store_wait.values())
+        self._store_wait.clear()
+        pending.extend(self._peer_wait.values())
+        self._peer_wait.clear()
+        for task, timer in self._albums.values():
+            timer.cancel()
+            pending.append(task)
+        self._albums.clear()
+        self._early_edits.clear()
+        for timer in self._retry_timers:
+            timer.cancel()
+        self._retry_timers.clear()
+        while not self.queue.empty():
+            pending.append(self.queue.get_nowait())
+            self.queue.task_done()
+        for task in pending:
+            if task.mode == "monitor_edit":
+                self._edits.pop(task.edit_key, None)
+        return pending
+
+    def _held_edit_count(self) -> int:
+        # Neither early edits nor a running edit's follow-up have a slot in the FIFO.
+        return len(self._early_edits) + int(bool(self.current_task and self.current_task.followup))
+
+    def _cancel_pending(self, stop_current=False):
+        self.journal.cancel_waiters(self.current_task.job_id if self.current_task else None,
+                                    [t.job_id for t in self._retry_timers.values()], stop_current)
+        self.admission_epoch += 1
+        held = self._held_edit_count()
+        pending = self._take_pending()
+        if self.current_task and self.current_task.followup:
+            self.current_task.followup = None
+            self.current_task.edit_dirty = False
+        return pending, held
+
+    async def _finish_pending(self, pending) -> int:
+        for task in pending:
+            if task.mode == 'monitor_edit' and task.verify_edit:
+                task.status, task.error_msg = TaskStatus.UNCONFIRMED, '已停止后续核验；此前编辑结果待核对'
+            else:
+                task.status, task.error_msg = TaskStatus.FAILED, '已停止并清空等待队列'
+            if task.rejected_copy is not None:
+                try:
+                    await self.bot.release_rejected_request(task, task.rejected_copy.request)
+                    self.journal.discard([task.job_id])
+                except (sqlite3.Error, OSError):
+                    # Retain the journal row so recovery can surface any reservation still present.
+                    task.error_msg += "；未能清理发送记录，需人工核对"
+                    logger.exception("停止任务时清理发送记录失败：%s -> %s", task.link, task.target_chat_id)
+                else:
+                    task.rejected_copy = None
+        for task in pending:
+            msg = await self._get_status(task)
+            await edit_status(msg, "⏹️ " + task.error_msg)
+            self.bot.schedule_status_delete(msg, failed=True)
+        return len(pending)
+
+    async def stop_tdl_tasks(self) -> tuple[bool, int]:
+        async with self._control:
+            # No await until the worker, its current task and all previously queued work are fixed.
+            self._restore()
+            worker, current = self.worker_task, self.current_task
+            manual = current is not None and current.mode in ("clone", "export_range") and current.status == TaskStatus.PROCESSING
+            pending, held = self._cancel_pending(stop_current=manual)
+            self._resume.clear()
+            cancel_worker = worker is not None and not worker.done() and (current is None or manual)
+            try:
+                if cancel_worker:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)  # Includes child-process cleanup.
+                if manual:
+                    if current.status == TaskStatus.PROCESSING:
+                        if current.send_started:
+                            current.status = TaskStatus.UNCONFIRMED
+                            current.error_msg = '管理员已停止转发；投递结果待核对，不要直接重发'
+                        else:
+                            current.status = TaskStatus.FAILED
+                            current.error_msg = '管理员已停止转发，尚未发送'
+                    msg = await self._get_status(current)
+                    await edit_status(msg, '⏹️ ' + (current.error_msg or '停止前已确认送达，请查看转发记录'))
+                    self.bot.schedule_status_delete(msg, failed=current.status != TaskStatus.COMPLETED)
+                cleared = await self._finish_pending(pending)
+                return manual, cleared + held
+            finally:
+                self._resume.set()
+                if cancel_worker and self.running:
+                    self.worker_task = asyncio.create_task(self._worker())
+
+    def note_early_edit(self, task: ForwardTask) -> None:
+        # Keep keys only, never the media or event. No copy RPC is triggered by an unmapped edit.
+        key = task.edit_key
+        self.journal.save(task, 'early')
+        old = self._early_edits.pop(key, None)
+        if old != task.job_id:
+            self.journal.discard([old])
+        self._early_edits[key] = task.job_id
+        if len(self._early_edits) > MONITOR_EARLY_EDIT_LIMIT:
+            self.journal.discard([self._early_edits.pop(next(iter(self._early_edits)))])
+
+    async def enqueue_edit(self, event, source_id: int, mid: int, target_id: int, *, admission_epoch=None) -> Optional[int]:
+        return await self.add_task(event, f"https://t.me/c/{source_id}/{mid}", None, event.chat_id,
+                                   mode="monitor_edit", message_ids=[mid], source_chat_id=source_id,
+                                   target_chat_id=target_id, admission_epoch=admission_epoch)
+
+    async def reconcile_early_edits(self, task: ForwardTask, confirmed: dict[int, int]) -> None:
+        for mid in confirmed:
+            key = (task.source_chat_id, mid, task.target_chat_id)
+            if key in self._early_edits:
+                old = self._early_edits[key]
+                accepted = await self.add_task(task.event, f'https://t.me/c/{task.source_chat_id}/{mid}', None,
+                                               task.chat_id, mode='monitor_edit', message_ids=[mid],
+                                               source_chat_id=task.source_chat_id, target_chat_id=task.target_chat_id)
+                if accepted is not None:
+                    self.journal.discard([old])
+                    del self._early_edits[key]
+
+    def _collect_album(self, task: ForwardTask, member_only: bool) -> None:
+        key = (task.source_chat_id, task.grouped_id, task.target_chat_id)
+        pending = self._albums.get(key)
+        if pending:
+            first, timer = pending
+            task.message_ids = sorted(set(first.message_ids).union(task.message_ids))
+            task.link = f"https://t.me/c/{task.source_chat_id}/{task.message_ids[0]}"
+            task.job_id = first.job_id
+            self.journal.save(task)
+            first.message_ids, first.link = task.message_ids, task.link
+            first.album_event_ids = task.album_event_ids
+            if member_only:
+                return
+            timer.cancel()
+            del self._albums[key]
+            task = first
+        else:
+            self.journal.save(task)
+        if not pending and member_only:
+            def flush():
+                del self._albums[key]
+                if not self.bot._stopping:
+                    self.queue.put_nowait(task)
+            timer = asyncio.get_running_loop().call_later(MONITOR_ALBUM_WAIT, flush)
+            self._albums[key] = (task, timer)
+            return
+        self.queue.put_nowait(task)
+
+    async def add_task(self, event, link: str, status_msg_id: Optional[int], chat_id: int,
+                       grouped_id: Optional[int] = None, mode: str = "clone",
+                       message_ids: Optional[list[int]] = None, source_chat_id: Optional[int] = None,
+                       status_client: Optional[RelayClient] = None, *, target_chat_id: int,
+                       album_member: bool = False, admission_epoch: Optional[int] = None, web_key=None) -> Optional[int]:
+        if self.bot._stopping or (admission_epoch is not None and admission_epoch != self.admission_epoch):
+            return None  # The queue may already be drained and its worker gone.
+        try:
+            self._restore()
+            return self._admit(event, link, status_msg_id, chat_id, grouped_id, mode, message_ids,
+                               source_chat_id, status_client, target_chat_id, album_member, web_key)
+        except (sqlite3.Error, OSError):
+            logger.exception('未能保存入队记录：%s → %s', link, target_chat_id)
+            return None
+
+    def admission_error(self, result='任务未入队', *, admission_epoch=None):
+        if self.bot._stopping:
+            return f'⏹️ 服务正在停止，{result}'
+        if admission_epoch is not None and admission_epoch != self.admission_epoch:
+            return f'⏹️ 管理员已清空队列，{result}'
+        return f'⚠️ 无法保存队列记录，{result}。请检查数据卷空间和写入权限。'
+
+    def _admit(self, event, link, status_msg_id, chat_id, grouped_id, mode, message_ids,
+               source_chat_id, status_client, target_chat_id, album_member, web_key=None):
+        observer = None
+        if (mode in ('monitor_copy', 'monitor_edit') and event is not None and source_chat_id
+                and getattr(event, 'chat_id', None) == utils.get_peer_id(types.PeerChannel(channel_id=source_chat_id))):
+            observer = 'bot' if event.client is self.bot.client else 'user'
+            merged_album = False
+            for jid, waiting in list(self._peer_wait.items()):
+                if waiting.waiting_for_album:
+                    if (mode != 'monitor_copy' or waiting.source_chat_id != source_chat_id
+                            or waiting.grouped_id != grouped_id or waiting.target_chat_id != target_chat_id):
+                        continue
+                    observed = sorted(set(waiting.message_ids).union(message_ids))
+                    snapshot = waiting.album_event_ids
+                    if not album_member and len(message_ids) >= 2 and set(snapshot or ()).issubset(message_ids):
+                        snapshot = list(message_ids)
+                    self.journal.save(replace(waiting, message_ids=observed, album_event_ids=snapshot, observer=observer))
+                    waiting.message_ids, waiting.album_event_ids = observed, snapshot
+                    waiting.event, waiting.observer = event, observer
+                    waiting.waiting_for_album = False
+                    del self._peer_wait[jid]
+                    self.queue.put_nowait(waiting)
+                    merged_album = True
+                    continue
+                if waiting.source_chat_id == source_chat_id:
+                    waiting.event, waiting.observer = event, observer
+                    self.journal.save(waiting)
+                    del self._peer_wait[jid]
+                    self.queue.put_nowait(waiting)
+            if merged_album:
+                return self.queue.qsize()
+        task = ForwardTask(
+            event=event,
+            link=link,
+            status_msg_id=status_msg_id,
+            chat_id=chat_id,
+            status_client=status_client or getattr(event, 'client', None),
+            created_at=time.time(),
+            grouped_id=grouped_id,
+            album_event_ids=list(message_ids) if (mode == 'monitor_copy' and grouped_id is not None
+                                                  and not album_member and len(message_ids) >= 2) else None,
+            mode=mode,
+            message_ids=message_ids,
+            source_chat_id=source_chat_id,
+            observer=observer,
+            target_chat_id=target_chat_id,
+        )
+        if web_key is not None:
+            task.origin = "web"
+            job_id, created = self.journal.admit_web(task, web_key)
+            if created:
+                self.queue.put_nowait(task)
+            return job_id
+        if mode == "monitor_edit":
+            existing = self._edits.get(task.edit_key)
+            if existing is not None:
+                if observer:
+                    existing.event, existing.observer = event, observer
+                if existing.status == TaskStatus.PROCESSING and not existing.edit_dirty:
+                    self.journal.save(task)
+                    existing.followup = task
+                    existing.edit_dirty = True
+                return self.queue.qsize()
+        if mode == "monitor_copy" and grouped_id is not None:
+            self._collect_album(task, album_member)
+        else:
+            self.journal.save(task)
+            if mode == 'monitor_edit':
+                self._edits[task.edit_key] = task
+            self.queue.put_nowait(task)
+        position = self.queue.qsize()
+        logger.info(f"任务已加入队列，位置: {position}, mode: {mode}")
+        return position
+
+    async def _worker(self):
+        while self.running and not self.bot._stopping:
+            try:
+                await self._resume.wait()
+                task = await self.queue.get()
+                self.current_task = task
+                task.started_at = time.monotonic()
+                task.status = TaskStatus.PROCESSING
+                try:
+                    if self.bot.console_data is None:
+                        await self._process_task(task)
+                    else:
+                        # A QR commit must not replace the TDL home during a publication.
+                        while not accounts.runtime_lock.acquire(False):
+                            await asyncio.sleep(0.05)
+                        try:
+                            await self._process_task(task)
+                        finally:
+                            accounts.runtime_lock.release()
+                except Exception as exc:
+                    task.status, task.error_msg = TaskStatus.FAILED, str(exc)
+                    logger.exception("队列处理异常")
+                finally:
+                    self.queue.task_done()
+                    self.current_task = None
+            except asyncio.CancelledError:
+                break
+
+    def _clean_progress_line(self, line: str, max_len: int = 800) -> str:
+        clean_line = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line).strip()
+        if len(clean_line) > max_len:
+            clean_line = clean_line[-max_len:]
+        return clean_line
+
+    def _format_last_output(self, output: str, max_len: int = 1000) -> str:
+        lines = [self._clean_progress_line(line, 300) for line in output.splitlines() if line.strip()]
+        if not lines:
+            return ""
+        text = "\n".join(lines[-3:])
+        if len(text) > max_len:
+            text = text[-max_len:]
+        return text
+
+    async def _process_task(self, task: ForwardTask):
+        try:
+            await self._deliver(task)
+        except Exception:
+            if task.send_started and not task.delivery_recorded:
+                self.journal.save(task, 'review')
+            raise
+        if task.mode not in ('monitor_copy', 'monitor_edit'):
+            return  # Manual delivery is finalized before updating the status message.
+        if task.delivery_recorded:
+            return
+        if task.status == TaskStatus.UNCONFIRMED:
+            if task.mode == 'monitor_copy':
+                try:
+                    unresolved = [mid for mid in task.message_ids if self.bot.monitor_message_map().copy_state(
+                        task.source_chat_id, mid, task.target_chat_id) != TaskStatus.COMPLETED]
+                except sqlite3.OperationalError as exc:
+                    if not sqlite_is_busy(exc):
+                        raise
+                    # Post-dispatch lock: keep the whole job. Recovery can narrow it when the map is readable.
+                    self.journal.save(task, 'review')
+                else:
+                    self.record_copy_result(task, unresolved)
+            else:
+                self.journal.save(task, 'review')
+        elif task.status != TaskStatus.PENDING and not (
+                task.mode == 'monitor_edit' and self._early_edits.get(task.edit_key) == task.job_id):
+            self.journal.discard([task.job_id])
+
+    async def _deliver(self, task: ForwardTask):
+        if task.mode == "monitor_edit":
+            task.status = TaskStatus.PROCESSING
+            task.edit_dirty = False
+            try:
+                await self.bot.process_monitor_task(task)
+            except BaseException:
+                self._edits.pop(task.edit_key, None)
+                raise
+            if task.status == TaskStatus.PENDING:  # The retry already reads the latest source.
+                if task.followup:
+                    self.journal.discard([task.followup.job_id])
+            elif task.followup:
+                self._edits[task.edit_key] = task.followup
+                self.queue.put_nowait(task.followup)
+            else:
+                self._edits.pop(task.edit_key, None)
+            task.followup = None
+            return
+        if task.mode == "monitor_copy":
+            await self.bot.process_monitor_task(task)
+            return
+
+        msg = await self._get_status(task)
+        target = task.target_chat_id
+        first = task.message_ids[0] if task.message_ids else None
+        details = [self.bot.transfer_context(task.link, target, source=task.source_chat_id, first=first)]
+        if task.mode == 'export_range' and task.message_ids:
+            details.append(f'范围：{first}-{task.message_ids[-1]}')
+        title = "正在转发"
+
+        last_update = None
+
+        async def progress(line):
+            nonlocal last_update
+            clean = self._clean_progress_line(line)
+            if not clean or re.search(r'\b(?:CPU|Memory|Goroutines):', clean):
+                return
+            now = time.monotonic()
+            if msg is None or (last_update is not None and now - last_update < 2):
+                return
+            last_update = now
+            text = "\n".join([title, *details, "", "进度：", clean])
+            await edit_status(msg, text[:3900])
+
+        async def clone_progress(confirmed, total, batch, batches, record):
+            amount = None if record is None else tdl_transfer_bytes(record)
+            if record is not None and amount is None:
+                return
+            text = f'TDL clone · 正在发送第 {batch}/{batches} 批\n已确认 {confirmed}/{total} 条'
+            if amount is not None:
+                text += f'\n当前传输：{size_label(amount)}'
+            await progress(text)
+
+        is_range = task.mode == 'export_range'
+        d = Delivery('范围转发' if is_range else '手动转发', '未发布')
+        output = ''
+        unknown_size_pending = False
+
+        def mark(changes):
+            self.journal.mark_manual(task, changes)
+            if d.members is not None:
+                d.members.update(changes)
+            if UNKNOWN in changes.values():
+                task.send_started = True
+
+        try:
+            if task.mode not in ('clone', 'export_range'):
+                raise ValueError(f'未知手动任务类型：{task.mode}，未发送')
+            if target is None:
+                raise ValueError('未配置目标频道 ID')
+            with tempfile.TemporaryDirectory(prefix='manual-forward-') as directory:
+                export = os.path.join(directory, 'export.json')
+                integrated = getattr(self.bot, 'console_data', None) is not None
+                if integrated:
+                    source, batches = await relay_delivery.plan(self.bot, task, export)
+                    ids = [mid for batch in batches for mid in batch]
+                    mid = ids[0]
+                    d.members = dict.fromkeys(ids, FAILED)
+                elif is_range:
+                    first, last = task.message_ids
+                    source = task.source_chat_id
+                    title = '正在导出消息范围'
+                    await edit_status(msg, "\n".join([title, *details]))
+                    ok, diag = await self.bot.tdl.export_range(source, first, last, export, progress)
+                    if not ok:
+                        raise ValueError(diag)
+                    ids = await asyncio.to_thread(manual_forward.read_export, export, source, first, last)
+                    d.members = dict.fromkeys(ids, FAILED)
+                    task.message_count = len(ids)
+                    if not ids:
+                        raise ValueError('导出结果为空，未发送')
+                    mid = ids[0]
+                else:
+                    source, mid = self.bot.tdl.parse_message_link(task.link)
+                    ids = [mid] if mid and task.link.endswith('?single') else None
+                    d.members = None if ids is None else dict.fromkeys(ids, FAILED)
+                d.source_channel = source
+                details[0] = self.bot.transfer_context(task.link, target, source=source, first=first)
+                route = (await manual_forward.select_route(self.bot, task, source, mid)
+                         if MANUAL_FORWARD_MODE == 'auto' else None)
+                group = None
+                if route:
+                    client, peer, _, post = route
+                    d.source_channel = peer.channel_id
+                    details[0] = self.bot.transfer_context(task.link, target, source=peer.channel_id, first=first)
+                    d.route = 'Bot 发布' if client is self.bot.client else '用户账号发布'
+                    if not is_range and not integrated:
+                        group = None if task.link.endswith('?single') else post.grouped_id
+                        ids = ([p.id for p in await read_members(client, peer, [mid], group)]
+                               if group is not None else [mid])
+                        d.members, d.album = dict.fromkeys(ids, FAILED), group is not None
+                else:
+                    d.route = MANUAL_TDL_ROUTE
+                if integrated:
+                    d.route = '原生转发' if route else 'TDL clone'
+                    d.album_groups = [batch for batch in batches if len(batch) > 1]
+                    d.album = len(batches) == 1 and len(batches[0]) > 1
+                task.message_count = len(d.members) if d.members is not None else None
+                title = '正在转发：' + d.route
+                await edit_status(msg, "\n".join([title, *details]))
+                task.manual_meta = dict(key=secrets.token_hex(16), kind=d.kind, route=d.route,
+                                        album=d.album, known=d.members is not None, source=d.source_channel)
+                if d.album_groups:
+                    task.manual_meta["album_groups"] = d.album_groups
+                try:
+                    self.journal.prepare_manual(task, d.members)
+                except Exception:
+                    task.manual_meta = None  # No publication started and no checkpoint committed.
+                    raise
+                if integrated:
+                    await relay_delivery.publish(self.bot, task, route, source, batches, mark, d, progress=clone_progress)
+                elif route:
+                    await manual_forward.publish(self.bot, route, ids, group, mark)
+                else:
+                    mark(dict.fromkeys(ids or (), UNKNOWN))
+                    task.send_started = True
+                    if is_range:
+                        ok, diag = await self.bot.tdl.forward_from_export(export, target, progress, scope=(source, d.members))
+                    else:
+                        ok, diag = await self.bot.tdl.forward_clone(task.link, target, progress)
+                    pending = ok or isinstance(diag, UnconfirmedReceipt)
+                    unknown_size_pending = d.members is None and pending
+                    if not pending:
+                        mark(dict.fromkeys(ids or (), FAILED))
+                    elif d.members is not None:
+                        mark(dict.fromkeys(getattr(diag, 'failed_members', ()), FAILED))
+                    output = str(diag)
+        except asyncio.CancelledError:
+            # The journal already distinguishes attempted members from the unsent tail.
+            if task.manual_meta:
+                self._recover_manual(task)
+            raise
+        except Exception as exc:
+            output = str(exc) or type(exc).__name__
+            unknown_size_pending = d.members is None and task.send_started
+            logger.warning('手动任务停止：%s：%s', task.link, output)
+
+        ok = bool(d.members) and all(r > 0 for r in d.members.values())
+        pending = unknown_size_pending or UNKNOWN in (d.members or {}).values()
+        task.status = TaskStatus.COMPLETED if ok else TaskStatus.UNCONFIRMED if pending else TaskStatus.FAILED
+        task.error_msg = UnconfirmedReceipt(output) if pending else '' if ok else output
+        if task.manual_meta:
+            task.manual_meta.update(pending=pending, ok=ok, diagnostic=str(task.error_msg))
+            self.journal.save(task, 'sending')
+        record_id = self._log_manual(task, d, ok)
+        if task.manual_meta:
+            # Do not throw away the only durable receipts before JSON is on disk.
+            if await asyncio.to_thread(self.bot.forward_log.flush):
+                self._finish_manual(task, pending)
+        else:
+            self.journal.discard([task.job_id])
+        heading = '✅ 转发已确认' if ok else '⚠️ 投递结果待核对' if pending else '❌ 转发未全部完成'
+        links = [target_post_ref(target, r, album_member=d.album)
+                 for r in islice((r for r in (d.members or {}).values() if r > 0), 5)]
+        summary = [heading, *details, f'发送方式：{d.route}', delivery_counts(d.fields())]
+        if links:
+            summary += ['目标帖：', *links]
+        else:
+            summary.append('未取得目标消息 ID，暂无链接')
+        if output:
+            summary.append(self._format_last_output(output))
+        summary.append(f'完整转发记录：/flog id {record_id}')
+        await edit_status(msg, "\n".join(summary))
+        self.bot.schedule_status_delete(msg, failed=not ok)
+
+    def _log_manual(self, task, d, ok, *, replay=False):
+        link = task.link
+        if task.mode == 'export_range':
+            link += ' · 范围 ' + '–'.join(map(str, task.message_ids))
+        return self.bot.forward_log.add(link, task.target_chat_id, ok, task.error_msg, delivery=d,
+                                        operation_key=(task.manual_meta or {}).get('key'), replay=replay, job_id=task.job_id, origin=task.origin)
+
+    def _finish_manual(self, task, review):
+        meta, task.manual_meta = task.manual_meta, None
+        try:
+            self.journal.finish_manual(task, review)
+        except BaseException:
+            task.manual_meta = meta
+            raise
+
+    def _recover_manual(self, task):
+        meta = task.manual_meta
+        members = self.journal.manual_members(task) if meta['known'] else None
+        d = Delivery(meta['kind'], meta['route'], members, meta['album'], meta.get('source'))
+        d.album_groups = meta.get('album_groups')
+        pending = meta.get('pending', members is None or UNKNOWN in members.values())
+        ok = meta.get('ok', bool(members) and all(r > 0 for r in members.values()))
+        text = meta.get('diagnostic', '任务中断，已保存取得的回执；请查看成员明细核对。')
+        task.status = TaskStatus.COMPLETED if ok else TaskStatus.UNCONFIRMED if pending else TaskStatus.FAILED
+        task.error_msg = UnconfirmedReceipt('待核对：' + text) if pending else '' if ok else text
+        self._log_manual(task, d, ok, replay=True)
+        if self.bot.forward_log.flush():
+            self._finish_manual(task, pending)
+
+    def _queued_tasks(self, limit):
+        # asyncio.Queue has no iterator; take a read-only FIFO slice on the owning loop,
+        # without awaiting or calling get()/put() (which would move tasks and wake the worker).
+        return list(islice(self.queue._queue, limit))
+
+    def snapshot(self, limit: int = 10) -> dict:
+        """Read live queue metadata without rescheduling work or consulting the journal."""
+        limit = max(0, limit)
+        now, monotonic_now = time.time(), time.monotonic()
+        timers = sorted(self._retry_timers.items(), key=lambda pair: pair[0].when())[:limit]
+        # TimerHandle and time.monotonic share the clock of the default asyncio loop.
+
+        def describe(task, *, ready_at=None):
+            ids = task.message_ids or ()
+            bounds = (ids[0], ids[-1]) if task.mode == 'export_range' and ids else None
+            count = task.message_count
+            if count is None:
+                if ids and not bounds:
+                    count = len(ids)
+                elif task.mode == 'clone' and task.link.endswith('?single'):
+                    count = 1
+            link = (post_url(task.source_chat_id, bounds[0]) if bounds else None) or task.link
+            # Deliberate allowlist; Task objects can also contain clients, events and live requests.
+            return dict(job_id=task.job_id, mode=task.mode, link=link, target_chat_id=task.target_chat_id,
+                        source_label=self.bot.source_channel_label(task.link, task.source_chat_id),
+                        target_label=self.bot.channel_label(task.target_chat_id),
+                        count=count, range=bounds, age=max(0, int(now - task.created_at)) if task.created_at else 0,
+                        retries=task.retries, store_retries=task.store_retries,
+                        ready_in=max(0, math.ceil(ready_at - monotonic_now)) if ready_at is not None else 0,
+                        waiting_for_album=task.waiting_for_album)
+
+        current = self.current_task
+        followup = bool(current and current.followup is not None)
+        current_info = None if current is None else dict(
+            describe(current), followup=followup,
+            elapsed=max(0, int(monotonic_now - current.started_at)) if current.started_at else 0)
+        counts = dict(queued=self.queue.qsize(), retry=len(self._retry_timers), albums=len(self._albums),
+                      peer=len(self._peer_wait), store=len(self._store_wait),
+                      early_edits=len(self._early_edits), followup=int(followup))
+        return dict(running=self.running, stopping=not self._resume.is_set(), counts=counts,
+                    current_task=current_info,
+                    queued=[describe(t) for t in self._queued_tasks(limit)],
+                    retry=[describe(t, ready_at=timer.when()) for timer, t in timers],
+                    albums=[describe(t) for t, _ in islice(self._albums.values(), limit)],
+                    peer=[describe(t) for t in islice(self._peer_wait.values(), limit)],
+                    store=[describe(t) for t in islice(self._store_wait.values(), limit)])
+
+    def get_queue_status(self) -> dict:
+        return {
+            "queue_size": (self.queue.qsize() + len(self._retry_timers) + len(self._albums)
+                           + len(self._peer_wait) + len(self._store_wait) + self._held_edit_count()),
+            "waiting_for_store": len(self._store_wait),
+            "current_task": {
+                "link": self.current_task.link[:50] if self.current_task else None,
+                "status": self.current_task.status.value if self.current_task else None
+            } if self.current_task else None,
+            "running": self.running
+        }
+
+# 管理员启动通知和 /start 使用简明首页；/help 提供分步向导和命令用法。
+START_MESSAGE_ADMIN = """🤖 消息转发助手 · 管理面板
+
+• 转发帖子：直接发原消息或帖子链接。批量转发请点击「📦 批量转发」。
+• 自动复制：设置目标频道和监听频道后，新帖会自动复制，原帖编辑会同步到对应的目标帖。
+• 手动同步：点击「🔄 手动同步」，可重新同步已有映射的帖子。"""
+
+HELP_MESSAGE_ADMIN = """👋 欢迎使用消息转发助手
+
+① 打开 WebUI 并扫码授权
+在与机器人的私聊中发送 /start，点击首页的「🌐 打开 WebUI」。打开 Bot 发来的一次性登录链接，再进入「工作台设置」。链接 2 分钟内有效。
+
+• TDL 转发账号：手动无引用转发或批量转发前，需要扫码登录。自动复制遇到禁转、需要通过 TDL 重新发布时，也需要这个账号。
+• Kurigram 用户会话：想用个人 Telegram 账号监听源频道时，在这里单独扫码登录。如果 Bot 已能收到需要监听的频道更新，可以跳过。
+
+② 选一个接收消息的频道
+发送 /showto 查看当前目标。还没设置？例如：
+/forwardto 1234567890
+
+③ 试着转发一条消息
+把频道原帖转发给我，或直接发送消息链接：
+https://t.me/channel_name/42
+我会把它加入队列，转发到你选好的目标频道。
+
+④ 想让源频道以后自动同步？
+假设源帖链接是 https://t.me/c/9876543210/42
+其中 9876543210 是源频道裸 ID，42 是消息 ID。
+发送：/monitor add 9876543210
+
+以后该频道发新帖时会自动复制；正文、媒体说明或支持的图片和视频有修改时，会更新原来的目标帖。
+多个源需要独立目标时，请打开「📡 监听频道 → 🔀 频道配对」，配好并启用严格一对一。手动投稿和批量转发仍使用默认目标。
+
+⑤ 有一条已经转发，但内容没更新？
+发送：/resync https://t.me/c/9876543210/42
+也可以发：/resync 9876543210 42
+机器人只更新有对应记录的目标帖，不会另发一份。
+
+⑥ 想一次转发多条历史消息？
+发送：/export_range 9876543210 100 200
+最后两个数字是起始和结束消息 ID，不是转发数量。
+
+📋 频道管理
+/channelname <ID> <备注> — 设置目标或监听频道的备注；用 - 清除
+/monitor — 查看监听列表
+/monitor del <裸ID> — 移除一个监听源
+
+🛠 任务与维护
+/queue — 查看任务明细；/queue done <任务ID> 或 /queue done all 移除待核对记录
+/queue album <任务ID> <实际项数> — 如果源相册已发完、目标未收到，先用 /queue 查看任务 ID，再数清源相册有几项（2–10）。数量核对一致才重新入队。
+/tdlstop — 停止手动任务并清空排队、重试，不强停正在执行的自动同步
+/flog [页码] — 分页查看保留期内的转发记录
+/flog id <记录号> — 查看消息数、目标帖和诊断
+/flog clear — 清空本地转发记录；频道消息会保留
+/mappings [页码] — 在私聊中查看自动复制的源帖映射
+/restart — 重启机器人
+/start — 返回管理面板
+/help — 查看使用向导
+
+📁 文件暂存
+「📥 下载暂存」输入原帖链接，可下载整组相册或单项。
+在 Bot 的暂存文件列表清理文件。WebUI 的「文件暂存区」可预览已下载的图片和视频。
+
+💡 频道设置支持裸 ID、标记 ID、@用户名和 t.me 链接。频道备注仅供显示。
+💡 网页与 Bot 共用频道配置；集成版挂载 /data 后重启仍保留。"""
+
+
+# ─────────────────────────── Helpers ───────────────────────────
+def parse_admin_ids(raw: str, name: str = 'ADMIN_IDS') -> list[int]:
+    result = {}
+    for item in raw.split(','):
+        item = item.strip()
+        if not item:
+            continue
+        if not re.fullmatch(r'[0-9]{1,19}', item) or not 0 < int(item) < 2**63:
+            logger.warning("忽略 %s 中的无效用户 ID（须为正整数）", name)
+            continue
+        result[int(item)] = None  # Keep notification order without notifying twice.
+    return list(result)
+
+
+def parse_chat_id(text: str) -> Optional[int]:
+    # Environment settings also accept private links (no network during startup).
+    try:
+        peer = parse_reference(text).peer
+    except ValueError:
+        return None
+    return peer if isinstance(peer, int) else None
+
+
+def targets_submessage(query: str) -> bool:
+    return any(key.lower() in {'comment', 'thread'} for key, _ in parse_qsl(query, keep_blank_values=True))
+
+
+def parse_private_channel_link(text: str) -> tuple[Optional[int], Optional[int]]:
+    """Return the bare channel and optional post. A comment/thread is not its parent post."""
+    path, _, query = text.partition('?')
+    if targets_submessage(query):
+        return None, None
+    match = re.fullmatch(r"https?://t\.me/c/([1-9][0-9]{0,18})(?:/([0-9]{1,10}))?/?", path)
+    if not match:
+        return None, None
+    channel = int(match[1])
+    mid = int(match[2]) if match[2] is not None else None
+    if channel > MAX_CHANNEL_ID or (mid is not None and not 0 < mid < 2**31):
+        return None, None
+    return channel, mid
+
+
+def parse_export_range_args(parts: list[str]) -> tuple[Optional[int], Optional[int], Optional[int], Optional[str]]:
+    """Accept exactly a chat + two IDs, or a starting post + one ID/post in the same chat."""
+    def invalid(reason):
+        return None, None, None, reason
+
+    def message_id(value):
+        return int(value) if re.fullmatch(r'[0-9]{1,10}', value) else None
+
+    args = parts[1:]
+    if not args:
+        return invalid('missing')
+    source = args[0]
+    if source.startswith(('http://', 'https://')):
+        chat_id, start = parse_private_channel_link(source)
+        if chat_id is None:
+            return invalid('invalid_source_link')
+    else:
+        chat_id = numeric_channel(source)
+        start = None
+    if not chat_id or not -(2**63) <= chat_id < 2**63:
+        return invalid('invalid_range_id')
+
+    if start is None:
+        if len(args) != 3:
+            return invalid('missing_range' if len(args) < 3 else 'extra_args')
+        start, end = message_id(args[1]), message_id(args[2])
+    else:
+        if len(args) != 2:
+            return invalid('missing_end_id' if len(args) < 2 else 'extra_args')
+        if args[1].startswith(('http://', 'https://')):
+            end_chat, end = parse_private_channel_link(args[1])
+            if end is None:
+                return invalid('invalid_end_id')
+            if end_chat != chat_id:
+                return invalid('chat_mismatch')
+        else:
+            end = message_id(args[1])
+    if not all(mid is not None and 1 <= mid <= 2**31 - 1 for mid in (start, end)):
+        return invalid('invalid_range_id')
+    if start > end:
+        return invalid('reversed_range')
+    return chat_id, start, end, None
+
+
+def parse_monitor_chat_id(text: str) -> Optional[int]:
+    return parse_chat_id(text)
+
+
+def parse_chat_ids(raw: str) -> list[int]:
+    result = []
+    for item in raw.replace('，', ',').split(','):
+        chat_id = parse_monitor_chat_id(item)
+        if chat_id is None:
+            if item.strip():
+                logger.warning("忽略 MONITOR_CHAT_IDS 中的无效频道 ID；请填写以英文逗号分隔的数字频道 ID 或私有频道链接")
+            continue
+        result.append(chat_id)
+    return list(dict.fromkeys(result))
+
+
+ADMIN_IDS: list[int] = parse_admin_ids(os.getenv("ADMIN_IDS", ""))
+SUBMITTER_IDS = set(parse_admin_ids(os.getenv("SUBMITTER_IDS", ""), "SUBMITTER_IDS"))
+
+
+def can_submit(sender_id: Optional[int]) -> bool:
+    return bool(sender_id and sender_id > 0 and (sender_id in ADMIN_IDS or sender_id in SUBMITTER_IDS))
+
+TARGET_CHAT_ID: Optional[int] = parse_chat_id(os.getenv("FORWARD_TO_CHAT_ID", ""))
+if os.getenv("FORWARD_TO_CHAT_ID", "").strip() and TARGET_CHAT_ID is None:
+    logger.warning("FORWARD_TO_CHAT_ID 不是有效频道 ID；设置有效目标前不会转发")
+MONITOR_CHAT_IDS: list[int] = parse_chat_ids(os.getenv("MONITOR_CHAT_IDS", ""))
+
+
+# ─────────────────────────── ForwardLog ────────────────────────
+class ForwardLog:
+    def __init__(self, log_file: str = FORWARD_LOG_FILE):
+        self.log_file = Path(log_file)
+        self.writable = True
+        self.logs: list[dict] = self._load()
+        logger.info('[启动/存储] 转发历史：%s；载入 %d 条；%s', self.log_file, len(self.logs),
+                    '允许写入' if self.writable else '已停用写入以保护原件')
+        self._last_id = max((int(r['id']) for r in self.logs if re.fullmatch(r'[0-9]{1,20}', str(r['id']))), default=0)
+        self._state_lock, self._disk_lock = threading.Lock(), threading.Lock()
+        self._version = self._saved = 0
+        self._scheduled = self.write_failed = False
+
+    @staticmethod
+    def _valid_row(row) -> bool:
+        if not isinstance(row, dict):
+            return False
+        if 'members' in row:
+            members = row['members']
+            if (not isinstance(row.get('kind'), str) or not isinstance(row.get('route'), str)
+                    or type(row.get('album')) is not bool or (members is not None and
+                    (not isinstance(members, list) or not all(isinstance(pair, list) and len(pair) == 2
+                     and type(pair[0]) is int and 0 < pair[0] < 2**31 and type(pair[1]) is int
+                     and FAILED <= pair[1] < 2**31 for pair in members)))):
+                return False
+        timestamp = row.get('timestamp')
+        return (type(timestamp) in (int, float) and 0 <= timestamp < float('inf')
+                and type(row.get('success')) is bool and type(row.get('to')) is int
+                and type(row.get('id')) in (int, str)
+                and isinstance(row.get('from'), str) and isinstance(row.get('date'), str)
+                and isinstance(row.get('error', '' if row['success'] else None), str))
+
+    def _load(self) -> list[dict]:
+        try:
+            text = self.log_file.read_text(encoding="utf-8-sig")
+            if not text.strip():
+                return []
+            rows = json.loads(text)
+            if not isinstance(rows, list) or not all(self._valid_row(row) for row in rows):
+                raise ValueError("转发历史格式不正确")
+            return rows
+        except FileNotFoundError:
+            return []
+        except (UnicodeError, ValueError):
+            backup = self.log_file.with_name(f"{self.log_file.name}.corrupt-{secrets.token_hex(8)}")
+            try:
+                self.log_file.rename(backup)
+                logger.warning("转发历史已损坏，原件已保留在 %s", backup)
+            except OSError:
+                self.writable = False
+                logger.exception("无法备份损坏的转发历史；为保护原件，已停用历史写入")
+        except OSError:
+            self.writable = False
+            logger.exception("无法读取转发历史；为保护原件，已停用历史写入")
+        return []
+
+    def _retained(self) -> list[dict]:
+        if FORWARD_LOG_MAX_DAYS <= 0:
+            return list(self.logs)
+        cutoff = time.time() - FORWARD_LOG_MAX_DAYS * 86400
+        return [row for row in self.logs if row['timestamp'] > cutoff]
+
+    def _save(self, snapshot) -> bool:
+        if not self.writable:
+            return False
+        tmp = None
+        try:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.log_file.parent,
+                                             prefix=".forward-history-", delete=False) as f:
+                tmp = Path(f.name)
+                json.dump(snapshot, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.log_file)
+            return True
+        except (OSError, ValueError, TypeError):
+            logger.exception("保存转发历史失败，原文件未被截断")
+            return False
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("无法清除转发历史临时文件：%s", tmp)
+
+    def add(self, from_link: str, to_chat_id: int, success: bool, error_msg: str = "", *,
+            target_message_id: Optional[int] = None, delivery: Optional[Delivery] = None,
+            operation_key: Optional[str] = None, replay: bool = False, job_id=None, origin=None) -> str:
+        with self._state_lock:
+            if operation_key and replay:
+                for existing in reversed(self.logs):
+                    if existing.get('operation_key') == operation_key:
+                        return str(existing['id'])
+            self._last_id += 1
+            record_id = str(self._last_id)
+            row = dict(id=record_id, to=to_chat_id, success=success, error=error_msg,
+                       timestamp=time.time(), date=time.strftime('%Y-%m-%d %H:%M:%S'), **{'from': from_link})
+            if isinstance(error_msg, UnconfirmedReceipt):
+                row['unconfirmed'] = True
+            if target_message_id is not None:
+                row['target_message_id'] = target_message_id
+            if delivery is not None:
+                row.update(delivery.fields())
+            if origin:
+                row['origin'] = origin
+            if job_id is not None:
+                row['job_id'] = job_id
+            if operation_key:
+                row['operation_key'] = operation_key
+            self.logs.append(row)
+            self._version += 1
+            if self._scheduled:
+                return record_id
+            self._scheduled = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.flush()  # Synchronous callers have no service loop to drain on shutdown.
+        else:
+            loop.run_in_executor(None, self.flush)
+        return record_id
+
+    def flush(self) -> bool:
+        with self._disk_lock:
+            while True:
+                with self._state_lock:
+                    snapshot = self._retained()
+                    if len(snapshot) != len(self.logs):
+                        self.logs = list(snapshot)  # An add during disk I/O must not mutate the writer's snapshot.
+                        self._version += 1  # Pruning is a write too, even on an otherwise idle shutdown.
+                    if self._saved == self._version:
+                        self._scheduled = False
+                        return True
+                    version = self._version
+                ok = self._save(snapshot)
+                with self._state_lock:
+                    self.write_failed = not ok
+                    if not ok:
+                        self._scheduled = False
+                        return False  # Retain dirty records; next add or shutdown retries.
+                    self._saved = version
+
+    def get_all(self) -> list[dict]:
+        with self._state_lock:
+            return self._retained()
+
+    def get_recent(self, count: int = 10) -> list[dict]:
+        return self.get_all()[-count:] if count > 0 else []
+
+    def clear(self) -> bool:
+        with self._disk_lock:
+            with self._state_lock:
+                boundary = self._version
+            if not self._save([]):
+                return False
+            with self._state_lock:
+                # Keep additions accepted during the clear. A later writer takes a fresh snapshot.
+                new_count = self._version - boundary
+                self.logs = self.logs[-new_count:] if new_count else []
+                self._saved = boundary
+                self.write_failed = False
+            return True
+
+
+class MonitorMessageMap:
+    """自动复制的精确消息关联，独立于会过期、可清理的转发历史。"""
+
+    def __init__(self, path: str):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.db = sqlite3.connect(path)
+        try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_messages (
+                        source_chat_id INTEGER NOT NULL,
+                        source_message_id INTEGER NOT NULL,
+                        target_chat_id INTEGER NOT NULL,
+                        target_message_id INTEGER NOT NULL,
+                        confirmed_at INTEGER NOT NULL,
+                        PRIMARY KEY (source_chat_id, source_message_id, target_chat_id)
+                    )
+                """)
+                columns = {row[1] for row in self.db.execute("PRAGMA table_info(monitor_messages)")}
+                if "confirmed_at" not in columns:
+                    # 无法推断旧回执时间，给旧映射一个完整保留期。DDL 和回填一同提交。
+                    self.db.execute("ALTER TABLE monitor_messages ADD COLUMN confirmed_at INTEGER NOT NULL DEFAULT 0")
+                    self.db.execute("UPDATE monitor_messages SET confirmed_at=?", (int(time.time()),))
+                if 'sender_role' not in columns:
+                    self.db.execute('ALTER TABLE monitor_messages ADD COLUMN sender_role TEXT')
+                self.db.execute("CREATE INDEX IF NOT EXISTS monitor_confirmed_at ON monitor_messages(confirmed_at)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS monitor_cleanup "
+                                "(id INTEGER PRIMARY KEY CHECK(id=1), last_run INTEGER NOT NULL)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS monitor_pruned_ids (source_chat_id INTEGER NOT NULL, "
+                                "source_message_id INTEGER NOT NULL, target_chat_id INTEGER NOT NULL, "
+                                "PRIMARY KEY(source_chat_id, source_message_id, target_chat_id)) WITHOUT ROWID")
+                self.db.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_pruned_through (
+                        source_chat_id INTEGER NOT NULL, target_chat_id INTEGER NOT NULL,
+                        last_id INTEGER NOT NULL, PRIMARY KEY (source_chat_id, target_chat_id)
+                    )
+                """)
+                if 'cloned_media_key' not in columns:
+                    self.db.execute('ALTER TABLE monitor_messages ADD COLUMN cloned_media_key TEXT')
+                if 'target_media_key' not in columns:
+                    self.db.execute('ALTER TABLE monitor_messages ADD COLUMN target_media_key TEXT')
+                if 'album_member' not in columns:
+                    self.db.execute('ALTER TABLE monitor_messages ADD COLUMN album_member INTEGER NOT NULL DEFAULT 0')
+                # Legacy TDL CLI completions have no target ID; preserve their deduplication records.
+                self.db.execute("""
+                    CREATE TABLE IF NOT EXISTS monitor_copy_intents (
+                        source_chat_id INTEGER NOT NULL,
+                        source_message_id INTEGER NOT NULL,
+                        target_chat_id INTEGER NOT NULL,
+                        random_id INTEGER NOT NULL UNIQUE,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        transport TEXT NOT NULL DEFAULT 'telegram',
+                        completed INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (source_chat_id, source_message_id, target_chat_id)
+                    )
+                """)
+                intent_columns = {row[1] for row in self.db.execute("PRAGMA table_info(monitor_copy_intents)")}
+                for name, definition in (("transport", "TEXT NOT NULL DEFAULT 'telegram'"),
+                                         ("completed", "INTEGER NOT NULL DEFAULT 0")):
+                    if name not in intent_columns:
+                        self.db.execute(f"ALTER TABLE monitor_copy_intents ADD COLUMN {name} {definition}")
+        except Exception:
+            self.db.close()
+            raise
+
+    def get(self, source_chat_id: int, source_message_id: int, target_chat_id: int) -> Optional[int]:
+        return self.mapped_post(source_chat_id, source_message_id, target_chat_id)[0]
+
+    def mapped_post(self, source_chat_id, source_message_id, target_chat_id):
+        row = self.db.execute(
+            "SELECT target_message_id,album_member FROM monitor_messages "
+            "WHERE source_chat_id = ? AND source_message_id = ? AND target_chat_id = ?",
+            (source_chat_id, source_message_id, target_chat_id),
+        ).fetchone()
+        return row or (None, False)
+
+    def list_mappings(self, page: int, page_size: int) -> dict:
+        total = self.db.execute('SELECT COUNT(*) FROM monitor_messages').fetchone()[0]
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(max(1, page), pages)
+        rows = self.db.execute(
+            'SELECT source_chat_id, source_message_id, target_chat_id, target_message_id, '
+            'confirmed_at, album_member FROM monitor_messages '
+            'ORDER BY confirmed_at DESC, rowid DESC LIMIT ? OFFSET ?',
+            (page_size, (page - 1) * page_size),
+        ).fetchall()
+        return dict(page=page, pages=pages, total=total, rows=[
+            dict(source_channel=source, source_message=src_mid, target_channel=target, target_message=dst_mid,
+                 source_url=post_url(source, src_mid, album), target_url=post_url(target, dst_mid, album),
+                 confirmed_at=confirmed_at)
+            for source, src_mid, target, dst_mid, confirmed_at, album in rows
+        ])
+
+    def copy_state(self, source_chat_id: int, source_message_id: int, target_chat_id: int) -> TaskStatus:
+        # A missing receipt is still unresolved even if a higher message ID has since expired.
+        row = self.db.execute("""
+            SELECT CASE
+                WHEN EXISTS (SELECT 1 FROM monitor_messages WHERE source_chat_id=:src
+                    AND source_message_id=:mid AND target_chat_id=:dst) THEN 'completed'
+                WHEN EXISTS (SELECT 1 FROM monitor_copy_intents WHERE source_chat_id=:src
+                    AND source_message_id=:mid AND target_chat_id=:dst
+                    AND transport='tdl' AND completed=1) THEN 'completed'
+                WHEN EXISTS (SELECT 1 FROM monitor_copy_intents WHERE source_chat_id=:src
+                    AND source_message_id=:mid AND target_chat_id=:dst) THEN 'unconfirmed'
+                WHEN EXISTS (SELECT 1 FROM monitor_pruned_ids WHERE source_chat_id=:src
+                    AND source_message_id=:mid AND target_chat_id=:dst) THEN 'completed'
+                WHEN EXISTS (SELECT 1 FROM monitor_pruned_through WHERE source_chat_id=:src
+                    AND target_chat_id=:dst AND last_id=:mid) THEN 'completed'
+                WHEN EXISTS (SELECT 1 FROM monitor_pruned_through WHERE source_chat_id=:src
+                    AND target_chat_id=:dst AND last_id>:mid) THEN 'unconfirmed'
+                ELSE 'pending' END
+        """, {"src": source_chat_id, "mid": source_message_id, "dst": target_chat_id}).fetchone()
+        return TaskStatus(row[0])
+
+    def can_await_mapping(self, source_id, mid, target_id):
+        # An explicitly rate-limited native copy still owns a live reservation and can acquire a mapping.
+        # A pruned receipt, legacy watermark or external copy can never supply one.
+        return (self.copy_state(source_id, mid, target_id) == TaskStatus.PENDING or
+                bool(self.db.execute('SELECT 1 FROM monitor_copy_intents WHERE source_chat_id=? AND '
+                                     "source_message_id=? AND target_chat_id=? AND transport IN ('telegram','tdl_upload')",
+                                     (source_id, mid, target_id)).fetchone()))
+
+    def sender_role(self, source_id, mid, target_id):
+        row = self.db.execute('SELECT sender_role FROM monitor_messages WHERE source_chat_id=? '
+                              'AND source_message_id=? AND target_chat_id=?', (source_id, mid, target_id)).fetchone()
+        return row[0] if row else None
+
+    def cloned_media_keys(self, source_id, mid, target_id):
+        row = self.db.execute('SELECT cloned_media_key,target_media_key FROM monitor_messages WHERE source_chat_id=? '
+                             'AND source_message_id=? AND target_chat_id=?', (source_id, mid, target_id)).fetchone()
+        return row or (None, None)
+
+    def update_cloned_media_keys(self, source_id, mid, target_id, key, target_key):
+        with self.db:
+            self.db.execute('UPDATE monitor_messages SET cloned_media_key=?,target_media_key=? WHERE source_chat_id=? '
+                            'AND source_message_id=? AND target_chat_id=?', (key, target_key, source_id, mid, target_id))
+
+    def batch_copy_state(self, source_id: int, target_id: int, ids: list[int], *, whole_album=False) -> TaskStatus:
+        states = {self.copy_state(source_id, mid, target_id) for mid in ids}
+        if states == {TaskStatus.PENDING} or (TaskStatus.PENDING in states and not whole_album):
+            return TaskStatus.PENDING
+        if TaskStatus.UNCONFIRMED in states or TaskStatus.PENDING in states:
+            # A mixed album cannot be republished as a partial batch or safely sent in full.
+            logger.warning("复制结果待核对，不重发：source=%s/%s target=%s", source_id, ids, target_id)
+            return TaskStatus.UNCONFIRMED
+        return TaskStatus.COMPLETED
+
+    def cleanup_if_due(self, retention_days: int) -> int:
+        """原子保留确切已投递 ID，仅删除过期的目标映射。"""
+        if retention_days <= 0:
+            return MONITOR_CLEANUP_INTERVAL
+        started = time.monotonic()
+        now = int(time.time())
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            last = self.db.execute("SELECT last_run FROM monitor_cleanup WHERE id=1").fetchone()
+            if last and 0 <= now - last[0] < MONITOR_CLEANUP_INTERVAL:
+                return MONITOR_CLEANUP_INTERVAL - (now - last[0])
+            removed = self._prune_mappings(now - retention_days * 86400)
+            self.db.execute("INSERT OR REPLACE INTO monitor_cleanup (id, last_run) VALUES (1, ?)", (now,))
+        logger.info("monitor-data 清理完成：移除 %s 条已确认映射，保留期 %s 天，耗时 %.3f 秒",
+                    removed, retention_days, time.monotonic() - started)
+        return MONITOR_CLEANUP_INTERVAL
+
+    def _prune_mappings(self, cutoff=None) -> int:
+        # The caller holds a write transaction so deduplication and removal are committed together.
+        where, args = ('', ()) if cutoff is None else (' WHERE confirmed_at <= ?', (cutoff,))
+        self.db.execute(
+            'INSERT OR IGNORE INTO monitor_pruned_ids (source_chat_id, source_message_id, target_chat_id) '
+            'SELECT source_chat_id, source_message_id, target_chat_id FROM monitor_messages' + where, args)
+        return self.db.execute('DELETE FROM monitor_messages' + where, args).rowcount
+
+    def clear_mappings(self) -> int:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return self._prune_mappings()
+
+    def reserve(self, source_chat_id: int, target_chat_id: int, ids: list[int], *, whole_album=False) -> dict[int, int]:
+        """RPC 前提交意图；已有映射或未确认的意图都不能重新发送。"""
+        reserved = {}
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            for mid in ids:
+                key = (source_chat_id, mid, target_chat_id)
+                if self.copy_state(*key) != TaskStatus.PENDING:
+                    continue
+                nonce = secrets.randbits(63) or 1
+                cursor = self.db.execute(
+                    "INSERT INTO monitor_copy_intents (source_chat_id,source_message_id,target_chat_id,random_id) "
+                    "VALUES (?,?,?,?) ON CONFLICT(source_chat_id,source_message_id,target_chat_id) DO NOTHING",
+                    (*key, nonce),
+                )
+                if cursor.rowcount == 1:
+                    reserved[mid] = nonce
+                else:
+                    logger.warning("复制结果待核对，不重复发送：source=%s/%s target=%s", *key)
+            if whole_album and reserved and len(reserved) != len(ids):
+                # Roll back every new reservation instead of publishing a partial group.
+                raise ValueError('相册已有已发送或待核对成员，未拆散发送，请人工核对')
+        return reserved
+
+    def start_tdl_clone(self, source_id: int, mid: int, target_id: int, nonce: int) -> None:
+        # Atomically claim the rejected RPC reservation before starting an external process.
+        # A crash after this point is unresolved, never an invitation to send again.
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE monitor_copy_intents SET transport='tdl' WHERE source_chat_id=? "
+                "AND source_message_id=? AND target_chat_id=? AND random_id=? "
+                "AND transport='telegram' AND completed=0", (source_id, mid, target_id, nonce),
+            ).rowcount
+            if changed != 1:
+                raise CopyOutcomeUnknown(f"TDL 发送记录已变化，未重复发送源消息 {mid}")
+
+    def start_tdl_upload(self, source_id, target_id, reserved):
+        # All members change transport in ONE transaction, immediately before publication.
+        with self.db:
+            for mid, nonce in reserved.items():
+                changed = self.db.execute("UPDATE monitor_copy_intents SET transport='tdl_upload' "
+                    "WHERE source_chat_id=? AND source_message_id=? AND target_chat_id=? AND random_id=? "
+                    "AND transport='telegram' AND completed=0", (source_id, mid, target_id, nonce)).rowcount
+                if changed != 1:
+                    raise CopyOutcomeUnknown('自动复制的发送记录已变化，未重复发送')
+
+    def complete_tdl_clone(self, source_id: int, mid: int, target_id: int, nonce: int) -> None:
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE monitor_copy_intents SET completed=1 WHERE source_chat_id=? "
+                "AND source_message_id=? AND target_chat_id=? AND random_id=? "
+                "AND transport='tdl' AND completed=0", (source_id, mid, target_id, nonce),
+            ).rowcount
+            if changed != 1:
+                raise CopyOutcomeUnknown(f"TDL 完成记录未能保存，请核对源消息 {mid}")
+
+    def release_rejected(self, source_id: int, target_id: int, reserved: dict[int, int]) -> None:
+        # 只用于 Telegram 明确拒绝本次请求的情形，不用于网络中断或缺回执。
+        with self.db:
+            self.db.executemany(
+                "DELETE FROM monitor_copy_intents WHERE source_chat_id=? AND source_message_id=? "
+                "AND target_chat_id=? AND random_id=? AND transport='telegram'",
+                [(source_id, mid, target_id, nonce) for mid, nonce in reserved.items()],
+            )
+
+    def remember(self, source_chat_id: int, target_chat_id: int, pairs: dict[int, int], sender_role=None,
+                 cloned_media_keys=None, target_media_keys=None, *, album_member=False) -> None:
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO monitor_messages (source_chat_id,source_message_id,target_chat_id,target_message_id,confirmed_at,sender_role,cloned_media_key,target_media_key,album_member) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(source_chat_id, src, target_chat_id, dst, int(time.time()), sender_role,
+                  (cloned_media_keys or {}).get(src), (target_media_keys or {}).get(src), album_member) for src, dst in pairs.items()],
+            )
+            self.db.executemany(
+                "DELETE FROM monitor_copy_intents WHERE source_chat_id=? AND source_message_id=? AND target_chat_id=?",
+                [(source_chat_id, mid, target_chat_id) for mid in pairs],
+            )
+
+    def close(self) -> None:
+        self.db.close()
+
+
+# ─────────────────────────── TDLDownloader ─────────────────────
+class TDLDownloader:
+    def __init__(self, tdl_path: str = TDL_PATH):
+        self.tdl_path = tdl_path
+        self.active_processes: set[asyncio.subprocess.Process] = set()
+
+    @staticmethod
+    def normalize_chat_id(to_chat_id: int) -> str:
+        """Keep bare IDs intact; remove Telegram's numeric peer mark only for marked IDs."""
+        return str(utils.get_raw_peer_id(to_chat_id))
+
+    @staticmethod
+    def parse_message_link(link: str) -> tuple[Optional[int], Optional[int]]:
+        """从 t.me 链接解析 chat_id 和 message_id
+        支持格式:
+        - https://t.me/username/123
+        - https://t.me/c/123456789/123 (私有频道，数字 ID)
+        - http://t.me/... 也支持
+        - 带查询参数如 ?single 也支持
+        返回的 chat_id 为链接中的原始数字，直接供 tdl 使用
+        """
+        path, _, query = link.strip().partition('?')
+        if targets_submessage(query):
+            return None, None
+        if re.match(r'https?://t\.me/c/', path):
+            return parse_private_channel_link(link.strip())
+        match = re.fullmatch(r'https?://t\.me/([A-Za-z0-9_]+)/([1-9][0-9]{0,9})/?', path)
+        if not match or int(match[2]) >= 2**31:
+            return None, None
+        # Public usernames require lookup; only /c/ paths encode a numeric channel ID.
+        return None, int(match[2])
+
+    async def _run_command(
+        self,
+        cmd: list[str],
+        progress_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+        *, on_record: Optional[Callable[[str], None]] = None,
+    ) -> tuple[int, str, str]:
+        """执行命令并实时回调 stdout/stderr 输出。"""
+        logger.info("执行 TDL：%s", " ".join(cmd[1:3]) if cmd[1:2] == ['chat'] else cmd[1])
+        # One bounded diagnostic tail per pipe. TDL progress may use CR or no newline at all.
+        stdout_lines, stderr_lines = deque(maxlen=16), deque(maxlen=16)
+
+        progress_task = None
+
+        async def deliver_progress(text):
+            try:
+                await asyncio.wait_for(progress_callback(text), STATUS_RPC_TIMEOUT)
+            except Exception as exc:
+                logger.debug('TDL 进度通知未送达：%s', type(exc).__name__)
+
+        async def read_stream(stream, collector, prefix: str) -> None:
+            nonlocal progress_task
+            def bounded(record):
+                return record if len(record) <= 2048 else record[:1024] + record[-1024:]
+
+            tail, clipped = b"", False
+            while True:
+                chunk = await stream.read(8192)
+                # Retain bounded diagnostics, but tell the receipt parser if bytes were lost.
+                parts = (tail + chunk).replace(b"\r", b"\n").split(b"\n")
+                rest = parts.pop() if chunk else b""
+                for line in parts:
+                    text = bounded(line).decode("utf-8", errors="replace").strip()
+                    if clipped or len(line) > 2048:
+                        text = ClippedTDLRecord(text)
+                    clipped = False
+                    if text or isinstance(text, ClippedTDLRecord):
+                        collector.append(text)
+                        logger.debug("TDL %s: %s", prefix, text)
+                        if on_record:
+                            on_record(text)  # machine-readable errors must never be dropped with UI updates
+                        if progress_callback and (progress_task is None or progress_task.done()):
+                            progress_task = asyncio.create_task(deliver_progress(text))
+                clipped = clipped or len(rest) > 2048
+                tail = bounded(rest)
+                if not chunk:
+                    return
+
+        # Shield creation: cancellation may arrive after the OS has spawned the child but before
+        # asyncio hands us its Process. In that case still take ownership and reap it.
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        ))
+        readers = []
+        try:
+            process = await asyncio.shield(spawn)
+        except (FileNotFoundError, PermissionError) as exc:
+            raise TDLNotStarted(f'TDL 未启动，请检查可执行文件及权限：{exc}') from exc
+        except asyncio.CancelledError:
+            try:
+                process = await spawn
+            except Exception as exc:
+                # No child to reap. Do not turn cancellation into a normal TDL failure:
+                # /tdlstop is waiting for this worker to exit, not to fetch another task.
+                logger.debug("已取消的进程未启动：%s", type(exc).__name__)
+            else:
+                self.active_processes.add(process)
+                await self._reap(process, readers)
+            raise
+        self.active_processes.add(process)
+        completion = None
+        try:
+            readers = [asyncio.create_task(read_stream(process.stdout, stdout_lines, "stdout")),
+                       asyncio.create_task(read_stream(process.stderr, stderr_lines, "stderr"))]
+            async def complete():
+                await asyncio.gather(*readers)
+                return await process.wait()
+
+            completion = asyncio.create_task(complete())
+            # Keep external cancellation distinct from a child exit at the deadline.
+            done, _ = await asyncio.wait({completion}, timeout=TDL_TIMEOUT_SECONDS or None)
+            if not done:
+                diagnostics = " | ".join([*stderr_lines, *stdout_lines])[-1000:]
+                raise TimeoutError(f'TDL 超过 {TDL_TIMEOUT_SECONDS} 秒，已停止：{diagnostics}')
+            return completion.result(), "\n".join(stdout_lines).strip(), "\n".join(stderr_lines).strip()
+        finally:
+            async def cleanup_command():
+                if progress_task is not None:
+                    progress_task.cancel()
+                try:
+                    if completion is not None:
+                        completion.cancel()
+                        await asyncio.gather(completion, return_exceptions=True)
+                    await self._reap(process, readers)
+                finally:
+                    if progress_task is not None:
+                        await asyncio.gather(progress_task, return_exceptions=True)
+
+            cleanup = asyncio.create_task(cleanup_command())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
+
+    async def _reap(self, process, readers) -> None:
+        for reader in readers:
+            reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+
+        async def drain(stream):
+            while await stream.read(65536):
+                pass
+
+        # Keep draining even after cancellation, so a full OS pipe cannot deadlock wait().
+        drains = asyncio.gather(drain(process.stdout), drain(process.stderr), return_exceptions=True)
+        try:
+            if process.returncode is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=TDL_REAP_GRACE_SECONDS)
+                except asyncio.TimeoutError:
+                    if process.returncode is None:
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+        finally:
+            try:
+                await asyncio.wait_for(drains, timeout=TDL_REAP_GRACE_SECONDS)
+            except asyncio.TimeoutError:
+                # A descendant may still hold the write ends. Process exposes no public reader
+                # close API; close only its parent-side read transports before awaiting exit.
+                for fd in (1, 2):
+                    pipe = process._transport.get_pipe_transport(fd)
+                    if pipe is not None:
+                        pipe.close()
+            await process.wait()
+            self.active_processes.discard(process)
+
+    async def export_range(
+        self,
+        chat_id: int,
+        start_id: int,
+        end_id: int,
+        output_file: str,
+        progress_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+    ) -> tuple[bool, str]:
+        """导出消息 ID 范围到文件"""
+        ids_str = f"{start_id},{end_id}"
+        chat_arg = self.normalize_chat_id(chat_id)
+        cmd = [
+            self.tdl_path, "chat", "export",
+            "-c", chat_arg,
+            "-T", "id", "--all",
+            "-i", ids_str,
+            "-o", output_file,
+        ]
+        try:
+            return_code, out, err = await self._run_command(cmd, progress_callback)
+            if return_code == 0 and os.path.exists(output_file):
+                return True, out or f"导出成功: {output_file}"
+            return False, err or out or "导出失败"
+        except Exception as e:
+            logger.error(f"TDL export range 执行异常: {e}")
+            return False, str(e)
+
+    async def forward_from_export(
+        self,
+        export_file: str,
+        to_chat_id: int,
+        progress_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+        *, scope=None,
+    ) -> tuple[bool, str]:
+        """从导出文件转发"""
+        to_arg = self.normalize_chat_id(to_chat_id)
+        cmd = [
+            self.tdl_path, "forward",
+            "--from", export_file,
+            "--to", to_arg,
+            "--mode", "clone",
+            "--desc", "--single",  # Do not expand beyond the exported IDs. The input is still a batch.
+        ]
+        return await self._forward_receipt(cmd, progress_callback, scope=scope, target=int(to_arg))
+
+    async def forward_clone(
+        self,
+        from_link: str,
+        to_chat_id: int,
+        progress_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+        *, single: bool = False,
+    ) -> tuple[bool, str]:
+        to_arg = self.normalize_chat_id(to_chat_id)
+        cmd = [
+            self.tdl_path, "forward",
+            "--from", from_link.removesuffix("?single"),
+            "--to", to_arg,
+            "--mode", "clone",
+        ]
+        single = single or from_link.endswith('?single')  # extract_link persists the canonical form.
+        if single:
+            cmd.append("--single")
+        source, mid = self.parse_message_link(from_link)
+        scope = (source, {mid}) if single and source and mid else None
+        return await self._forward_receipt(cmd, progress_callback, single=single, scope=scope, target=int(to_arg))
+
+    async def download_media(self, link: str, output_file: str, *, on_progress=None) -> None:
+        # One explicit member, isolated directory, no album expansion or resume prompts.
+        path = Path(output_file)
+        cmd = [self.tdl_path, 'download', '--url', link, '--dir', str(path.parent),
+               '--template', path.name, '--restart']
+        options = {'on_record': on_progress} if on_progress is not None else {}
+        code, out, err = await self._run_command(cmd, **options)
+        if code or not path.is_file() or path.stat().st_size <= 0:
+            raise ValueError(f'TDL 媒体下载失败：{(err or out)[-1000:]}')
+
+    async def _forward_receipt(self, cmd, progress_callback, *, single=False, scope=None, target=None):
+        if progress_callback is not None:
+            cmd = [*cmd, '--disable-progress-ps']
+        failed, definite = {}, set()
+        clipped = overflow = False
+        sample_limit = 32
+        pattern = re.compile(r'\((-?\d{1,19})\):(\d{1,10})\s*->.*?\((-?\d{1,19})\)\s+error\s*:\s*(.*)', re.I)
+
+        def inspect(line):
+            nonlocal clipped, overflow
+            clipped |= isinstance(line, ClippedTDLRecord)
+            clean = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line)
+            match = pattern.search(clean)
+            if match:
+                key = (match[1], match[2])
+                # A timeout or a generic transport error can follow publication. Only count
+                # explicit rejections for the selected peer and the validated input IDs.
+                if (scope and not isinstance(line, ClippedTDLRecord) and int(match[1]) == scope[0]
+                        and int(match[3]) == target and int(match[2]) in scope[1]
+                        and re.search(r'(?i)^(?:denied$)|\b(?:CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|'
+                                      r'CHANNEL_PRIVATE|MESSAGE_ID_INVALID|CHAT_FORWARDS_RESTRICTED)\b', match[4])):
+                    definite.add(int(match[2]))
+                if key not in failed and len(failed) >= sample_limit:
+                    overflow = True
+                else:
+                    failed[key] = match[4][:300]
+
+        try:
+            code, out, err = await self._run_command(cmd, progress_callback, on_record=inspect)
+            if not clipped:
+                for line in (out + '\n' + err).splitlines():
+                    inspect(line)
+        except TDLNotStarted as exc:
+            return False, str(exc)
+        except Exception as e:
+            code, out, err = -1, '', str(e)
+        if failed:
+            ids = ', '.join(f'{src}/{mid}' for src, mid in failed)
+            detail = next(iter(failed.values()))
+            count = f'超过 {sample_limit} 条，仅列前 {sample_limit} 条' if overflow else f'{len(failed)} 条'
+            text = f'逐条报错 {count}：{ids}（{detail}）'
+            if single and definite:
+                return False, text
+            detail = UnconfirmedReceipt(text + '；其余消息可能已送达，请核对，不自动重发整批。')
+            detail.failed_members = definite
+            return False, detail
+        if code:
+            return False, UnconfirmedReceipt(f'TDL 未正常结束（{code}），不能确认投递结果：{err or out}')
+        if clipped:
+            return False, UnconfirmedReceipt('TDL 输出含超长记录，无法排除逐条错误；请核对目标频道，不自动重发。')
+        return False, UnconfirmedReceipt('TDL 命令已结束，但没有可核验的逐条投递回执；请核对目标频道，不自动重发。')
+
+
+# ─────────────────────────── TelegramBot ───────────────────────
+class TelegramBot:
+    def __init__(self):
+        self._startup_phase = '初始化'
+        self.client = RelayClient('relay-bot', API_ID, API_HASH)
+        self.user_client: Optional[RelayClient] = None
+        self.user_monitor_running = False
+        self._user_monitor_watch: Optional[asyncio.Task] = None
+        self.console_data = None
+        self.tdl = TDLDownloader()
+        self.target_chat_id: Optional[int] = TARGET_CHAT_ID
+        self.monitor_chat_ids: list[int] = MONITOR_CHAT_IDS.copy()
+        self.channel_pairs: dict[int, tuple[int, bool, int]] = {}  # source -> (target, enabled, since)
+        self.strict_pairs = False
+        self.legacy_resumed_at = 0
+        self.pairing_revision = 0
+        self.channel_names: dict[int, str] = {}  # Bare ID, shared across roles.
+        self.forward_log = ForwardLog()
+        self._pending_albums: set[tuple[int, int]] = set()
+        self._album_processed: dict[tuple[int, int], None] = {}
+        self._album_read_ready_at: dict[str, float] = {}
+        self._forward_status_ids: dict[tuple[int, int], None] = {}
+        self._bot_message_ids: dict[tuple[int, int], None] = {}
+        self._stopping = False
+        self._delete_tasks: set[asyncio.Task] = set()
+        self.restart_requested = False
+        self._bot_handlers_registered = False
+        self._bot_username: Optional[str] = None
+        self._monitor_db_lock = asyncio.Lock()
+        self._monitor_message_map: Optional[MonitorMessageMap] = None
+        self._monitor_cleanup_task: Optional[asyncio.Task] = None
+        self._admission_alert = None
+        self._admission_failures = deque(maxlen=20)
+        self._admission_failure_count = 0
+        self.task_queue = TaskQueue(self)
+        self.file_staging = None
+        bot_id = BOT_TOKEN.partition(':')[0]
+        self.admin_panel = AdminPanel(self, bot_id=int(bot_id) if bot_id.isdecimal() else 0,
+                                      allowed=lambda uid: not self._stopping and uid in ADMIN_IDS,
+                                      home=START_MESSAGE_ADMIN, guide=HELP_MESSAGE_ADMIN,
+                                      source_id=parse_monitor_chat_id, post_link=parse_private_channel_link,
+                                      export_range=parse_export_range_args)
+
+    # ── Link utilities ──────────────────────────────────────────
+
+    def extract_link(self, text: str) -> Optional[str]:
+        if not text:
+            return None
+        match = TELEGRAM_LINK_PATTERN.search(text)
+        if not match:
+            return None
+        # Never strip a routing query and silently submit the parent post instead.
+        query = re.match(r"/?\?([^\s#]*)", text[match.end():])
+        if query and targets_submessage(query[1]):
+            return None
+        link = match.group(0)
+        if TDLDownloader.parse_message_link(link)[1] is None:
+            return None
+        if any(kw in link.lower() for kw in EXCLUDE_KEYWORDS):
+            return None
+        if query and any(k.lower() == 'single' for k, _ in parse_qsl(query[1], keep_blank_values=True)):
+            return link + '?single'
+        return link
+
+    async def resolve_link(self, event) -> Optional[str]:
+        message = event.message
+        fwd = message.forward
+        if fwd:
+            peer, mid = getattr(fwd, 'from_id', None), getattr(fwd, 'channel_post', None)
+            if (isinstance(peer, types.PeerChannel) and 0 < peer.channel_id <= MAX_CHANNEL_ID
+                    and type(mid) is int and 0 < mid < 2**31):
+                return f"https://t.me/c/{peer.channel_id}/{mid}"
+            # A forwarded caption is content, not evidence of that post's origin.
+            return None
+        return self.extract_link(message.text or "")
+
+    @staticmethod
+    def normalize_source_chat_id(chat_id: int) -> int:
+        return utils.get_raw_peer_id(chat_id)
+
+    def is_monitor_post(self, message) -> bool:
+        return (
+            bool(message.post)
+            and isinstance(message.peer_id, types.PeerChannel)
+            and self.has_monitor_chat_id(message.peer_id.channel_id)
+        )
+
+    def has_monitor_chat_id(self, chat_id: int) -> bool:
+        normalized_chat_id = self.normalize_source_chat_id(chat_id)
+        if self.strict_pairs:
+            pair = self.channel_pairs.get(normalized_chat_id)
+            return bool(pair and pair[1])
+        return any(self.normalize_source_chat_id(source_id) == normalized_chat_id for source_id in self.monitor_chat_ids)
+
+    async def resolve_channel(self, value: str) -> tuple[int, str]:
+        ref = parse_reference(value)
+        if isinstance(ref.peer, int):
+            return ref.peer, ''
+        client = self.user_client if self.is_user_monitor_active() else self.client
+        if not client.is_connected():
+            raise ValueError('Telegram 账号尚未连接；可以直接填写频道数字 ID。')
+        try:
+            entity = await asyncio.wait_for(client.get_entity('@' + ref.peer), timeout=6)
+        except (errors.RPCError, ValueError, OSError, asyncio.TimeoutError) as exc:
+            raise ValueError('无法查询公开频道：请检查用户名、账号连接或稍后再试。') from exc
+        if not isinstance(entity, types.Channel) or not entity.broadcast:
+            raise ValueError('这个用户名不是广播频道，未保存。')
+        return entity.id, entity.title
+
+    def channel_label(self, chat_id: int | None, *, name_limit=None) -> str:
+        if not chat_id:
+            return '未设置'
+        channel = numeric_channel(str(chat_id))
+        name = self.channel_names.get(channel)
+        if name and name_limit is not None and len(name) > name_limit:
+            name = name[:name_limit - 1] + '…'
+        display_id = channel if channel is not None else chat_id
+        return f'{name}（{display_id}）' if name else str(display_id)
+
+    def source_channel_label(self, link: str, source=None) -> str:
+        if source:
+            return self.channel_label(source)
+        if link.startswith('chat_id:'):
+            source = numeric_channel(link.removeprefix('chat_id:'))
+            if source:
+                return self.channel_label(source)
+        link_source, post = self.tdl.parse_message_link(link)
+        if link_source:
+            return self.channel_label(link_source)
+        if post:
+            # Older records and pending public links can have a handle but no known numeric ID.
+            return '@' + link.strip().split('/')[3]
+        return '未识别频道'
+
+    def history_channel_labels(self, row):
+        return dict(source_label=self.source_channel_label(row['from'], row.get('source_channel')),
+                    target_label=self.channel_label(row['to']))
+
+    def transfer_context(self, link, target, *, source=None, first=None):
+        """Format display text only. Use the task destination, never the current default."""
+        link_source, post = self.tdl.parse_message_link(link)
+        source = source or link_source
+        source_label = self.source_channel_label(link, source)
+        target_label = self.channel_label(target)
+        text = f'来源：{source_label}\n目标：{target_label}'
+        # Numeric range submissions historically store chat_id:<id>, which is not a link.
+        source_post = link if post else post_url(source, first)
+        if source_post:
+            text += f'\n源帖：\n{source_post}'
+        return text
+
+    def add_monitor_chat_id(self, chat_id: int, name=None) -> bool:
+        if self.has_monitor_chat_id(chat_id):
+            return False
+        self.update_channels(sources=[*self.monitor_chat_ids, chat_id],
+                             names={chat_id: name} if name is not None else None)
+        return True
+
+    def remove_monitor_chat_id(self, chat_id: int) -> bool:
+        normalized_chat_id = self.normalize_source_chat_id(chat_id)
+        before = len(self.monitor_chat_ids)
+        new_sources = [
+            source_id for source_id in self.monitor_chat_ids
+            if self.normalize_source_chat_id(source_id) != normalized_chat_id
+        ]
+        self.update_channels(sources=new_sources)
+        return len(self.monitor_chat_ids) != before
+
+    @staticmethod
+    def validate_channel_pairs(pairs, default_target=None):
+        if any(type(src) is not int or not 1 <= src <= MAX_CHANNEL_ID or
+               type(dst) is not int or not 1 <= dst <= MAX_CHANNEL_ID for src, (dst, _, _) in pairs.items()):
+            raise ValueError('请填写有效的源频道和目标频道 ID。')
+        targets = {target for target, _, _ in pairs.values()}
+        if len(targets) != len(pairs):
+            raise ValueError('每个目标频道只能绑定一个源频道。')
+        if targets.intersection(pairs):
+            raise ValueError('源频道不能同时作为自动配对的目标频道。')
+        if default_target is not None and default_target in pairs:
+            raise ValueError('手动转发的默认目标不能同时作为自动配对的源频道。')
+
+    def load_channel_pairs(self, saved):
+        records = saved.get('pairs', [])
+        strict = saved.get('strict_pairs', False)
+        resumed_at = saved.get('legacy_resumed_at', 0)
+        if (not isinstance(records, list) or type(strict) is not bool
+                or type(resumed_at) is not int or resumed_at < 0):
+            raise ValueError('频道配对配置无效，未覆盖原配置。')
+        pairs = {}
+        for row in records:
+            if not isinstance(row, dict):
+                raise ValueError('频道配对配置无效，未覆盖原配置。')
+            source, target = (numeric_channel(str(row.get(key))) for key in ('source', 'target'))
+            enabled, since = row.get('enabled'), row.get('since', 0)
+            if not source or not target or source in pairs or type(enabled) is not bool or type(since) is not int or since < 0:
+                raise ValueError('频道配对配置无效，未覆盖原配置。')
+            pairs[source] = (target, enabled, since)
+        self.validate_channel_pairs(pairs, self.monitor_target_channel_id() if strict else None)
+        self.channel_pairs, self.strict_pairs = pairs, strict
+        self.legacy_resumed_at = resumed_at
+
+    def pairing_state(self):
+        legacy = {self.normalize_source_chat_id(cid) for cid in self.monitor_chat_ids}
+        return dict(strict=self.strict_pairs, revision=self.pairing_revision,
+                    missing=[str(cid) for cid in sorted(legacy - {src for src, pair in self.channel_pairs.items() if pair[1]})],
+                    rows=[dict(source=str(src), target=str(target), enabled=enabled)
+                          for src, (target, enabled, _) in sorted(self.channel_pairs.items())])
+
+    def change_channel_pair(self, action, source=None, target=None, *, expected, source_title='', target_title=''):
+        if type(expected) is not int or expected != self.pairing_revision:
+            raise ValueError('频道配置已改变，请刷新后重新确认。')
+        pairs, strict = self.channel_pairs.copy(), self.strict_pairs
+        now = int(time.time())
+        if action == 'activate':
+            if strict:
+                raise ValueError('已经在使用严格一对一配对。')
+            if not any(pair[1] for pair in pairs.values()) or self.pairing_state()['missing']:
+                raise ValueError('请先为所有现有监听源配置并启用配对。')
+            pairs = {src: (dst, enabled, now) for src, (dst, enabled, _) in pairs.items()}
+            strict = True
+        elif action == 'deactivate':
+            if not strict:
+                raise ValueError('严格一对一已关闭。')
+            strict = False
+        elif action == 'add':
+            if source in pairs:
+                raise ValueError('此源频道已有配对，请编辑原配对。')
+            pairs[source] = (target, True, now)
+        elif source not in pairs:
+            raise ValueError('频道配对已不存在，请刷新。')
+        else:
+            old_target, enabled, since = pairs[source]
+            if action == 'edit':
+                pairs[source] = (target, enabled, since if target == old_target else now)
+            elif action == 'toggle':
+                pairs[source] = (old_target, not enabled, now if not enabled else since)
+            elif action == 'delete':
+                del pairs[source]
+            else:
+                raise ValueError('无效的频道配对操作。')
+        names = {}
+        if action in ('add', 'edit'):
+            for cid, title in ((source, source_title), (target, target_title)):
+                if cid in self.channel_names or not title:
+                    continue
+                # Recognized titles are defaults. Normalize them to the existing remark format.
+                printable = ''.join(char if char.isprintable() else ' ' for char in title)
+                if name := ' '.join(printable.split())[:48].strip():
+                    names[cid] = name
+        self.update_channels(pairs=pairs, strict_pairs=strict, names=names)
+
+    def update_channels(self, *, target=None, sources=None, names=None, pairs=None, strict_pairs=None):
+        target = self.target_chat_id if target is None else target
+        if sources is not None and self.strict_pairs:
+            raise ValueError('已启用严格一对一，请在「频道配对」管理监听源。')
+        sources = self.monitor_chat_ids if sources is None else sources
+        pairs = self.channel_pairs if pairs is None else pairs
+        strict = self.strict_pairs if strict_pairs is None else strict_pairs
+        resumed_at = int(time.time()) if self.strict_pairs and not strict else self.legacy_resumed_at
+        default = self.normalize_source_chat_id(target) if target is not None else None
+        self.validate_channel_pairs(pairs, default if strict else None)
+        active = {self.normalize_source_chat_id(cid) for cid in sources}
+        active.update(pairs)
+        active.update(dst for dst, _, _ in pairs.values())
+        if target is not None:
+            active.add(self.normalize_source_chat_id(target))
+        labels = {cid: name for cid, name in self.channel_names.items() if cid in active}
+        for cid, name in (names or {}).items():
+            bare = self.normalize_source_chat_id(cid)
+            if bare not in active:
+                raise ValueError('该频道已不在目标或监听列表中')
+            if not isinstance(name, str) or (name and not name.isprintable()) or len(name.strip()) > 48:
+                raise ValueError('频道备注限 48 个可打印字符，不支持换行')
+            if name.strip():
+                labels[bare] = name.strip()
+            else:
+                labels.pop(bare, None)
+        if self.console_data is not None:
+            saved = {'target': target, 'sources': sources, 'names': labels}
+            if pairs or strict:
+                saved.update(strict_pairs=strict, pairs=[dict(source=src, target=dst, enabled=on, since=since)
+                                                        for src, (dst, on, since) in sorted(pairs.items())])
+            if resumed_at:
+                saved['legacy_resumed_at'] = resumed_at
+            accounts.private_write(self.console_data / 'channels.json', saved)
+        if (target, sources, pairs, strict) != (self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs):
+            self.pairing_revision += 1
+        self.target_chat_id, self.monitor_chat_ids, self.channel_names = target, sources, labels
+        self.channel_pairs, self.strict_pairs = pairs, strict
+        self.legacy_resumed_at = resumed_at
+
+    def format_monitor_chat_ids(self) -> str:
+        if self.strict_pairs:
+            enabled = sum(pair[1] for pair in self.channel_pairs.values())
+            return f'📡 严格一对一已启用（{enabled}/{len(self.channel_pairs)} 组启用）。请在「频道配对」查看和管理。'
+        if not self.monitor_chat_ids:
+            return (
+                "ℹ️ 尚未配置自动监听源频道\n\n"
+                "用法：\n"
+                "/monitor add <源频道>\n"
+                "/monitor del <源频道>"
+            )
+        total = len(self.monitor_chat_ids)
+        lines = [f"📡 当前自动监听源频道（共 {total} 个）：\n"]
+        remaining_bytes = 6800  # UTF-16; reserve room for status and command receipts.
+        shown = 0
+        for chat_id in self.monitor_chat_ids[:200]:
+            line = f"- {self.channel_label(chat_id)}\n"
+            remaining_bytes -= len(line.encode('utf-16-le'))
+            if remaining_bytes < 0:
+                break
+            lines.append(line)
+            shown += 1
+        if total > shown:
+            lines.append(f"… 另有 {total - shown} 个；可在管理面板的「点选移除」中翻页查看。\n")
+        if self.is_user_monitor_active():
+            lines.append("\n监听客户端：用户账号与 Bot 同时接收，各自使用本账号的频道权限。\n")
+        elif self.user_client:
+            lines.append("\n监听客户端：Bot 回退监听（用户账号当前不可用）\n")
+        else:
+            lines.append("\n监听客户端：bot 推送监听\n")
+        return "".join(lines)
+
+    async def notify_admins(self, text: str) -> None:
+        for admin_id in ADMIN_IDS:
+            try:
+                await asyncio.wait_for(self.client.send_message(admin_id, text), STATUS_RPC_TIMEOUT)
+            except Exception as e:
+                logger.error('向管理员发送通知失败（%s）', type(e).__name__)
+
+    def schedule_cleanup(self, action, delay: int):
+        """One process-local timer, governed by the global switch and shutdown."""
+        if self._stopping or not AUTO_DELETE_BOT_MESSAGES or delay <= 0:
+            return None
+
+        async def later():
+            await asyncio.sleep(delay)
+            try:
+                await action()
+            except Exception:
+                logger.debug('自动清理消息失败', exc_info=True)
+
+        job = asyncio.create_task(later())
+        self._delete_tasks.add(job)
+        job.add_done_callback(self._delete_tasks.discard)
+        return job
+
+    def schedule_delete(self, message, delay: int) -> None:
+        if message:
+            self.schedule_cleanup(lambda: message.delete(), delay)
+
+    def schedule_panel_receipt(self, message, kind):
+        delay = {'command': AUTO_DELETE_COMMAND_SECONDS, 'error': AUTO_DELETE_ERROR_SECONDS,
+                 'sync': AUTO_DELETE_SYNC_RECEIPT_SECONDS}[kind]
+        self.schedule_delete(message, delay)
+
+    def schedule_status_delete(self, message, failed: bool = False) -> None:
+        delay = AUTO_DELETE_ERROR_SECONDS if failed else AUTO_DELETE_STATUS_SECONDS
+        self.schedule_delete(message, delay)
+
+    def schedule_command_delete(self, message) -> None:
+        self.schedule_delete(message, AUTO_DELETE_COMMAND_SECONDS)
+
+    def remember_forward_status(self, chat_id: int, message_id: int) -> None:
+        self._forward_status_ids[(chat_id, message_id)] = None
+        if len(self._forward_status_ids) > 1024:
+            self._forward_status_ids.pop(next(iter(self._forward_status_ids)))
+
+    def is_user_monitor_active(self) -> bool:
+        return self.user_monitor_running and self.user_client is not None and self.user_client.is_connected()
+
+    def monitor_target_channel_id(self) -> Optional[int]:
+        if not self.target_chat_id:
+            return None
+        return utils.get_raw_peer_id(self.target_chat_id)
+
+    def automatic_target(self, source: int) -> Optional[int]:
+        if not self.strict_pairs:
+            return self.monitor_target_channel_id()
+        pair = self.channel_pairs.get(source)
+        return pair[0] if pair and pair[1] else None
+
+    async def _admit_monitor(self, event, source, target, ids, *, mode, grouped_id=None, album_member=False):
+        queue = self.task_queue
+        epoch = queue.admission_epoch
+        link = f'https://t.me/c/{source}/{ids[0]}'
+        for delay in (0, *MONITOR_ADMISSION_DELAYS):
+            if delay:
+                await asyncio.sleep(delay)
+            if self._stopping or epoch != queue.admission_epoch:
+                return False
+            position = await queue.add_task(event, link, None, event.chat_id, mode=mode, message_ids=ids,
+                                            source_chat_id=source, target_chat_id=target, grouped_id=grouped_id,
+                                            album_member=album_member)
+            if position is not None:
+                return True
+        self._admission_failures.append(f'{mode}：{source}/{",".join(map(str, ids))} → {target}')
+        self._admission_failure_count += 1
+        if self._admission_alert is None or self._admission_alert.done():
+            self._admission_alert = asyncio.create_task(self._report_admission_failures())
+        return False
+
+    def _log_admission_failures(self):
+        text = (f'⚠️ {self._admission_failure_count} 个监听任务未能持久化（最近 20 项）：\n'
+                + '\n'.join(self._admission_failures) + '\n请检查数据卷后核对源帖；未自动补发。')
+        self._admission_failures.clear()
+        self._admission_failure_count = 0
+        logger.error('%s', text)
+        return text
+
+    async def _report_admission_failures(self):
+        while self._admission_failure_count:
+            await asyncio.sleep(MONITOR_ALERT_WINDOW)
+            await self.notify_admins(self._log_admission_failures()[:3900])
+
+    async def enqueue_monitor_post(self, event, messages, *, edited: bool = False, album_member: bool = False) -> None:
+        if self._stopping or not messages:
+            return
+        message = messages[0]
+        if not self.is_monitor_post(message) or (event.chat_id, message.id) in self._forward_status_ids:
+            return
+        source_id = message.peer_id.channel_id
+        target_id = self.automatic_target(source_id)
+        if target_id is None or target_id == source_id:
+            logger.warning("跳过频道同步：未配置目标频道或目标就是源频道，source=%s", source_id)
+            return
+        # Only observed posts of this source may be forwarded, never inferred adjacent IDs.
+        members = {m.id: m for m in messages if m.peer_id == message.peer_id and m.grouped_id == message.grouped_id}
+        copy_allowed = not edited
+        since = self.channel_pairs[source_id][2] if self.strict_pairs else self.legacy_resumed_at
+        if since:
+            for mid, item in list(members.items()):
+                date = getattr(item, 'date', None)
+                if date is not None and date.timestamp() < since:
+                    if message.grouped_id is not None:
+                        # A route change must never turn an observed album into a partial album.
+                        copy_allowed = False
+                    if edited or getattr(item, 'edit_date', None) is not None:
+                        async with self._monitor_db_lock:
+                            mapped = self.monitor_message_map().get(source_id, mid, target_id)
+                        if mapped is not None:
+                            await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+                    del members[mid]
+        if not members:
+            return
+        epoch = self.task_queue.admission_epoch
+        if copy_allowed:
+            ids = sorted(members)
+            await self._admit_monitor(event, source_id, target_id, ids, mode='monitor_copy',
+                                      grouped_id=message.grouped_id, album_member=album_member)
+        # NewMessage can be an edited snapshot of an already mapped post. Copy dedup alone
+        # would leave its caption stale. Always read the actual latest content in the worker.
+        for mid, item in members.items():
+            if epoch != self.task_queue.admission_epoch:
+                return
+            if edited or getattr(item, "edit_date", None) is not None:
+                await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+
+    def register_monitor_events(self, client: RelayClient, *, fallback: bool = False) -> None:
+        def selected():
+            return fallback or (client is self.user_client and self.is_user_monitor_active())
+
+        @client.on(EventKind.ALBUM)
+        async def monitor_album(event):
+            if selected():
+                await self.enqueue_monitor_post(event, event.messages)
+
+        @client.on(EventKind.EDITED_MESSAGE)
+        async def monitor_edit(event):
+            if selected():
+                await self.enqueue_monitor_post(event, [event.message], edited=True)
+
+    async def get_monitor_channel_peer(self, client: RelayClient, channel_id: int):
+        try:
+            return await client.get_input_entity(types.PeerChannel(channel_id=channel_id))
+        except (ValueError, errors.PeerIdInvalid, errors.ChannelInvalid) as exc:
+            # 用户 session 初次运行时可能尚未缓存频道的 access hash。
+            if client is not self.client:
+                async for dialog_id in client.iter_dialogs():
+                    if utils.get_channel_id(dialog_id) == channel_id:
+                        return await client.get_input_entity(types.PeerChannel(channel_id=channel_id))
+            raise MonitorPeerMissing(f'频道 {channel_id} 的实体尚未缓存') from exc
+
+    async def monitor_route(self, task, preferred=None):
+        """Resolve both peers on one connected account before any write; never transfer access hashes."""
+        clients = [self.client]
+        if self.is_user_monitor_active():
+            clients = [self.client, self.user_client] if (preferred or task.observer) == 'bot' else [self.user_client, self.client]
+        clients = [c for c in clients if ('bot' if c is self.client else 'user') != task.refused_role]
+        if not clients:
+            raise ValueError('没有其他在线且可用的发送账号')
+        missing = None
+        for client in clients:
+            try:
+                source = await self.monitor_source_peer(client, task.event, task.source_chat_id)
+                target = await self.get_monitor_channel_peer(client, task.target_chat_id)
+                return client, source, target
+            except (MonitorPeerMissing, ValueError) as exc:
+                missing = MonitorPeerMissing(str(exc))
+            except errors.ChannelPrivate:
+                if client is clients[-1] and missing is None:
+                    raise
+        raise missing or MonitorPeerMissing('无法解析源或目标频道')
+
+    async def monitor_source_peer(self, client, event, source_id):
+        if event is not None and client is event.client and event.chat_id == utils.get_peer_id(types.PeerChannel(channel_id=source_id)):
+            peer = await event.get_input_chat()
+            if peer is not None:
+                return peer
+        # A cache miss can return None. Never read a channel-scoped message ID without its peer.
+        return await self.get_monitor_channel_peer(client, source_id)
+
+    async def report_monitor_status(self, text: str, *, failed: bool = False) -> None:
+        if ADMIN_IDS:
+            try:
+                status_msg = await asyncio.wait_for(self.client.send_message(ADMIN_IDS[0], text, parse_mode=None, link_preview=False), STATUS_RPC_TIMEOUT)
+                self.schedule_status_delete(status_msg, failed=failed)
+            except Exception as exc:
+                logger.debug("发送频道同步状态失败：%s", exc)
+
+    @staticmethod
+    async def edit_monitor_message(client, target_peer, target_msg_id, current, before_send=None, *, verify=False,
+                                   cloned=False, replacement=None, target=None) -> None:
+        file = replacement if cloned else monitor_visual_media(current.media)
+        if file is not None or verify:
+            if target is None:
+                target = await client.get_messages(target_peer, ids=target_msg_id)
+            if target is None or isinstance(target, types.MessageEmpty):
+                raise ValueError(f"目标消息 {target_msg_id} 已删除或不可读取，不能原地编辑")
+            previous = monitor_visual_media(target.media)
+            # 同一媒体重新读取时 file_reference 可以变化；仅改说明不重新挂载媒体。
+            if (file is not None and type(previous) is type(file) and previous.id.id == file.id.id and
+                    bool(previous.spoiler) == bool(file.spoiler)):
+                file = None
+            if (verify and file is None and (current.raw_text or '') == (target.raw_text or '')
+                    and (current.entities or []) == (target.entities or [])
+                    and isinstance(current.media, types.MessageMediaWebPage) == isinstance(target.media, types.MessageMediaWebPage)):
+                return
+        if before_send:
+            before_send()
+        try:
+            await client.edit_message(
+                target_peer, target_msg_id, text=current.raw_text or "", file=file,
+                formatting_entities=current.entities or [], parse_mode=None,
+                link_preview=isinstance(current.media, types.MessageMediaWebPage),
+            )
+        except errors.MessageNotModified:
+            pass
+
+    async def release_rejected_request(self, task, request) -> None:
+        async with self._monitor_db_lock:
+            self.monitor_message_map().release_rejected(task.source_chat_id, task.target_chat_id,
+                                                        dict(zip(request.id, request.random_id)))
+
+    def defer_flooded_copy(self, task, exc, rejected: Optional[RejectedCopy] = None) -> bool:
+        if task.retries >= 2:
+            return False
+        task.rejected_copy = rejected
+        delay = max(1, exc.seconds)
+        self.task_queue.retry_later(task, delay)
+        logger.warning("频道复制限流，%s 秒后重试（%s/2）：%s", delay, task.retries, task.link)
+        return True
+
+    async def defer_copy_preparation(self, task, exc, stage):
+        """Only for a read/upload preparation known not to have published a target post."""
+        delay = max(1, exc.seconds)
+        if not self.defer_flooded_copy(task, exc):
+            raise ValueError(f'{stage}仍被 Telegram 限流（要求等待 {delay} 秒）；'
+                             '本任务的重试次数已用完，未发布目标帖。') from exc
+        await self.report_monitor_status(f'⏳ {stage}遇到限流，{delay} 秒后重试。尚未发布，无需重新提交。\n'
+            f'重试：{task.retries}/2\n{self.monitor_context(task)}')
+
+    def monitor_context(self, task, mapped=None, *, album_member=False):
+        text = self.transfer_context(task.link, task.target_chat_id, source=task.source_chat_id)
+        target_link = post_url(task.target_chat_id, mapped, album_member)
+        return text + (f'\n目标帖：\n{target_link}' if target_link else '')
+
+    async def report_copy_success(self, task, delivery, pairs):
+        # Only called after the per-member receipts and mappings have been confirmed.
+        delivery.members = pairs
+        targets = [pairs[mid] for mid in sorted(pairs)]
+        self.forward_log.add(task.link, task.target_chat_id, True, target_message_id=targets[0], delivery=delivery)
+        links = '\n'.join(target_post_ref(task.target_chat_id, mid, album_member=delivery.album) for mid in targets)
+        await self.report_monitor_status(f'✅ 自动复制成功 · 已发布 {len(targets)} 条消息\n{self.monitor_context(task)}\n目标帖：\n{links}')
+
+    async def clone_restricted_posts(self, task: ForwardTask, reserved: dict[int, int],
+                                     client, source_peer, target_peer, delivery: Delivery) -> None:
+        """Republish with this session; only media needs a TDL download."""
+        source_id, target_id = task.source_chat_id, task.target_chat_id
+        reserved = dict(reserved)
+        publishing = False
+        preparation_wait = None
+        stage = '读取源帖时'
+        delivery.route = '重新发布（尚未确定内容类型）'
+        logger.info('源帖不支持直接复制，正在读取源帖：%s', task.link)
+        try:
+            posts = await source_posts(client, source_peer, task.message_ids, task.grouped_id)
+            ids = [p.id for p in posts]
+            if task.grouped_id is not None and ids != task.album_event_ids:
+                raise AlbumNotReady('重新发布前发现相册成员已变化')
+            async with self._monitor_db_lock:
+                mappings = self.monitor_message_map()
+                # Previously sent/uncertain members cannot be joined into a new album safely.
+                if any(mid not in reserved and mappings.copy_state(source_id, mid, target_id)
+                       != TaskStatus.PENDING for mid in ids):
+                    raise ValueError('相册已有已发送或待核对成员，未重复或拆散发送，请人工核对')
+                task.message_ids = ids
+                self.task_queue.journal.save(task, 'sending')
+                reserved.update(mappings.reserve(source_id, target_id, [i for i in ids if i not in reserved]))
+                if set(reserved) != set(ids):
+                    raise ValueError('相册成员未能完整预留，未发送')
+            if self.console_data is not None:
+                delivery.route = 'TDL clone'
+                if not accounts.summary(self.console_data)['tdl']:
+                    raise ValueError('尚未在网页扫码授权 TDL，未发布')
+                async with self._monitor_db_lock:
+                    self.monitor_message_map().start_tdl_upload(source_id, target_id, reserved)
+                    publishing = True
+                try:
+                    pairs = await relay_delivery.clone(self, task, source_id, ids)
+                    async with self._monitor_db_lock:
+                        self.monitor_message_map().remember(source_id, target_id, pairs, 'tdl:' + pairs.actor,
+                                                            album_member=task.grouped_id is not None)
+                    self.task_queue.record_copy_result(task, [])
+                except Exception as exc:
+                    raise CopyOutcomeUnknown('TDL clone 回执待核对，不自动重发：' + str(exc)) from exc
+                await self.task_queue.reconcile_early_edits(task, pairs)
+                task.status = TaskStatus.COMPLETED
+                await self.report_copy_success(task, delivery, pairs)
+                return
+            publisher = 'Bot 发布' if client is self.client else '用户账号发布'
+            has_media = any(media_key(p) != 'text' for p in posts)
+            delivery.route = f'TDL 下载、{publisher}' if has_media else f'{publisher}文字'
+            action = '将下载媒体后上传到目标频道' if has_media else '将重新发布文字到目标频道'
+            await self.report_monitor_status(f'源帖不支持直接复制，{action}。\n{self.monitor_context(task)}')
+            with tempfile.TemporaryDirectory(prefix='monitor-tdl-') as directory:
+                stage = '准备媒体时'
+                media = await upload_batch(self.tdl, client, source_peer, target_peer, source_id, posts, directory)
+                # Re-read after slow transfers: latest caption, never attach an obsolete media snapshot.
+                stage = '发布前复核源帖时'
+                latest = {p.id: p for p in await source_posts(client, source_peer, ids, task.grouped_id)}
+                if task.grouped_id is not None and set(latest) != set(ids):
+                    raise AlbumNotReady('下载期间发现更多相册成员')
+                if any(media_key(latest[p.id]) != media_key(p) for p in posts):
+                    raise ValueError('发布前发现源媒体或相册已变化，未发送，请重新同步')
+                posts = [latest[mid] for mid in ids]
+                request = publish_request(target_peer, posts, media, reserved)
+                async with self._monitor_db_lock:
+                    if self._stopping:
+                        raise asyncio.CancelledError
+                    # Set before commit: an uncertain commit must not enable a duplicate send.
+                    publishing = True
+                    try:
+                        self.monitor_message_map().start_tdl_upload(source_id, target_id, reserved)
+                    except Exception as exc:
+                        raise CopyOutcomeUnknown('未能确认发送意图已落库，未启动发布；请核对数据库状态') from exc
+                pairs = {}
+                try:
+                    sent = await client(request)
+                    pairs = receipt_pairs(sent, reserved)
+                    async with self._monitor_db_lock:
+                        mappings = self.monitor_message_map()
+                        mappings.remember(source_id, target_id, pairs,
+                            'bot' if client is self.client else 'user', {p.id: media_key(p) for p in posts},
+                            {mid: uploaded_media_key(media[mid]) for mid in pairs}, album_member=task.grouped_id is not None)
+                        unknown = [mid for mid in ids if mappings.copy_state(source_id, mid, target_id)
+                                   != TaskStatus.COMPLETED]
+                    self.task_queue.record_copy_result(task, unknown)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    raise CopyOutcomeUnknown(f'{delivery.route}：发布结果须核对，不自动重发：{exc}', confirmed_pairs=pairs) from exc
+                await self.task_queue.reconcile_early_edits(task, pairs)
+                if unknown:
+                    raise CopyOutcomeUnknown.missing_confirmations(delivery.route, unknown, pairs)
+        except FLOOD_WAIT as exc:
+            if publishing:
+                raise  # Never requeue a publication via the preparation retry path.
+            preparation_wait = exc
+        finally:
+            if not publishing:
+                # Downloads and uploadMedia do not publish any channel posts.
+                async with self._monitor_db_lock:
+                    self.monitor_message_map().release_rejected(source_id, target_id, reserved)
+        if preparation_wait is not None:
+            # Only now are both the rejected native send and its reservations cleared.
+            # retry_later must journal a pending job with its deadline, not an in-flight send.
+            task.send_started = False
+            await self.defer_copy_preparation(task, preparation_wait, stage)
+            return
+        task.status = TaskStatus.COMPLETED
+        await self.report_copy_success(task, delivery, pairs)
+
+    async def _edit_mapped_post(self, task, client, source_peer, target_peer, mapped, cloned_keys):
+        cloned_key, target_key = cloned_keys
+        source_msg_id = task.message_ids[0]
+        source_id = task.source_chat_id
+        current = await client.get_messages(source_peer, ids=source_msg_id)
+        if current is None or isinstance(current, types.MessageEmpty):
+            raise ValueError(f"源帖 {source_msg_id} 已删除或不可读取，未修改目标消息 {mapped}")
+        if cloned_key is None:
+            await self.edit_monitor_message(client, target_peer, mapped, current,
+                partial(self.task_queue.begin_send, task), verify=task.verify_edit)
+        else:
+            key = media_key(current)
+            if key == 'text' and cloned_key != 'text':
+                # Omitting media on EditMessage changes the caption, not the attachment.
+                raise ValueError('源帖附件已移除；不支持将带媒体的目标帖原地改为纯文字，未修改目标帖')
+            target = None
+            replace_media = key != cloned_key and key != 'text'
+            if task.verify_edit:
+                target = await client.get_messages(target_peer, ids=mapped)
+                if target is None or isinstance(target, types.MessageEmpty):
+                    raise ValueError(f'无法读取目标消息 {mapped}，不能核验编辑')
+                actual = media_key(target)
+                if key == 'text':
+                    if actual != 'text':
+                        raise ValueError('目标帖仍有附件，不能仅凭文字确认编辑')
+                    target_key = 'text'
+                else:
+                    # A lost edit may have changed the target even if the source reverted (A -> B -> A).
+                    expected = target_key if key == cloned_key else None
+                    if task.edit_media_intent and task.edit_media_intent[0] == key:
+                        expected = task.edit_media_intent[1]
+                    if expected is None:
+                        raise ValueError('没有与当前源媒体对应的目标媒体指纹，无法核验编辑')
+                    target_key = expected
+                    replace_media = actual != expected
+            with tempfile.TemporaryDirectory(prefix='monitor-edit-') as directory:
+                replacement = None
+                if replace_media:
+                    media = await upload_batch(self.tdl, client, source_peer, target_peer, source_id, [current], directory)
+                    replacement = media[source_msg_id]
+                    target_key = uploaded_media_key(replacement)
+                    latest = await client.get_messages(source_peer, ids=source_msg_id)
+                    if latest is None or isinstance(latest, types.MessageEmpty):
+                        raise ValueError('下载期间源帖已删除，未编辑目标消息')
+                    if media_key(latest) != key:
+                        raise errors.FileReferenceExpired(None)
+                    current = latest
+                # begin_send journals these keys before the edit RPC, never the file reference/access hash.
+                task.edit_media_intent = [key, target_key] if target_key is not None else None
+                await self.edit_monitor_message(client, target_peer, mapped, current,
+                    partial(self.task_queue.begin_send, task), verify=task.verify_edit,
+                    cloned=True, replacement=replacement, target=target)
+            if (key, target_key) != cloned_keys:
+                task.verify_edit = True  # A DB failure after the RPC must not discard its journaled intent.
+                async with self._monitor_db_lock:
+                    self.monitor_message_map().update_cloned_media_keys(*task.edit_key, key, target_key)
+
+    async def process_monitor_task(self, task: ForwardTask) -> None:
+        source_id, target_id = task.source_chat_id, task.target_chat_id
+        message_ids = task.message_ids
+        original_link = task.link
+        log_ids = message_ids
+        delivery = Delivery('自动复制', '原生复制', album=task.grouped_id is not None)
+        if self.console_data is not None:
+            delivery.job_id = task.job_id
+        mapped, album_member = None, False
+        try:
+            if task.mode == "monitor_edit":
+                source_msg_id = message_ids[0]
+                async with self._monitor_db_lock:
+                    m = self.monitor_message_map()
+                    mapped, album_member = m.mapped_post(*task.edit_key)
+                    sender_role = m.sender_role(*task.edit_key) if mapped is not None else None
+                    cloned_keys = m.cloned_media_keys(*task.edit_key) if mapped is not None else (None, None)
+                    if mapped is None and task.verify_edit:
+                        raise ValueError('无法确认上次编辑是否生效，也找不到对应的目标帖')
+                    if mapped is None and m.can_await_mapping(*task.edit_key):
+                        self.task_queue.note_early_edit(task)
+                if mapped is None:
+                    logger.info('没有转发映射，未执行编辑：%s → %s', task.link, target_id)
+                    task.status = TaskStatus.COMPLETED
+                    return
+                # 出队后取源帖最新版本，避免较旧的编辑事件覆盖新的正文或媒体。
+                if sender_role and sender_role.startswith('tdl:'):
+                    self.task_queue.begin_send(task)
+                    try:
+                        await relay_delivery.clone(self, task, source_id, [source_msg_id], mapped, sender_role[4:])
+                    except Exception as exc:
+                        raise CopyOutcomeUnknown('TDL 原地编辑未获确认，不另发新帖') from exc
+                else:
+                    client, source_peer, target_peer = await self.monitor_route(task, sender_role)
+                    try:
+                        await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
+                    except (errors.ChatWriteForbidden, errors.ChatAdminRequired,
+                            errors.MessageAuthorRequired):
+                        if not task.send_started or task.refused_role is not None or not self.is_user_monitor_active():
+                            raise
+                        task.refused_role = 'bot' if client is self.client else 'user'
+                        task.send_started = False
+                        self.task_queue.journal.save(task)
+                        client, source_peer, target_peer = await self.monitor_route(task, sender_role)
+                        await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
+                logger.info("已同步频道编辑：%s -> %s/%s", task.link, target_id, mapped)
+            else:
+                rejected = task.rejected_copy
+                whole_album = task.grouped_id is not None
+                if rejected is None:
+                    async with self._monitor_db_lock:
+                        mappings = self.monitor_message_map()
+                        state = mappings.batch_copy_state(source_id, target_id, message_ids, whole_album=whole_album)
+                        if state != TaskStatus.PENDING:
+                            task.status = state
+                            return
+                    try:
+                        client, source_peer, target_peer = await self.monitor_route(task)
+                        if task.grouped_id is not None:
+                            snapshot = task.album_event_ids
+                            if not snapshot or not set(message_ids).issubset(snapshot):
+                                raise AlbumNotReady('等待包含全部已观察成员的相册事件')
+                            role = 'bot' if client is self.client else 'user'
+                            ready_at = self._album_read_ready_at.get(role, 0)
+                            if ready_at > time.time():
+                                self.task_queue.defer_until(task, ready_at)
+                                return
+                            try:
+                                posts = await read_members(client, source_peer, snapshot, task.grouped_id)
+                            except FLOOD_WAIT as exc:
+                                # Other albums on this account use the same source-read RPC.
+                                self._album_read_ready_at[role] = time.time() + max(1, exc.seconds)
+                                raise
+                            if [p.id for p in posts] != snapshot:
+                                raise AlbumNotReady('相册事件与源频道回读结果不同')
+                            task.message_ids = message_ids = snapshot
+                            task.link = f'https://t.me/c/{source_id}/{message_ids[0]}'
+                    except AlbumNotReady as exc:
+                        self.task_queue.defer_album(task, exc)
+                        return
+                    except FLOOD_WAIT as exc:
+                        await self.defer_copy_preparation(task, exc, '自动复制读取频道或源帖时')
+                        return
+                    except (ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror,
+                            *SERVER_ERRORS) as exc:
+                        if task.retries >= 2:
+                            raise
+                        delay = 2 ** (task.retries + 1)
+                        self.task_queue.retry_later(task, delay)
+                        logger.warning("发送前解析频道失败（%s），%s 秒后重试：%s", type(exc).__name__, delay, task.link)
+                        return
+                    async with self._monitor_db_lock:
+                        mappings = self.monitor_message_map()
+                        # Journal first for crash recovery; a rolled-back reservation has not sent any RPC.
+                        self.task_queue.journal.save(task, 'sending')
+                        reserved = mappings.reserve(source_id, target_id, message_ids, whole_album=whole_album)
+                        if not reserved:
+                            task.status = mappings.batch_copy_state(source_id, target_id, message_ids, whole_album=whole_album)
+                            return
+                    task.send_started = True
+                    request = functions.messages.ForwardMessages(
+                        from_peer=source_peer, id=list(reserved), random_id=list(reserved.values()),
+                        to_peer=target_peer, drop_author=True,
+                    )
+                else:
+                    client, request = rejected.client, rejected.request
+                    if not client.is_connected():
+                        # Prior call was explicitly rejected and no retry has gone out.
+                        await self.release_rejected_request(task, request)
+                        task.rejected_copy = None
+                        raise ConnectionError("限流重试取消：原发送账号已断开，未换号重发")
+                    self.task_queue.begin_send(task)  # Transition retry_rejected before another RPC starts.
+                reserved = dict(zip(request.id, request.random_id))
+                log_ids = list(reserved)
+                task.rejected_copy = None  # From this point cancellation does NOT release any intent.
+                try:
+                    sent = await client(request)
+                except FLOOD_WAIT as exc:
+                    if self.defer_flooded_copy(task, exc, RejectedCopy(client, request)):
+                        return
+                    await self.release_rejected_request(task, request)
+                    raise
+                except errors.ChatForwardsRestricted:
+                    if MONITOR_TDL_FALLBACK:
+                        try:
+                            await self.clone_restricted_posts(task, reserved, client, request.from_peer, request.to_peer, delivery)
+                        except AlbumNotReady as exc:
+                            # Native RPC was rejected and the fallback released its unpublished reservations.
+                            task.send_started = False
+                            self.task_queue.defer_album(task, exc)
+                        return
+                    await self.release_rejected_request(task, request)
+                    raise
+                except (errors.ChatWriteForbidden,
+                        errors.ChatAdminRequired, errors.ChannelPrivate):
+                    await self.release_rejected_request(task, request)
+                    if self.is_user_monitor_active() and task.refused_role is None and rejected is None:
+                        # Explicit permission denial: nothing was delivered. Re-resolve both peers on
+                        # the other account. Never do this for a restricted post or an uncertain send.
+                        task.refused_role = 'bot' if client is self.client else 'user'
+                        task.send_started = False
+                        self.task_queue.retry_later(task, 0)
+                        return
+                    raise
+                except Exception as exc:
+                    raise CopyOutcomeUnknown(f"发送未获确认（{type(exc).__name__}），请核对源消息 {list(reserved)}") from exc
+                # Telegram 回传 random_id 到目标消息 ID 的映射；不能按相册顺序或频道最后一帖猜测。
+                try:
+                    pairs = receipt_pairs(sent, reserved, allow_short=False)
+                except ValueError as exc:
+                    raise CopyOutcomeUnknown(f'无法确认目标消息 ID，未建立编辑映射：{exc}') from exc
+                try:
+                    async with self._monitor_db_lock:
+                        mappings = self.monitor_message_map()
+                        mappings.remember(source_id, target_id, pairs, 'bot' if client is self.client else 'user',
+                                          album_member=whole_album)
+                        unknown = [mid for mid in message_ids
+                                   if mappings.copy_state(source_id, mid, target_id) != TaskStatus.COMPLETED]
+                except sqlite3.Error as exc:
+                    raise CopyOutcomeUnknown('目标 ID 未能持久化，请核对后处理', confirmed_pairs=pairs) from exc
+                try:
+                    self.task_queue.record_copy_result(task, unknown)
+                except sqlite3.Error as exc:
+                    raise CopyOutcomeUnknown('队列状态未能更新，将按已保存的消息映射逐条核对', confirmed_pairs=pairs) from exc
+                await self.task_queue.reconcile_early_edits(task, pairs)
+                if unknown:
+                    raise CopyOutcomeUnknown.missing_confirmations(delivery.route, unknown, pairs)
+                logger.info("已复制频道帖子并记录映射：%s -> %s, ids=%s", task.link, target_id, pairs)
+                await self.report_copy_success(task, delivery, pairs)
+            task.status = TaskStatus.COMPLETED
+        except MonitorPeerMissing as exc:
+            # No send RPC was made. Preserve admission and its original target through a cold cache.
+            if task.retries < 2:
+                self.task_queue.retry_later(task, 2 ** (task.retries + 1))
+            else:
+                task.status = TaskStatus.PENDING
+                self.task_queue.journal.save(task, 'wait_peer')
+                self.task_queue._peer_wait[task.job_id] = task
+                await self.report_monitor_status(f'⏳ 频道实体尚未就绪，任务已保留\n{self.monitor_context(task, mapped, album_member=album_member)}\n{exc}', failed=True)
+        except CopyOutcomeUnknown as exc:
+            task.status = TaskStatus.UNCONFIRMED
+            task.error_msg = str(exc)
+            logger.error("自动复制待核对：%s -> %s: %s", task.link, target_id, exc)
+            delivery.members = dict.fromkeys(log_ids, UNKNOWN) | exc.confirmed_pairs
+            self.forward_log.add(original_link, target_id, False, UnconfirmedReceipt(str(exc)),
+                                 delivery=delivery)
+            notice = f"⚠️ 自动复制结果待核对\n{self.monitor_context(task)}\n{exc}"
+            if exc.confirmed_pairs:
+                confirmed = (f'源消息 {mid}：\n{target_post_ref(target_id, dest, album_member=task.grouped_id is not None)}'
+                             for mid, dest in exc.confirmed_pairs.items())
+                notice += '\n已确认的成员：\n' + '\n'.join(confirmed)
+            await self.report_monitor_status(notice, failed=True)
+        except Exception as exc:
+            if not task.send_started and sqlite_is_busy(exc):
+                if task.store_retries < 2:
+                    self.task_queue.retry_later(task, 2 ** (task.store_retries + 1), store=True)
+                    logger.warning('映射库忙，发送前退避重试：%s', task.link)
+                else:
+                    task.ready_at = 0
+                    self.task_queue.journal.save(task, 'wait_store')
+                    task.status = TaskStatus.PENDING
+                    self.task_queue._store_wait[task.job_id] = task
+                    await self.report_monitor_status(f'⏳ 映射库仍被锁定，本次未发送。任务已保留，解锁后重启可恢复。\n{self.monitor_context(task)}', failed=True)
+                return
+            # 编辑重试重新读取映射、最新正文和媒体引用，不执行复制请求。
+            if task.mode == "monitor_edit" and task.retries < 2:
+                delay = None
+                if isinstance(exc, FLOOD_WAIT):
+                    delay = max(1, exc.seconds)
+                elif isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError,
+                                      *SERVER_ERRORS,
+                                      errors.FileReferenceExpired, errors.FileReferenceInvalid)):
+                    delay = 2 ** (task.retries + 1)
+                if delay is not None:
+                    if task.send_started:
+                        # Only an existing mapped post can be edited. For ambiguous responses,
+                        # compare it to the fresh source before another edit, including after restart.
+                        task.verify_edit = task.verify_edit or not isinstance(exc, (*FLOOD_WAIT,
+                            errors.FileReferenceExpired, errors.FileReferenceInvalid))
+                        task.send_started = False
+                    self.task_queue.retry_later(task, delay)
+                    logger.warning("频道编辑 %s 秒后重试（%s/2）：%s", delay, task.retries, task.link)
+                    return
+            task.error_msg = str(exc)
+            # A failed verification does not resolve an earlier edit's lost receipt. Likewise
+            # a failed post-reservation DB write can leave a durable intent without a mapping.
+            ambiguous_rpc = isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError,
+                                             *SERVER_ERRORS))
+            uncertain_edit = task.mode == 'monitor_edit' and (task.verify_edit or (task.send_started and ambiguous_rpc))
+            uncertain_copy = False
+            if task.mode == 'monitor_copy' and task.send_started and isinstance(exc, (sqlite3.Error, OSError)):
+                # A failed release can leave an unresolved intent. If the DB is locked, fail closed.
+                uncertain_copy = sqlite_is_busy(exc) or any(
+                    self.monitor_message_map().copy_state(source_id, mid, target_id) == TaskStatus.UNCONFIRMED
+                    for mid in message_ids)
+            task.status = TaskStatus.UNCONFIRMED if uncertain_edit or uncertain_copy else TaskStatus.FAILED
+            if task.status == TaskStatus.UNCONFIRMED:
+                task.error_msg = UnconfirmedReceipt(f'结果待核对，不自动重发：{exc}')
+            logger.error("频道同步失败（%s）：%s -> %s: %s", task.mode, task.link, target_id, exc, exc_info=True)
+            if task.mode == "monitor_copy":
+                delivery.members = dict.fromkeys(log_ids, UNKNOWN if uncertain_copy else FAILED)
+                self.forward_log.add(original_link, target_id, False, task.error_msg, delivery=delivery)
+                await self.report_monitor_status(f"⚠️ 自动复制\n{self.monitor_context(task)}\n{task.error_msg}", failed=True)
+            else:
+                await self.report_monitor_status(f"⚠️ 频道编辑\n{self.monitor_context(task, mapped, album_member=album_member)}\n{task.error_msg}", failed=True)
+
+    async def start_user_monitor(self) -> None:
+        if not USER_MONITOR_ENABLED:
+            logger.info('[启动/用户监听] USER_MONITOR_ENABLED 已关闭，使用 Bot 监听')
+            return
+        try:
+            saved = self.console_data / 'accounts' / 'kurigram.json' if self.console_data else None
+            api_id, api_hash = API_ID, API_HASH
+            if saved and saved.is_file():
+                creds = json.loads(saved.read_text('utf-8'))
+                session = creds['session']
+                api_id, api_hash = creds['api_id'], creds['api_hash']
+            elif USER_SESSION_STRING and not USER_SESSION_STRING.startswith("填入"):
+                logger.info('[启动/用户监听] 使用字符串会话；正在验证登录状态')
+                session = USER_SESSION_STRING
+            elif USER_SESSION_FILE:
+                logger.info('[启动/用户监听] 使用文件会话；正在验证登录状态')
+                session = None
+            else:
+                logger.info('[启动/用户监听] 未配置用户会话，使用 Bot 监听')
+                return
+            name, workdir = 'relay-user', None
+            if session is None:
+                session_file = Path(USER_SESSION_FILE).resolve(strict=True)
+                if session_file.suffix != '.session':
+                    raise ValueError('Kurigram 会话文件必须使用 .session 后缀')
+                name, workdir = session_file.stem, session_file.parent
+            self.user_client = RelayClient(name, api_id, api_hash, session_string=session, workdir=workdir)
+        except Exception as exc:
+            # 异常文本可能包含输入内容或路径，只记录类型。
+            logger.warning("用户 session 初始化失败（%s），回退到 Bot 监听", type(exc).__name__)
+            await self.notify_admins("⚠️ 用户 session 无效或无法读取，已回退到 Bot 监听。")
+            return
+
+        @self.user_client.on(EventKind.NEW_MESSAGE)
+        async def user_monitor_handler(event):
+            try:
+                if event.client is self.user_client and self.is_user_monitor_active():
+                    await self.enqueue_monitor_post(event, [event.message], album_member=event.message.grouped_id is not None)
+            except Exception as e:
+                logger.error(f"用户账号监听消息处理异常: {e}", exc_info=True)
+
+        self.register_monitor_events(self.user_client)
+
+        retry_after = await self._connect_user_monitor(self.user_client, initial=True)
+        if self.user_monitor_running or retry_after is not None:
+            self._user_monitor_watch = asyncio.create_task(self._watch_user_monitor(self.user_client, retry_after))
+
+    async def _connect_user_monitor(self, client, *, initial: bool) -> Optional[int]:
+        """Verify identity before selecting this listener; return a delay only for retryable failures."""
+        retry_after = None
+        try:
+            authorized = await client.connect()
+            me = await client.get_me() if authorized is not False else None
+            if me is not None and me.is_bot:
+                logger.warning('用户监听会话属于 Bot，未作为用户账号启用')
+                await self.notify_admins('⚠️ 用户监听会话属于 Bot，请使用用户账号重新生成；继续使用 Bot 监听。')
+            elif me is not None:
+                self.user_monitor_running = True
+                logger.info("用户账号监听已启动：会话已授权")
+                if not initial:
+                    await self.notify_admins("✅ 用户账号监听已恢复，已从仅 Bot 监听切回双账号监听。")
+                return None
+            else:
+                logger.warning('用户会话未授权或已失效；继续使用 Bot 监听')
+                await self.notify_admins("⚠️ 用户 session 未授权或已失效，请更换并重启；继续使用 Bot 监听。")
+        except (ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror, *SERVER_ERRORS, *FLOOD_WAIT) as exc:
+            retry_after = max(USER_MONITOR_RETRY_SECONDS, (getattr(exc, 'seconds', None) or 0))
+            logger.warning("用户监听连接暂时失败（%s），%d 秒后重试", type(exc).__name__, retry_after)
+            if initial:
+                await self.notify_admins("⚠️ 用户账号监听暂时无法连接，已回退到 Bot 监听，将自动重试。")
+        except Exception as exc:
+            logger.error("用户账号监听连接失败（%s），继续使用 Bot 监听", type(exc).__name__)
+            await self.notify_admins("⚠️ 用户账号监听失败，请检查 session 并重启；继续使用 Bot 监听。")
+        await self._disconnect_user_monitor(client)
+        return retry_after
+
+    async def _disconnect_user_monitor(self, client) -> None:
+        try:
+            await client.disconnect()
+        except Exception as exc:
+            logger.warning("断开用户监听客户端时出错：%s", type(exc).__name__)
+
+    async def _watch_user_monitor(self, client, retry_after: Optional[int] = None) -> None:
+        delay = USER_MONITOR_RETRY_SECONDS
+        while True:
+            if self.user_monitor_running:
+                try:
+                    await client.disconnected
+                except Exception as exc:
+                    logger.warning("用户监听连接终止：%s", type(exc).__name__)
+                self.user_monitor_running = False
+                await self.notify_admins("⚠️ 用户账号监听已断开，已回退到 Bot 监听。")
+                await self._disconnect_user_monitor(client)
+                delay = USER_MONITOR_RETRY_SECONDS
+            elif retry_after is None:
+                return  # Invalid session or configuration; do not keep trying credentials.
+            await asyncio.sleep(max(delay, retry_after or 0))
+            retry_after = await self._connect_user_monitor(client, initial=False)
+            delay = min(delay * 2, 300)
+
+    # ── Core forward logic ──────────────────────────────────────
+
+    async def do_forward(self, event) -> None:
+        epoch = self.task_queue.admission_epoch
+        target_id = self.target_chat_id
+        gid = getattr(event.message, 'grouped_id', None)
+        key = (event.chat_id, gid) if gid is not None else None
+        link = await self.resolve_link(event)
+        if key is not None and (key in self._pending_albums or key in self._album_processed):
+            return  # Don't create a second status while the first submitter awaits Telegram.
+
+        if target_id is None:
+            problem = "❌ 未配置目标频道ID，请管理员使用 /forwardto 设置"
+        elif not link:
+            problem = "❌ 无法确认原帖，请直接发送原帖的 https://t.me/... 消息链接"
+        elif any(kw in link.lower() for kw in EXCLUDE_KEYWORDS):
+            problem = f"❌ 链接包含排除关键词，已跳过: {link}"
+        else:
+            problem = None
+        if problem:
+            self.schedule_status_delete(await send_status(event, problem), failed=True)
+            return  # A later album member may carry usable source metadata.
+
+        if key is not None:
+            self._pending_albums.add(key)
+        try:
+            status_msg = await send_status(event, "⏳ 正在加入转发队列...")
+            status_chat_id = getattr(status_msg, 'chat_id', event.chat_id)
+            if status_msg is not None:
+                self.remember_forward_status(status_chat_id, status_msg.id)
+            position = await self.task_queue.add_task(
+                event, link, getattr(status_msg, 'id', None), status_chat_id, gid,
+                status_client=getattr(status_msg, 'client', None) or self.client, target_chat_id=target_id,
+                admission_epoch=epoch,
+            )
+            if position is None:
+                reason = self.task_queue.admission_error(admission_epoch=epoch)
+                await edit_status(status_msg, reason)
+                self.schedule_status_delete(status_msg, failed=True)
+                return
+            if key is not None:
+                self._album_processed[key] = None
+                if len(self._album_processed) > MANUAL_ALBUM_CACHE_SIZE:
+                    self._album_processed.pop(next(iter(self._album_processed)))
+        finally:
+            if key is not None:
+                self._pending_albums.discard(key)
+        await edit_status(status_msg,
+            f"⏳ 已加入转发队列（手动提交）\n"
+            f"队列位置: {position}\n"
+            + self.transfer_context(link, target_id)
+        )
+
+    # ── Admin commands ──────────────────────────────────────────
+
+    async def command_is_for_me(self, username: Optional[str]) -> bool:
+        if not username:
+            return True
+        if self._bot_username is None:
+            me = await self.client.get_me()
+            self._bot_username = (getattr(me, 'username', None) or '').lower() or None
+        return username.lower() == self._bot_username
+
+    async def show_admin_page(self, event, *, guide=False):
+        if event.chat_id == event.sender_id and event.sender_id in ADMIN_IDS:
+            await self.admin_panel.open(event.sender_id, event.respond, guide=guide)
+        else:  # /start and /help in groups retain plain text; never attach management buttons.
+            await event.respond(HELP_MESSAGE_ADMIN if guide else START_MESSAGE_ADMIN, link_preview=False)
+
+    async def handle_admin_command(self, event, *, command: Optional[str] = None) -> bool:
+        if event.sender_id not in ADMIN_IDS:
+            return False
+
+        raw = event.message.text or ""
+        parts = raw.split()
+        if not parts:
+            return False
+        parts[0] = command or parts[0].lower()
+
+        if parts[0] == '/help':
+            await self.show_admin_page(event, guide=True)
+            return True
+
+        async def respond(text, **kwargs):
+            if parts[0] in ('/channelname', '/showto', '/forwardto', '/monitor', '/resync'):
+                kwargs.update(parse_mode=None, link_preview=False)
+            message = await event.respond(text, **kwargs)
+            self.schedule_command_delete(message)
+            return message
+
+        return await self.run_admin_action(event, parts, respond)
+
+    async def run_admin_action(self, event, parts, respond, *, panel_feedback=False) -> bool:
+        """Shared authorization and execution for typed commands and private panel actions."""
+        if self._stopping or event.sender_id not in ADMIN_IDS:
+            return False
+        command = parts[0]
+        if command == '/monitor' and len(parts) > 1 and self.strict_pairs:
+            await respond('已启用严格一对一，请在「频道配对」管理监听源。')
+            return True
+        if command in ('/restart', '/tdlstop') and len(parts) != 1:
+            await respond(f"❌ {command} 不接受其他参数，未执行")
+            return True
+
+        if command == '/restart':
+            try:
+                await asyncio.wait_for(respond("🔄 正在重启机器人..."), STATUS_RPC_TIMEOUT)
+            except Exception as exc:
+                logger.warning('无法发送重启提示（%s），仍将重启', type(exc).__name__)
+            await self._restart()
+            return True
+
+        slot = None
+        if (command == '/forwardto' and len(parts) == 2) or (command == '/channelname' and len(parts) >= 3):
+            slot = 1
+        elif command == '/monitor' and len(parts) >= 3 and parts[1].lower() in ('add', 'del', 'delete', 'remove'):
+            slot = 2
+        if slot is not None:
+            args = list(parts)
+            try:
+                cid, title = await self.resolve_channel(parts[slot])
+                args[slot] = str(cid)
+            except ValueError as exc:
+                await respond(f'❌ {exc}')
+                return True
+            if title:
+                text = f'已识别频道，未验证读写权限，尚未修改设置：\n{title}（{cid}）\n确认后发送：\n' + ' '.join(args)
+                if len(text.encode('utf-16-le')) > 8000:
+                    text = '输入太长，无法完整确认。请缩短内容后重试。'
+                await respond(text)
+                return True
+            parts = args
+
+        if command == '/channelname':
+            cid = parse_chat_id(parts[1]) if len(parts) >= 2 else None
+            if cid is None or len(parts) < 3:
+                await respond('用法：/channelname <已配置的频道 ID> <备注>；用 - 清除备注。')
+                return True
+            name = ' '.join(parts[2:])
+            try:
+                self.update_channels(names={cid: '' if name == '-' else name})
+            except ValueError as exc:
+                await respond(str(exc))
+            else:
+                await respond(f'✅ 频道备注已更新：{self.channel_label(cid)}')
+            return True
+
+        if command == '/forwardto':
+            if len(parts) != 2:
+                await respond(
+                    "❌ 请指定且只指定一个目标频道 ID\n\n"
+                    "用法：/forwardto <频道ID>\n"
+                    "示例：/forwardto 1234567890\n\n"
+                    "说明：可使用数字频道 ID、@用户名或 t.me 频道／原帖链接；机器人和 tdl 账号需要具备发帖权限。"
+                )
+                return True
+            new_id = parse_chat_id(parts[1])
+            if not new_id:
+                await respond(
+                    "❌ 频道 ID 格式无效\n\n"
+                    "请输入频道裸 ID 或 Telegram 标记后的频道 ID，例如：\n"
+                    "/forwardto 1234567890"
+                )
+                return True
+            try:
+                self.update_channels(target=new_id)
+            except ValueError as exc:
+                await respond(f'❌ {exc}')
+                return True
+            await respond(
+                f"✅ 目标频道已更新\n"
+                f"当前目标频道：{self.channel_label(self.target_chat_id)}\n\n"
+                "之后收到的有效消息会转发到该频道。"
+            )
+            return True
+
+        if command == '/resync':
+            epoch = self.task_queue.admission_epoch
+            source_id = mid = None
+            if len(parts) in (2, 3):
+                try:
+                    ref = parse_reference(parts[1])
+                    if len(parts) == 2:
+                        mid = ref.post
+                    elif ref.post is None and re.fullmatch(r'[0-9]{1,10}', parts[2]):
+                        mid = int(parts[2])
+                    if mid:
+                        source_id, _ = await self.resolve_channel(parts[1])
+                except ValueError as exc:
+                    await respond(f'❌ {exc}')
+                    return True
+            if not source_id or source_id > MAX_CHANNEL_ID or mid is None or not 1 <= mid < 2**31:
+                await respond("❌ 用法：/resync https://t.me/c/1234567890/42\n"
+                              "或 /resync <源频道> <源消息ID>。请使用源频道原帖链接，不要使用评论或话题链接。")
+                return True
+            target_id = self.automatic_target(source_id)
+            if not self.has_monitor_chat_id(source_id) or not target_id or target_id == source_id:
+                await respond("❌ 请检查监听源频道与当前目标频道设置")
+                return True
+            async with self._monitor_db_lock:
+                if self._stopping:
+                    mapped, album_member = None, False
+                else:
+                    mapped, album_member = self.monitor_message_map().mapped_post(source_id, mid, target_id)
+            if self._stopping:
+                await respond("⏹️ 服务正在停止，未加入同步队列")
+            elif mapped is None:
+                await respond("ℹ️ 当前目标没有转发映射，未修改或补发任何消息")
+            elif await self.task_queue.enqueue_edit(event, source_id, mid, target_id, admission_epoch=epoch) is None:
+                await respond(self.task_queue.admission_error('未加入同步队列', admission_epoch=epoch))
+            else:
+                await respond(
+                    "⏳ 任务已入队，尚未完成同步。\n"
+                    + self.transfer_context(post_url(source_id, mid), target_id, source=source_id)
+                    + f"\n🔗 查看目标帖：\n{target_post_ref(target_id, mapped, album_member=album_member)}",
+                    link_preview=False, **({"receipt_kind": "sync"} if panel_feedback else {}),
+                )
+            return True
+
+        if command == '/showto':
+            if self.target_chat_id is None:
+                await respond(
+                    "ℹ️ 尚未设置目标频道\n\n"
+                    "请使用以下命令设置：\n"
+                    "/forwardto 1234567890"
+                )
+            else:
+                await respond(
+                    f"🎯 当前目标频道：{self.channel_label(self.target_chat_id)}\n\n"
+                    + ("手动转发和批量转发使用此频道，自动复制使用频道配对。" if self.strict_pairs
+                       else "所有新加入队列的任务都会转发到该频道。")
+                )
+            return True
+
+        if command == '/tdlstop':
+            current_stopped, cleared = await self.task_queue.stop_tdl_tasks()
+            await respond(
+                f"⏹️ 已执行全局停止\n当前 TDL 任务已停止：{'是' if current_stopped else '否'}\n"
+                f"清空等待任务数：{cleared}\n待核对记录不受影响，请用 /queue done 处理。"
+                + ("\n若中断时已开始发送，请通过 /queue 核对投递结果。" if current_stopped else "")
+            )
+            return True
+
+        if command == '/monitor':
+            if len(parts) == 1:
+                await respond(self.format_monitor_chat_ids())
+                return True
+
+            action = parts[1].lower()
+            if action in ('add', 'del', 'delete', 'remove'):
+                if len(parts) != 3:
+                    await respond(
+                        "❌ 请指定且只指定一个频道 ID\n\n"
+                        "用法：\n"
+                        "/monitor add <源频道>\n"
+                        "/monitor del <源频道>"
+                    )
+                    return True
+                chat_id = parse_monitor_chat_id(parts[2])
+                if chat_id is None:
+                    await respond("❌ 监听源频道 ID 格式无效，请检查输入，例如：/monitor add 1234567890")
+                    return True
+
+                if action == 'add':
+                    added = self.add_monitor_chat_id(chat_id)
+                    if added:
+                        await respond(f"✅ 已添加自动监听源频道：{self.channel_label(chat_id)}\n\n{self.format_monitor_chat_ids()}")
+                    else:
+                        await respond(f"ℹ️ 该频道已在监听列表中：{self.channel_label(chat_id)}")
+                    return True
+
+                label = self.channel_label(chat_id)
+                removed = self.remove_monitor_chat_id(chat_id)
+                if removed:
+                    await respond(f"✅ 已删除自动监听源频道：{label}\n\n{self.format_monitor_chat_ids()}")
+                else:
+                    await respond(f"ℹ️ 该频道不在监听列表中：{label}")
+                return True
+
+            await respond(
+                "❌ 未知 /monitor 子命令\n\n"
+                "可用命令：\n"
+                "/monitor\n"
+                "/monitor add <源频道>\n"
+                "/monitor del <源频道>"
+            )
+            return True
+
+        if command == '/mappings':
+            if event.sender_id != getattr(event, 'chat_id', None):
+                await respond('请在与机器人的私聊中查看源帖映射。')
+            elif len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r'[1-9][0-9]{0,8}', parts[1])):
+                await respond('用法：/mappings [页码]')
+            else:
+                await self.admin_panel.open(event.sender_id, event.respond, mappings=int(parts[1]) if len(parts) == 2 else 1)
+            return True
+
+        if command == '/flog':
+            if len(parts) > 1 and parts[1].lower() == 'clear':
+                if len(parts) != 2:
+                    await respond("❌ /flog clear 不接受其他参数，历史未清除")
+                    return True
+                ok = await asyncio.to_thread(self.forward_log.clear)
+                await respond("🗑️ 已清除所有转发记录" if ok else "⚠️ 历史文件未清除，请检查服务日志")
+                return True
+
+            positive = r'[1-9][0-9]{0,19}'
+            if len(parts) == 1:
+                action = 'history'
+            elif len(parts) == 2 and re.fullmatch(positive, parts[1]):
+                action = f'hpage:{parts[1]}'
+            elif (len(parts) in (3, 4) and parts[1].lower() == 'id'
+                  and all(re.fullmatch(positive, n) for n in parts[2:])):
+                action = f'hdetail:0:{parts[2]}:{parts[3] if len(parts) == 4 else 1}'
+            else:
+                await respond('用法：/flog [页码] · /flog id <记录号> [详情页码] · /flog clear')
+                return True
+            if event.sender_id == getattr(event, 'chat_id', None):
+                await self.admin_panel.open(event.sender_id, event.respond, history=action)
+            else:
+                text, _ = self.admin_panel.history_view(PanelSession(event.sender_id), action)
+                await respond(text, parse_mode='html', link_preview=False)
+            return True
+
+        if command == '/queue':
+            def valid_job_id(value):
+                return re.fullmatch(r'[1-9][0-9]{0,18}', value) is not None and int(value) < 2**63
+
+            queue = self.task_queue
+            if len(parts) > 1 and parts[1].lower() == 'album':
+                if len(parts) != 4 or not valid_job_id(parts[2]) or not re.fullmatch(r'[2-9]|10', parts[3]):
+                    await respond('用法：/queue album <任务ID> <源相册实际项数（2–10）>。请先核对源相册和目标频道，不要猜数。')
+                    return True
+                try:
+                    await asyncio.wait_for(queue.recover_album(int(parts[2]), int(parts[3])), timeout=30)
+                except ValueError as exc:
+                    await respond(str(exc), parse_mode=None)
+                except FLOOD_WAIT as exc:
+                    await respond(f'频道读取被限流，请在 {exc.seconds} 秒后重试。')
+                except (TimeoutError, OSError, errors.RPCError, sqlite3.Error):
+                    await respond('暂时无法核对源相册或保存任务，请稍后用 /queue 核对后重试。')
+                else:
+                    await respond(f'任务 #{parts[2]} 已核对 {parts[3]} 项并重新入队；发送前仍会检查投递记录。')
+                return True
+
+            if len(parts) > 1 and parts[1].lower() == 'done':
+                args = parts[2:]
+                if len(args) == 1 and args[0].lower() == 'all':
+                    ids = None
+                elif args and all(valid_job_id(value) for value in args):
+                    ids = [int(value) for value in args]
+                else:
+                    await respond('用法：/queue done <任务ID> [任务ID…] 或 /queue done all')
+                    return True
+                current = queue.current_task
+                missing = []
+                try:
+                    removed = queue.journal.resolve_reviews(ids, current_id=current.job_id if current else None,
+                                                            missing=missing)
+                except (sqlite3.Error, OSError):
+                    logger.exception('无法移除待核对记录')
+                    await respond('⚠️ 无法移除待核对记录，请检查队列数据库后重试。')
+                    return True
+                text = (f'✅ 已移除 {removed} 项待核对记录\n'
+                        '只修改待核对列表；未删除频道消息，也不会重新发送。')
+                skipped = wrap(' '.join(f'#{jid}' for jid in missing), width=3600)
+                if skipped:
+                    text += '\n未处理（不存在、不在待核对列表或仍在处理）：' + skipped[0]
+                await respond(text, parse_mode=None)
+                for line in skipped[1:]:
+                    await respond('未处理（续）：' + line, parse_mode=None)
+                return True
+
+            before = None
+            if len(parts) != 1:
+                if len(parts) != 2 or not valid_job_id(parts[1]):
+                    await respond('用法：/queue · /queue <上一页末尾的任务 ID> · /queue album <任务ID> <源相册实际项数> · /queue done <任务ID> [任务ID…] · /queue done all')
+                    return True
+                before = int(parts[1])
+            snapshot = queue.snapshot()
+            review_count, recent = queue.journal.reviews(before, limit=6)
+            if not (any(snapshot['counts'].values()) or snapshot['current_task'] or review_count):
+                await respond("📋 转发队列为空，当前没有正在处理或等待中的任务。")
+                return True
+
+            lines = []
+            if review_count:
+                lines.append(f'待核对：共 {review_count} 项（不自动重发）：\n')
+                if not recent:
+                    lines.append('没有更早的记录。\n')
+                for item in recent[:5]:
+                    detail = " " + queue_excerpt(str(item['message_ids']), 120) if item['mode'] in ('export_range', 'monitor_copy') else ''
+                    target = item['target_chat_id']
+                    mapped, album_member = None, False
+                    if item['mode'] == 'monitor_edit' and item['message_ids']:
+                        try:
+                            async with self._monitor_db_lock:
+                                if not self._stopping:
+                                    mapped, album_member = self.monitor_message_map().mapped_post(
+                                        item['source_chat_id'], item['message_ids'][0], target)
+                        except (sqlite3.Error, OSError):
+                            logger.warning('无法读取待核对编辑的目标映射：任务 #%s', item['job_id'], exc_info=True)
+                    source = queue_excerpt(item['link'])
+                    source_label = self.source_channel_label(item['link'], item.get('source_chat_id'))
+                    target_label = self.channel_label(target)
+                    target_ref = f' · {target_post_ref(target, mapped, album_member=album_member)}' if mapped else ''
+                    lines.append(f"#{item['job_id']} {item['mode']}：{source}{detail} · {source_label} → {target_label}{target_ref}\n")
+                if len(recent) > 5:
+                    lines.append(f"下一页：/queue {recent[4]['job_id']}\n")
+                lines.append('核对完成后：/queue done <任务ID> 或 /queue done all')
+            await respond(render_queue_status(snapshot, "".join(lines)), parse_mode=None, link_preview=False)
+            return True
+
+        if command == '/export_range':
+            args = list(parts)
+            # Resolve public references to the numeric form accepted by the range parser.
+            for pos in (1, 2):
+                if pos >= len(args) or not args[pos].startswith(('@', 'https://t.me/')):
+                    continue
+                try:
+                    ref = parse_reference(args[pos])
+                    if pos == 2 and ref.post is None:
+                        raise ValueError('结束位置需要帖子链接或消息 ID，不能是频道地址。')
+                    if isinstance(ref.peer, str):
+                        cid, _ = await self.resolve_channel(args[pos])
+                        args[pos] = f'https://t.me/c/{cid}/{ref.post}' if ref.post else str(cid)
+                except ValueError as exc:
+                    await respond(f'❌ {exc}')
+                    return True
+            chat_id, start_id, end_id, parse_error = parse_export_range_args(args)
+            if parse_error:
+                error_tips = {
+                    "missing": (
+                        "❌ 缺少范围导出参数\n\n"
+                        "用法 1：/export_range <Chat ID> <起始消息ID> <结束消息ID>\n"
+                        "用法 2：/export_range <频道链接> <起始消息ID> <结束消息ID>\n"
+                        "用法 3：/export_range <起始消息链接> <结束消息链接>\n\n"
+                        "示例：\n"
+                        "/export_range 3482276715 100 200\n"
+                        "/export_range https://t.me/c/3482276715 100 200\n"
+                        "/export_range https://t.me/c/3482276715/100 https://t.me/c/3482276715/200"
+                    ),
+                    "missing_range": (
+                        "❌ 缺少起始或结束消息 ID\n\n"
+                        "频道链接后面还需要填写起始消息 ID 和结束消息 ID。\n"
+                        "示例：/export_range https://t.me/c/3482276715 100 200"
+                    ),
+                    "missing_end_id": (
+                        "❌ 缺少结束消息 ID\n\n"
+                        "使用消息链接作为起点时，需要再提供结束消息 ID 或结束消息链接。\n"
+                        "示例：/export_range https://t.me/c/3482276715/100 200"
+                    ),
+                    "extra_args": "❌ 范围导出参数过多，未创建任务。",
+                    "reversed_range": "❌ 消息范围无效：起始消息 ID 不能大于结束消息 ID。",
+                    "invalid_end_id": (
+                        "❌ 结束消息 ID 格式错误\n\n"
+                        "结束位置请填写数字，或填写同一频道的消息链接。\n"
+                        "示例：/export_range https://t.me/c/3482276715/100 200"
+                    ),
+                    "invalid_range_id": (
+                        "❌ 参数格式错误\n\n"
+                        "Chat ID 不能为 0；起始及结束消息 ID 必须为 1 至 2147483647 的整数。\n"
+                        "示例：/export_range 3482276715 100 200"
+                    ),
+                    "chat_mismatch": (
+                        "❌ 起始消息链接和结束消息链接不属于同一个频道\n\n"
+                        "请确认两个链接中的 Chat ID 一致。"
+                    ),
+                    "invalid_source_link": (
+                        "❌ 来源必须是有效的频道 ID、公开用户名、频道或原帖链接，不接受评论或话题链接。\n\n"
+                        "请改用 t.me/c/<Chat ID>/<消息ID> 链接，或手动填写 Chat ID。\n"
+                        "示例：/export_range 3482276715 100 200"
+                    ),
+                }
+                await respond(error_tips.get(parse_error, "❌ 参数解析失败，请检查 /export_range 用法。"))
+                return True
+
+            logger.info(f"处理 export_range 命令, chat_id: {chat_id}, range: {start_id}-{end_id}")
+
+            # 用于显示的链接占位
+            display_link = f"chat_id:{chat_id}"
+
+            target_id = self.target_chat_id
+            if target_id is None:
+                await respond("❌ 未配置目标频道ID，请先使用 /forwardto 设置")
+                return True
+            epoch = self.task_queue.admission_epoch
+            status_msg = await send_status(event, "⏳ 正在加入范围导出队列...")
+            if status_msg is not None:
+                self.remember_forward_status(status_msg.chat_id, status_msg.id)
+            gid = None
+            position = await self.task_queue.add_task(
+                event, display_link, getattr(status_msg, "id", None), event.chat_id, gid,
+                mode="export_range",
+                message_ids=[start_id, end_id],
+                source_chat_id=chat_id,
+                status_client=getattr(status_msg, 'client', None) or self.client, target_chat_id=target_id,
+                admission_epoch=epoch,
+            )
+            if position is None:
+                reason = self.task_queue.admission_error(admission_epoch=epoch)
+                await edit_status(status_msg, '未入队。原因见批量转发确认卡。' if panel_feedback else reason)
+                self.schedule_status_delete(status_msg, failed=True)
+                if panel_feedback:
+                    await respond(reason)
+                return True
+            text = (
+                f"⏳ 已加入范围导出队列\n"
+                f"队列位置: {position}\n"
+                f"范围：{start_id}-{end_id}\n"
+                + self.transfer_context(display_link, target_id, source=chat_id, first=start_id)
+            )
+            updated = await edit_status(status_msg, text)
+            if panel_feedback:
+                await respond('转发进度见状态消息，也可在任务队列查看。' if updated else text)
+            return True
+
+        return False
+
+    # ── Restart ─────────────────────────────────────────────────
+
+    def begin_shutdown(self) -> None:
+        # Close admissions even while the listener is still unwinding its connection.
+        self.task_queue.admission_epoch += 1
+        self._stopping = True
+        self.admin_panel.sessions.clear()
+
+    async def _restart(self) -> None:
+        self.begin_shutdown()
+        self.restart_requested = True
+        await self.client.disconnect()  # main closes resources before replacing this process.
+
+    # ── Lifecycle ───────────────────────────────────────────────
+
+    def monitor_message_map(self) -> MonitorMessageMap:
+        if self._monitor_message_map is None:
+            self._monitor_message_map = MonitorMessageMap(MONITOR_MAP_FILE)
+        return self._monitor_message_map
+
+    async def list_monitor_mappings(self, page: int) -> dict:
+        async with self._monitor_db_lock:
+            result = self.monitor_message_map().list_mappings(page, page_size=10)
+        for row in result['rows']:
+            row['source_label'] = self.channel_label(row['source_channel'])
+            row['target_label'] = self.channel_label(row['target_channel'])
+        return result
+
+    async def clear_monitor_mappings(self) -> int:
+        async with self._monitor_db_lock:
+            if self._stopping:
+                raise ValueError('Bot 正在停止，请稍后重试。')
+            current = self.task_queue.current_task
+            if current and current.mode == 'monitor_edit':
+                raise ValueError('正在同步目标帖，请等本次同步结束后再清理。')
+            return self.monitor_message_map().clear_mappings()
+
+    @staticmethod
+    def cleanup_monitor_db(path: str, retention_days: int) -> int:
+        with closing(MonitorMessageMap(path)) as mappings:
+            return mappings.cleanup_if_due(retention_days)
+
+    async def monitor_cleanup_loop(self) -> None:
+        while True:
+            try:
+                # Wait asynchronously for maintenance, never for its SQLite writer lock on the event loop.
+                async with self._monitor_db_lock:
+                    job = asyncio.create_task(asyncio.to_thread(self.cleanup_monitor_db, MONITOR_MAP_FILE,
+                                                                MONITOR_MAP_RETENTION_DAYS))
+                    try:
+                        delay = await asyncio.shield(job)
+                    except asyncio.CancelledError:
+                        # Cancelling to_thread does not stop SQLite; let its own connection close first.
+                        await asyncio.gather(job, return_exceptions=True)
+                        raise
+            except (OSError, sqlite3.Error):
+                logger.exception("monitor-data 清理失败，一小时后重试")
+                delay = 3600
+            await asyncio.sleep(delay)
+
+    def _register_bot_handlers(self) -> None:
+        self.client.on(EventKind.CALLBACK)(self.admin_panel.callback)
+
+        @self.client.on(EventKind.NEW_MESSAGE)
+        async def message_handler(event):
+            if self._stopping:
+                return
+            try:
+                text = event.message.text or ""
+                logger.info(
+                    f"收到消息: chat_id={event.chat_id}, msg_id={event.message.id}, "
+                    f"sender_id={event.sender_id}, is_channel={event.is_channel}, "
+                    f"post={getattr(event.message, 'post', None)}"
+                )
+
+                if self.is_monitor_post(event.message):
+                    await self.enqueue_monitor_post(event, [event.message], album_member=event.message.grouped_id is not None)
+                    return
+
+                peer = event.message.peer_id
+                if event.out or (isinstance(peer, types.PeerChannel) and
+                                 (event.message.post or peer.channel_id == self.monitor_target_channel_id())):
+                    return
+                # Claim the update before a reply lookup or command can yield to a duplicate.
+                message_key = (event.chat_id, event.message.id)
+                if message_key in self._bot_message_ids:
+                    return
+                self._bot_message_ids[message_key] = None
+                if len(self._bot_message_ids) > BOT_MESSAGE_CACHE_SIZE:
+                    self._bot_message_ids.pop(next(iter(self._bot_message_ids)))
+                # Forward headers and broadcast posts are data, even if the caption is an admin command.
+                forwarded = bool(event.message.forward)
+                parts = text.split(maxsplit=1)
+                match = (re.fullmatch(r"(/[A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?", parts[0])
+                         if parts and not forwarded and not event.out else None)
+                command = match[1].lower() if match else None
+                # Telegram may leave ForceReply selected when an administrator uses /start to recover.
+                private_start = command == '/start' and event.chat_id == event.sender_id and event.sender_id in ADMIN_IDS
+                if not private_start and await self.admin_panel.reply(event):
+                    return  # Other prompt replies must never fall through to commands or forwarding.
+                if command:
+                    if not await self.command_is_for_me(match[2]):
+                        return
+                    if command == '/start':
+                        if event.sender_id in ADMIN_IDS:
+                            await self.show_admin_page(event)
+                        elif can_submit(event.sender_id):
+                            await event.respond("🤖 你可以转发消息或发送 Telegram 消息链接。")
+                        else:
+                            await event.respond("🤖 此机器人仅接受授权用户投稿。")
+                    else:
+                        await self.handle_admin_command(event, command=command)
+                    return  # Unknown commands are not link submissions.
+                if not can_submit(event.sender_id):
+                    return
+                if event.message.forward or TELEGRAM_LINK_PATTERN.search(text):
+                    await self.do_forward(event)
+                elif text.strip():
+                    await self.admin_panel.remind_if_waiting(event)
+
+            except Exception as e:
+                logger.error(f"消息处理异常: {e}", exc_info=True)
+
+        self.register_monitor_events(self.client, fallback=True)
+
+    def _log_startup_settings(self) -> None:
+        sources = ([src for src, pair in self.channel_pairs.items() if pair[1]]
+                   if self.strict_pairs else self.monitor_chat_ids)
+        preview = ', '.join(map(str, sources[:8])) or '无'
+        if len(sources) > 8:
+            preview += f'，另有 {len(sources) - 8} 个'
+        logger.info('[启动/配置] 目标频道=%s；源频道 %d 个（%s）；管理员 %d 人；额外投稿名单 %d 人',
+                    self.monitor_target_channel_id() or '未设置', len(sources), preview, len(ADMIN_IDS), len(SUBMITTER_IDS))
+        logger.info('[启动/配置] 自动复制路由：%s', '严格一对一' if self.strict_pairs else '默认目标频道')
+        logger.info('[启动/配置] MONITOR_TDL_FALLBACK：%s；状态消息自动删除：%s',
+                    '开启' if MONITOR_TDL_FALLBACK else '关闭',
+                    (f'普通 {AUTO_DELETE_STATUS_SECONDS}s / 错误 {AUTO_DELETE_ERROR_SECONDS}s / 命令 {AUTO_DELETE_COMMAND_SECONDS}s'
+                     if AUTO_DELETE_BOT_MESSAGES else '关闭'))
+        logger.info('[启动/配置] 手动转发模式=%s', MANUAL_FORWARD_MODE)
+        logger.info('[启动/存储] 编辑映射=%s；任务队列=%s；映射清理：%s',
+                    MONITOR_MAP_FILE, self.task_queue.journal.path,
+                    (f'每 {MONITOR_CLEANUP_INTERVAL // 86400} 天检查，保留 {MONITOR_MAP_RETENTION_DAYS} 天'
+                     if MONITOR_MAP_RETENTION_DAYS else '关闭，永久保留'))
+        path = self.tdl.tdl_path
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            logger.info('[启动/TDL] %s 存在且可执行；未检查 TDL 登录状态', path)
+        else:
+            logger.warning('[启动/TDL] %s 不存在或不可执行；请检查挂载和执行权限。需要 TDL 的任务不可用，Bot 继续启动', path)
+        if not ADMIN_IDS:
+            logger.warning('[启动/配置] ADMIN_IDS 为空；无人可使用管理面板或接收管理员通知')
+        if not self.target_chat_id:
+            logger.warning('[启动/配置] 未设置目标频道；转发前请用 /forwardto 或配置 FORWARD_TO_CHAT_ID')
+
+    async def start(self) -> None:
+        started = time.monotonic()
+        self._stopping = False
+        self._startup_phase = '配置'
+        self._log_startup_settings()
+        self._startup_phase = 'Bot 登录'
+        if not self._bot_handlers_registered:
+            self._register_bot_handlers()
+            self._bot_handlers_registered = True
+        logger.info('[启动/Bot 登录] 消息和按钮处理器已注册；正在连接 Telegram 并验证 Bot 身份')
+        await self.client.start(bot_token=BOT_TOKEN)
+        logger.info('[启动/Bot 登录] Bot 身份验证成功')
+        if MONITOR_MAP_RETENTION_DAYS and self._monitor_cleanup_task is None:
+            self._monitor_cleanup_task = asyncio.create_task(self.monitor_cleanup_loop())
+        self._startup_phase = '用户监听'
+        await self.start_user_monitor()
+        self._startup_phase = '队列恢复'
+        logger.info('[启动/队列] 正在恢复持久化任务')
+        await self.task_queue.start()
+        if self.file_staging:
+            self.file_staging.start()
+
+        self._startup_phase = '管理员通知'
+        notified = 0
+        if ADMIN_IDS:
+            logger.info('[启动/通知] 正在向 %d 位管理员发送启动面板', len(ADMIN_IDS))
+        for admin_id in ADMIN_IDS:
+            try:
+                await asyncio.wait_for(self.admin_panel.open(admin_id, partial(self.client.send_message, admin_id)),
+                                       STATUS_RPC_TIMEOUT)
+                notified += 1
+            except Exception as e:
+                logger.warning('[启动/通知] 启动面板发送失败（%s）；不影响 Bot 运行', type(e).__name__)
+
+        target = self.monitor_target_channel_id()
+        if self.strict_pairs:
+            sync = '等待源频道更新（严格一对一）' if any(pair[1] for pair in self.channel_pairs.values()) else '所有配对已暂停或移除'
+        elif not self.monitor_chat_ids:
+            sync = '未配置监听源'
+        elif not target:
+            sync = '等待设置目标频道'
+        elif all(source == target for source in self.monitor_chat_ids):
+            sync = '源频道与目标相同，跳过复制'
+        else:
+            sync = '等待源频道更新'
+        listener = 'Bot + 用户账号' if self.is_user_monitor_active() else '仅 Bot'
+        logger.info('[启动/就绪] Bot 已启动，开始接收更新；监听客户端=%s；自动同步=%s；管理员面板成功 %d/%d；启动耗时 %.2f 秒',
+                    listener, sync, notified, len(ADMIN_IDS), time.monotonic() - started)
+
+        self._startup_phase = None
+        await self.client.run_until_disconnected()
+
+    async def stop(self) -> None:
+        self.begin_shutdown()
+        # Stop publication and reap TDL before waiting for notifications or disconnecting its client.
+        if self.file_staging:
+            await self.file_staging.stop()
+        await self.task_queue.stop()
+        if self._admission_alert is not None:
+            self._admission_alert.cancel()
+            await asyncio.gather(self._admission_alert, return_exceptions=True)
+            self._admission_alert = None
+        if self._admission_failure_count:
+            self._log_admission_failures()
+        self.user_monitor_running = False
+        jobs = tuple(self._delete_tasks)
+        for job in jobs:
+            job.cancel()
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
+        if self._user_monitor_watch is not None:
+            self._user_monitor_watch.cancel()
+            await asyncio.gather(self._user_monitor_watch, return_exceptions=True)
+            self._user_monitor_watch = None
+        if self.user_client:
+            await self._disconnect_user_monitor(self.user_client)
+        if not await asyncio.to_thread(self.forward_log.flush):
+            logger.error("停服时未能刷新转发历史；部分内存记录未保存")
+        if self._monitor_cleanup_task is not None:
+            self._monitor_cleanup_task.cancel()
+            try:
+                await self._monitor_cleanup_task
+            except asyncio.CancelledError:
+                pass
+            self._monitor_cleanup_task = None
+        if self._monitor_message_map is not None:
+            self._monitor_message_map.close()
+            self._monitor_message_map = None
+        try:
+            await self.client.disconnect()
+        except Exception as e:
+            logger.error(f"断开连接时出错: {e}")
+
+
+# ─────────────────────────── Entry ─────────────────────────────
+async def main() -> None:
+    missing = [name for name, valid in (("API_ID", API_ID > 0), ("API_HASH", API_HASH.strip()),
+                                        ("BOT_TOKEN", BOT_TOKEN.strip())) if not valid]
+    if missing:
+        raise SystemExit(f"请在 .env 或运行环境中配置：{', '.join(missing)}")
+    logger.info('[启动/配置] 必填项 API_ID、API_HASH、BOT_TOKEN 已填写；尚未验证凭据')
+    try:
+        bot = TelegramBot()
+    except Exception as exc:
+        logger.error('[启动/失败] 阶段=初始化，异常=%s；请检查本地存储和客户端配置', type(exc).__name__)
+        raise SystemExit(1) from None
+    loop = asyncio.get_running_loop()
+    runner = asyncio.create_task(bot.start())
+    terminating = False
+    installed = False
+
+    def request_shutdown():
+        nonlocal terminating
+        if not terminating:
+            terminating = True
+            bot.begin_shutdown()
+            logger.info("收到 SIGTERM，正在停止服务")
+            runner.cancel()  # Cancel startup/listening only; never interrupt the cleanup below.
+
+    try:
+        try:
+            loop.add_signal_handler(signal.SIGTERM, request_shutdown)
+            installed = True
+        except (NotImplementedError, RuntimeError):
+            # Windows and non-main-thread loops do not support asyncio signal handlers.
+            pass
+        await runner
+    except asyncio.CancelledError:
+        if not terminating:
+            raise
+    except KeyboardInterrupt:
+        logger.info("用户手动停止")
+    except (errors.AccessTokenInvalid, errors.AccessTokenExpired):
+        logger.error('[%s] 机器人令牌无效或已过期，请检查 .env 中的 BOT_TOKEN 并重建容器；不要分享令牌。',
+                     bot._startup_phase or '运行')
+        raise SystemExit(2) from None
+    except FLOOD_WAIT as exc:
+        logger.error('[%s] Telegram 限流，请在 %s 秒后重试', bot._startup_phase or '运行', exc.seconds)
+        raise SystemExit(1) from None
+    except Exception as exc:
+        if bot._startup_phase is not None:
+            hint = {'Bot 登录': '请检查 Telegram 网络连接和应用凭据',
+                    '队列恢复': '请检查任务队列文件及 monitor-data 卷权限和剩余空间',
+                    '用户监听': '请检查用户会话配置和网络连接'}.get(bot._startup_phase, '请检查上一条启动日志')
+            logger.error('[启动/失败] 阶段=%s，异常=%s；Bot 未就绪。%s', bot._startup_phase, type(exc).__name__, hint)
+        else:
+            logger.exception("机器人异常退出")
+        raise SystemExit(1) from None
+    finally:
+        try:
+            await bot.stop()
+        finally:
+            if installed:
+                loop.remove_signal_handler(signal.SIGTERM)
+    if not terminating and bot.restart_requested:
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

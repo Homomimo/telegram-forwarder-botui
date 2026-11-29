@@ -1,0 +1,1032 @@
+"use strict";
+const $ = (s) => document.querySelector(s),
+  esc = (x) =>
+    String(x ?? "").replace(
+      /[&<>"']/g,
+      (c) =>
+        ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[c],
+    );
+const paths = {
+  home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  jobs: "M4 6h16 M4 12h16 M4 18h11",
+  history: "M4 10a8 8 0 1 1 1 7 M4 4v6h6 M12 7v5l4 2",
+  staged: "M3 5h6l2 2h10v12H3z",
+  settings:
+    "M3 6h8m5 0h5 M3 12h2m5 0h11 M3 18h10m5 0h3 M12 3v6 M7 9v6 M15 15v6",
+};
+function ico(k) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[k === "mappings" || k === "pairs" ? "jobs" : k]}"/></svg>`;
+}
+const pair = (k, v, url) =>
+  `<div class="pair"><span>${k}</span><span>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(v)}</a>` : esc(v)}</span></div>`;
+function notify(t) {
+  $("#toast").textContent = t;
+  $("#toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("#toast").classList.remove("show"), 3200);
+}
+async function act(a, p = {}) {
+  let res = await fetch("/api/" + a, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Relay-Request": "1",
+      "X-CSRF-Token": csrf,
+    },
+    body: JSON.stringify(p),
+  });
+  let obj = await res.json();
+  if (res.status === 401) {
+    loginScreen("会话已过期，请重新登录。");
+    throw Error("请重新登录");
+  }
+  if (!res.ok) throw Error(obj.error || "操作失败");
+  await refresh(true);
+  return obj;
+}
+const field = (t, name, placeholder = "", val = "") =>
+  `<label>${t}<input required name="${name}" placeholder="${esc(placeholder)}" value="${esc(val)}" autocomplete="off"></label>`;
+const nameField = (value = "") =>
+  `<label>频道备注（可选）<input name="name" value="${esc(value)}" placeholder="例如：资料归档" autocomplete="off"></label>`;
+function markedId(id) {
+  // Valid channel IDs fit safely within JavaScript's exact integer range.
+  const n = Number(id);
+  return String(n > 0 ? -(1000000000000 + n) : n);
+}
+function channelLabel(id) {
+  if (!id) return "未设置";
+  const marked = markedId(id);
+  const bare = -Number(marked) - 1000000000000;
+  const name = s.channel_names?.[bare] || s.channel_names?.[marked];
+  const display = bare > 0 ? String(bare) : String(id);
+  return name ? `${name}（${display}）` : display;
+}
+function modal(title, html, ok, fn) {
+  $("#mt").textContent = title;
+  $("#fields").innerHTML = html;
+  $("#error").textContent = "";
+  $("#submit").hidden = !fn;
+  $("#submit").style.display = fn ? "" : "none";
+  $("#submit").textContent = ok || "确认";
+  callback = fn;
+  if (!$("#dlg").open) $("#dlg").showModal();
+}
+function accountCards() {
+  return `<section class="card">${head("账号登录")}<div class="authgrid">${[
+    "tdl",
+    "kurigram",
+  ]
+    .map((k, i) => {
+      const saved = s.accounts?.[k];
+      const action = btn(
+        i ? "kurigramLogin" : "tdlLogin",
+        saved ? "重新扫码登录" : "扫码登录",
+      );
+      return `<div class="authcard"><div class="cardhead"><span class="authmark">${i ? "KG" : "TD"}</span>${tag(saved ? "on" : "off", saved ? "会话已保存" : "未配置")}</div><h3>${i ? "Kurigram 用户会话" : "TDL 转发账号"}</h3><p class="hint">${i ? "保存用户会话后自动连接，仅监听已启用的源频道。无用户会话时仍可用 Bot 监听；遇到禁转需要已授权的 TDL。" : "手动转发必需 · 容器已内置 TDL，无需在宿主机安装或执行登录命令。"}</p>${i ? `<p class="note">监听状态：${esc(s.listener_status)}</p>` : ""}${saved ? "<small>会话已保存不代表授权有效；失效后可重新扫码。</small>" : ""}<div class="card-actions">${action}</div></div>`;
+    })
+    .join("")}</div></section>`;
+}
+
+let s,
+  page = "home",
+  callback,
+  fetching = false,
+  toastTimer;
+let mappings = null,
+  mappingError = "",
+  mappingRequest = 0;
+let staged = null,
+  stagedError = "",
+  stagedRequest = 0;
+let stagedLayout = "grid";
+try {
+  if (localStorage.getItem("relay-staged-layout") === "list") stagedLayout = "list";
+} catch {}
+const pages = {
+  home: "工作台",
+  jobs: "任务队列",
+  history: "转发记录",
+  mappings: "源帖映射",
+  pairs: "频道配对",
+  staged: "文件暂存区",
+  settings: "工作台设置",
+};
+function go(k) {
+  const enteringMappings = k === "mappings" && page !== k;
+  const enteringStaged = k === "staged" && page !== k;
+  page = Object.hasOwn(pages, k) ? k : "home";
+  location.hash = page;
+  setNavigation(false);
+  draw();
+  if (enteringMappings) loadMappings(1);
+  if (enteringStaged) loadStaged(1);
+}
+window.addEventListener("hashchange", () => {
+  if (signedIn) go(location.hash.slice(1));
+});
+const btn = (a, t, style = "", id = "") =>
+  `<button type="button" class="btn ${style}" data-act="${a}" data-id="${esc(id)}">${t}</button>`;
+const head = (t, extra = "") =>
+  `<div class="cardhead"><h2>${t}</h2>${extra}</div>`;
+const tag = (k, t) => `<span class="tag ${k}">${esc(t)}</span>`;
+function draw() {
+  if (!s) return;
+  $("#version").textContent = s.version;
+  $("#engine").textContent = "Bot 与网页共用队列";
+  $("#breadcrumb").textContent = pages[page];
+  $("#nav").innerHTML = Object.entries(pages)
+    .map(
+      ([k, t]) =>
+        `<button type="button" class="navitem ${k === page ? "active" : ""}" ${k === page ? 'aria-current="page"' : ""} data-act="${k}">${ico(k)}${t}</button>`,
+    )
+    .join("");
+  const { queue: q, config, history } = s;
+  const card = (title, body, extra = "") =>
+    `<section class="card">${head(title, extra)}${body}</section>`;
+  const queueRows = [];
+  const sourceCell = (label, link) => `${esc(label)}<small class="cellSub">${esc(link)}</small>`;
+  function taskRow(status, job) {
+    return `<tr><td>#${esc(job.job_id)}</td><td>${esc(status)}</td><td>${sourceCell(job.source_label, job.link)}</td><td>${esc(job.target_label)}</td></tr>`;
+  }
+  if (q.current_task) queueRows.push(taskRow("执行中", q.current_task));
+  for (const [key, label] of [
+    ["queued", "等待执行"],
+    ["retry", "定时重试"],
+    ["albums", "收集相册"],
+    ["peer", "等待频道"],
+    ["store", "等待数据库"],
+  ]) {
+    for (const job of q[key]) queueRows.push(taskRow(label, job));
+  }
+  function table(names, rows, empty) {
+    return rows.length
+      ? `<div class="tablebox"><table><thead><tr>${names.map((n) => `<th>${n}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`
+      : `<p class="hint">${empty}</p>`;
+  }
+  const records = (rows) =>
+    table(
+      ["任务 / 记录", "源频道", "目标频道", "发送路径", "结果", ""],
+      rows.map(
+        (r) =>
+          `<tr><td>${r.job_id ? "#" + esc(r.job_id) + " / " : ""}${esc(r.id)}<small class="cellSub">${esc({ web: "网页", bot: "Bot", monitor: "自动监听" }[r.origin] || "")}</small></td><td>${sourceCell(r.source_label, r.from)}</td><td>${esc(r.target_label)}</td><td>${esc(r.route || "旧记录")}</td><td>${tag(r.success ? "done" : r.unconfirmed ? "review" : "failed", r.success ? "已完成" : r.unconfirmed ? "待核对" : "失败")}</td><td>${btn("detail", "详情", "", r.id)}</td></tr>`,
+      ),
+      "尚无转发记录。",
+    );
+  const review = table(
+    ["任务", "源频道", "目标频道", ""],
+    s.reviews.map(
+      (r) =>
+        `<tr><td>#${esc(r.id)}</td><td>${sourceCell(r.source_label, r.link)}</td><td>${esc(r.target_label)}</td><td>${btn("resolve", "标为已核对", "", r.id)}</td></tr>`,
+    ),
+    "没有待核对的任务。",
+  );
+  let body = "";
+  if (page === "home") {
+    const metrics = [
+      ["settings", "默认目标频道", channelLabel(config.target)],
+      ["jobs", "排队任务", q.counts.queued],
+      ["jobs", "待人工核对", s.review_total],
+      ["jobs", "当前任务", q.current_task ? "#" + q.current_task.job_id : "空闲"],
+    ];
+    body += `<div class="metrics">${metrics.map(([route, label, value]) =>
+      `<a class="metric" href="#${route}"><span class="metric-label">${label}<span class="metric-icon">${ico(route)}</span></span><strong>${esc(value)}</strong></a>`).join("")}</div>`;
+    const recent = card("最近转发", records(history.slice(0, 6)), btn("history", "查看全部"));
+    const channels = card("频道配置", pair("监听源", s.sources.length) + pair("自动复制", s.pairing?.strict ? "严格一对一" : "默认目标频道"), btn("pairs", "频道配对"));
+    body += `<div class="dashboard-columns">${recent}${channels}</div>`;
+  } else if (page === "jobs") {
+    body +=
+      card(
+        "活动任务",
+        table(["任务", "状态", "源频道", "目标频道"], queueRows, "当前队列为空。"),
+      ) + card(`待人工核对（${s.review_total}）`, review);
+  } else if (page === "history") {
+    body += card("最近 100 条转发记录", records(history));
+  } else if (page === "mappings") {
+    let content = mappingError ? `<p role="alert">${esc(mappingError)}</p>` : "";
+    if (mappings) {
+      const post = (channel, id, url) => {
+        const label = `消息 #${esc(id)}`;
+        const link = url
+          ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+          : label;
+        return `${link}<small class="cellSub">${esc(channel)}</small>`;
+      };
+      const rows = mappings.rows.map((row) => {
+        const source = post(row.source_label, row.source_message, row.source_url);
+        const target = post(row.target_label, row.target_message, row.target_url);
+        const confirmed = row.confirmed_at ? new Date(row.confirmed_at * 1000).toLocaleString() : "—";
+        return `<tr><td>${source}</td><td>${target}</td><td>${esc(confirmed)}</td></tr>`;
+      });
+      const { page: current, pages: totalPages, total } = mappings;
+      const previous = current > 1 ? btn("mappingPage", "上一页", "", current - 1) : "";
+      const next = current < totalPages ? btn("mappingPage", "下一页", "", current + 1) : "";
+      content += table(["源帖", "目标帖", "确认时间"], rows, "暂无已确认的源帖映射。");
+      content += `<div class="actions">${previous}<span>第 ${current}/${totalPages} 页 · 共 ${total} 条</span>${next}</div>`;
+    } else if (!mappingError) {
+      content = '<p class="hint" role="status">正在读取源帖映射…</p>';
+    }
+    const clear = mappings?.total && !mappingError ? btn("clearMappings", "清理全部映射…") : "";
+    body += card("已确认映射", content, btn("mappingPage", "刷新", "", mappings?.page || 1) + clear);
+  } else if (page === "staged") {
+    body = renderStaged();
+  } else if (page === "pairs") {
+    const { strict, rows, missing } = s.pairing;
+    const status = strict ? "严格一对一已启用" : "准备切换 · 自动复制仍使用默认目标频道";
+    const waiting = !strict && missing.length
+      ? `<p class="hint">尚未启用配对的现有监听源：${missing.map((id) => esc(channelLabel(id))).join("、")}</p>` : "";
+    let modeAction = "";
+    if (strict) modeAction = btn("deactivatePairs", "关闭严格一对一…");
+    else if (!missing.length && rows.some((row) => row.enabled)) modeAction = btn("activatePairs", "启用严格一对一");
+    body += card(status, waiting + table(["源频道", "目标频道", "状态", "操作"], rows.map((row) =>
+      `<tr><td>${esc(channelLabel(row.source))}</td><td>${esc(channelLabel(row.target))}</td><td>${row.enabled ? "启用" : "暂停"}</td><td><div class="actions">${btn("editPair", "更改目标", "", row.source)}${btn("togglePair", row.enabled ? "暂停" : "恢复", "", row.source)}${btn("deletePair", "删除", "", row.source)}</div></td></tr>`
+    ), "尚未配置频道配对。"), `<div class="actions">${btn("addPair", "新增配对")}${modeAction}</div>`);
+  } else {
+    body += card(
+      "默认目标频道",
+      pair("当前目标", channelLabel(config.target)),
+      `<div class="actions">${config.target ? btn("rename", "编辑备注", "", config.target) : ""}${btn("target", "更改目标")}</div>`,
+    );
+    if (!s.pairing?.strict) body += card(
+      "监听源",
+      s.sources.length
+        ? s.sources
+            .map(
+              (id) =>
+                `<div class="pair channel"><span>${esc(channelLabel(id))}</span><div class="actions">${btn("rename", "编辑备注", "", id)}${btn("removeSource", "移除", "", id)}</div></div>`,
+            )
+            .join("")
+        : '<p class="hint">尚未配置监听源。</p>',
+      btn("addSource", "添加来源"),
+    );
+    body += accountCards();
+  }
+  const title = page === "mappings" ? "自动复制的源帖映射" : pages[page];
+  const description = page === "mappings"
+    ? "查看已确认自动复制的源帖及其对应的目标帖。点击链接可打开对应消息。"
+    : page === "pairs" ? "自动复制按配对发送。手动和批量转发使用默认目标。"
+    : page === "staged" ? "预览由 Bot 下载暂存的图片和视频。" : "";
+  $("#page").innerHTML =
+    `<div class="rowhead"><div><h1>${title}</h1>${description ? `<div class="sub">${description}</div>` : ""}</div>${page === "staged" ? "" : btn("new", "新建转发", "primary")}</div><div class="stack">${body}</div>`;
+  stopStagedThumbnails();
+  if (page === "staged" && !mediaDialog.open) loadStagedThumbnails();
+}
+function stagedSize(size) {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / 1024 ** 2).toFixed(1)} MB`;
+}
+const stagedUrl = (file) => "/api/staged-media/" + encodeURIComponent(file.id);
+const stagedDownloadUrl = (file) => stagedUrl(file) + "?download=1";
+const stagedImage = (file) => file.mime.startsWith("image/");
+function setStagedLayout(layout) {
+  if ((layout !== "list" && layout !== "grid") || layout === stagedLayout) return;
+  stagedLayout = layout;
+  const media = $("#page .staged-media");
+  if (media) {
+    stopStagedThumbnails();
+    media.dataset.layout = layout;
+    media.innerHTML = renderStagedItems(staged.items);
+    if (!mediaDialog.open) loadStagedThumbnails();
+  }
+  for (const button of document.querySelectorAll('#page [data-act="stagedLayout"]'))
+    button.setAttribute("aria-pressed", String(button.dataset.id === layout));
+  try { localStorage.setItem("relay-staged-layout", layout); } catch {}
+}
+
+function renderStagedItems(files) {
+  return files.map((file) => {
+    const type = stagedImage(file) ? "图片" : "视频";
+    let thumbnail = "";
+    if (stagedLayout === "grid") {
+      const preview = stagedImage(file)
+        ? `<img src="${stagedUrl(file)}" loading="lazy" alt="">`
+        : '<canvas class="video-thumbnail" aria-hidden="true" hidden></canvas><span class="video-mark" aria-hidden="true">▶</span>';
+      thumbnail = `<span class="thumbnail" aria-hidden="true">${preview}</span>`;
+    }
+    return `<article class="media-card">
+      <button type="button" class="media-open" data-act="previewMedia" data-id="${esc(file.id)}" aria-label="预览${type}：${esc(file.name)}">${thumbnail}<span class="media-name">${esc(file.name)}<small>${type} · ${stagedSize(file.size)}</small></span></button>
+      <a class="btn media-download" href="${stagedDownloadUrl(file)}" download aria-label="下载 ${esc(file.name)}">下载</a>
+    </article>`;
+  }).join("");
+}
+
+function renderStaged() {
+  let content = '<p class="hint" role="status">正在读取暂存文件…</p>';
+  let layoutControls = "";
+  if (stagedError) content = `<p class="err" role="alert">${esc(stagedError)}</p>`;
+  else if (staged && !staged.configured) content = '<p class="hint">文件暂存区尚未配置。请为容器挂载 /downloads。</p>';
+  else if (staged && !staged.items.length) content = '<p class="hint">暂无可预览文件。请先在 Bot 点「📥 下载暂存」。</p>';
+  else if (staged) {
+    const { page: current, pages: totalPages, total } = staged;
+    const nav = totalPages > 1
+      ? `<div class="actions pagination">${current > 1 ? btn("stagedPage", "上一页", "", current - 1) : ""}<span>第 ${current} / ${totalPages} 页</span>${current < totalPages ? btn("stagedPage", "下一页", "", current + 1) : ""}</div>`
+      : "";
+    const options = [["grid", "网格"], ["list", "列表"]];
+    layoutControls = `<div class="media-layout" role="group" aria-label="文件排列方式">${options.map(([layout, label]) =>
+      `<button type="button" class="btn" data-act="stagedLayout" data-id="${layout}" aria-pressed="${layout === stagedLayout}">${label}</button>`).join("")}</div>`;
+    content = `<p class="hint">${total} 个文件</p><div class="staged-media" data-layout="${stagedLayout}">${renderStagedItems(staged.items)}</div>${nav}`;
+  }
+  const controls = `<div class="actions">${layoutControls}${btn("stagedPage", "刷新", "", staged?.page || 1)}</div>`;
+  return `<section class="card staging-panel">${head("已下载文件", controls)}${content}</section>`;
+}
+
+let stopStagedThumbnails = () => {};
+function loadStagedThumbnails() {
+  const thumbnails = [...document.querySelectorAll("#page canvas.video-thumbnail[hidden]:not([data-thumbnail-tried])")];
+  if (!thumbnails.length) return;
+  const controller = new AbortController();
+  const pending = [];
+  let active = false;
+  async function queueThumbnails() {
+    if (active) return;
+    active = true;
+    while (pending.length && !controller.signal.aborted) {
+      const canvas = pending.shift();
+      const id = canvas.closest(".media-open").dataset.id;
+      await drawVideoThumbnail(canvas, stagedUrl({ id }), controller.signal);
+      if (!controller.signal.aborted) canvas.dataset.thumbnailTried = "";
+    }
+    active = false;
+  }
+  let observer;
+  if ("IntersectionObserver" in window) {
+    observer = new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting) continue;
+        observer.unobserve(target);
+        pending.push(target.querySelector(".video-thumbnail"));
+      }
+      queueThumbnails();
+    });
+    thumbnails.forEach((canvas) => observer.observe(canvas.closest(".thumbnail")));
+  } else {
+    pending.push(...thumbnails);
+    queueThumbnails();
+  }
+  stopStagedThumbnails = () => {
+    observer?.disconnect();
+    controller.abort();
+    stopStagedThumbnails = () => {};
+  };
+}
+
+function drawVideoThumbnail(canvas, url, signal) {
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.muted = true;
+    video.playsInline = true;
+
+    function finish() {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", finish);
+      video.onloadedmetadata = video.onloadeddata = video.onseeked = video.onerror = null;
+      video.removeAttribute("src");
+      video.load();
+      resolve();
+    }
+    function drawFrame() {
+      if (video.seeking || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+      try {
+        const scale = Math.min(1, 320 / video.videoWidth, 180 / video.videoHeight);
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.hidden = false;
+      } catch {
+        // Keep the play icon if the browser cannot provide a frame.
+      }
+      finish();
+    }
+    const timeout = setTimeout(finish, 10000);
+    signal.addEventListener("abort", finish, { once: true });
+    video.onerror = finish;
+    video.onloadeddata = video.onseeked = drawFrame;
+    video.onloadedmetadata = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        try { video.currentTime = Math.min(1, video.duration / 3); } catch { drawFrame(); }
+      } else {
+        drawFrame();
+      }
+    };
+    video.src = url;
+  });
+}
+
+async function loadStaged(number) {
+  const epoch = authEpoch;
+  const request = ++stagedRequest;
+  stagedError = "";
+  try {
+    const response = await fetch(`/api/staged-files?page=${encodeURIComponent(number)}`, { cache: "no-store" });
+    if (epoch !== authEpoch || request !== stagedRequest) return;
+    if (response.status === 401) return loginScreen("会话已过期，请重新登录");
+    if (!response.ok) throw Error();
+    const result = await response.json();
+    if (epoch !== authEpoch || request !== stagedRequest) return;
+    staged = result;
+    if (page === "staged" && result.items.some((file) => !stagedImage(file))) {
+      // Warm only the player script. Media downloads wait until a card is visible or opened.
+      loadArtPlayer().catch(() => {});
+    }
+  } catch {
+    if (epoch !== authEpoch || request !== stagedRequest) return;
+    stagedError = "文件暂存区暂不可用，请刷新重试。";
+  }
+  if (page === "staged") draw();
+}
+let artScript, mediaPlayer, mediaEpoch = 0;
+const mediaDialog = $("#media-dialog");
+const mediaBody = $("#media-body");
+function loadArtPlayer() {
+  if (window.Artplayer) return Promise.resolve(window.Artplayer);
+  if (!artScript) artScript = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "/vendor/artplayer.js";
+    function unavailable() {
+      artScript = null;
+      script.remove();
+      reject(Error("播放器加载失败"));
+    }
+    script.onload = () => window.Artplayer ? resolve(window.Artplayer) : unavailable();
+    script.onerror = unavailable;
+    document.head.append(script);
+  });
+  return artScript;
+}
+function disposeMedia() {
+  mediaEpoch++;
+  mediaPlayer?.destroy();
+  mediaPlayer = null;
+  mediaBody.replaceChildren();
+}
+function mediaStatus(text) {
+  const message = document.createElement("p");
+  message.className = "media-status";
+  message.setAttribute("role", "status");
+  message.textContent = text;
+  mediaBody.append(message);
+}
+async function showStagedFile(file) {
+  stopStagedThumbnails();
+  disposeMedia();
+  const epoch = mediaEpoch;
+  const image = stagedImage(file);
+  $("#media-title").textContent = file.name;
+  mediaDialog.classList.toggle("image-only", image);
+  $("#media-header").hidden = image;
+  if (image) {
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "image-dismiss";
+    dismiss.setAttribute("aria-label", "关闭图片预览");
+    dismiss.onclick = () => mediaDialog.close();
+    const picture = new Image();
+    picture.alt = file.name;
+    picture.onerror = () => {
+      if (epoch !== mediaEpoch) return;
+      dismiss.classList.add("media-status");
+      dismiss.textContent = "图片暂不可用，点击关闭。";
+    };
+    picture.src = stagedUrl(file);
+    dismiss.append(picture);
+    mediaBody.append(dismiss);
+    if (!mediaDialog.open) mediaDialog.showModal();
+    dismiss.focus();
+    return;
+  }
+  $("#media-download").href = stagedDownloadUrl(file);
+  $("#media-download").setAttribute("aria-label", `下载 ${file.name}`);
+  $("#media-detail").textContent = `视频 · ${stagedSize(file.size)}`;
+  if (!mediaDialog.open) mediaDialog.showModal();
+  mediaStatus("正在加载播放器…");
+  try {
+    const ArtPlayer = await loadArtPlayer();
+    if (epoch !== mediaEpoch || !mediaDialog.open) return;
+    const box = document.createElement("div");
+    box.className = "player-box";
+    mediaBody.replaceChildren(box);
+    mediaPlayer = new ArtPlayer({
+      container: box, url: stagedUrl(file), lang: "zh-cn", theme: "#5284fd",
+      setting: true, playbackRate: true, fullscreen: true,
+      moreVideoAttr: { playsInline: true, preload: "auto" },
+    });
+    mediaPlayer.on("video:error", () => {
+      if (epoch === mediaEpoch && !mediaBody.querySelector(".media-status"))
+        mediaStatus("当前浏览器无法播放此视频，或文件已从暂存区清理。");
+    });
+  } catch {
+    if (epoch !== mediaEpoch) return;
+    mediaBody.replaceChildren();
+    mediaStatus("播放器加载失败，请关闭预览后重试。");
+  }
+}
+$("#media-close").onclick = () => mediaDialog.close();
+mediaDialog.addEventListener("close", () => {
+  if (mediaDialog.open) return;
+  disposeMedia();
+  if (signedIn && page === "staged") loadStagedThumbnails();
+});
+async function loadMappings(number) {
+  const epoch = authEpoch;
+  const request = ++mappingRequest;
+  mappingError = "";
+  try {
+    const response = await fetch(`/api/mappings?page=${encodeURIComponent(number)}`, { cache: "no-store" });
+    if (epoch !== authEpoch || request !== mappingRequest) return;
+    if (response.status === 401) return loginScreen("会话已过期，请重新登录");
+    if (!response.ok) throw Error();
+    const result = await response.json();
+    if (epoch !== authEpoch || request !== mappingRequest) return;
+    mappings = result;
+  } catch {
+    if (epoch !== authEpoch || request !== mappingRequest) return;
+    mappingError = "源帖映射暂不可用，请刷新重试。";
+  }
+  if (page === "mappings") draw();
+}
+async function refresh(force = false) {
+  if (!signedIn || (fetching && !force)) return;
+  const epoch = authEpoch;
+  fetching = true;
+  try {
+    const res = await fetch("/api/state", { cache: "no-store" });
+    if (epoch !== authEpoch) return;
+    if (res.status === 401) return loginScreen("会话已过期，请重新登录");
+    if (!res.ok) throw Error();
+    const next = await res.json();
+    if (epoch !== authEpoch) return;
+    s = next;
+    if (page === "staged" && $("#page .staging-panel")) {
+      $("#version").textContent = s.version;
+      $("#engine").textContent = "Bot 与网页共用队列";
+    } else draw();
+  } catch {
+    $("#engine").textContent = "连接中断，正在重试";
+  } finally {
+    fetching = false;
+  }
+}
+function newTask() {
+  const target = s.config.target;
+  if (!target) return handlers.target();
+  const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+  modal(
+    "新建转发",
+    `<div class="note">目标频道：${esc(channelLabel(target))} · 相册整组发送，?single 仅发选中成员。</div><label>任务类型<select name="kind" id="kind"><option value="link">链接或相册</option><option value="range">历史范围</option></select></label>${field("源帖链接", "src", "https://t.me/channel_name/123")}<small id="taskSourceLabel" hidden></small><label id="endRow" hidden>结束消息 ID<input name="end" inputmode="numeric"></label>`,
+    "确认入队",
+    async (p) => {
+      const r = await act("submit", { ...p, target, key });
+      notify("已入队 #" + r.id);
+    },
+  );
+  $("#kind").onchange = (e) => {
+    $("#endRow").hidden = e.target.value !== "range";
+  };
+  $('#fields input[name="src"]').oninput = (e) => {
+    const match = e.target.value.trim().match(/^https?:\/\/t\.me\/(?:c\/([1-9]\d{0,11})|([a-z][a-z0-9_]{0,31}))\/[1-9]\d{0,9}\/?(?:\?single)?$/i);
+    const preview = $("#taskSourceLabel");
+    preview.hidden = !match;
+    preview.textContent = match ? `源频道：${match[1] ? channelLabel(match[1]) : "@" + match[2]}` : "";
+  };
+}
+function configureChannel(isTarget) {
+  const previous = s.config.target;
+  const title = isTarget ? "更改目标频道" : "添加监听源";
+  const op = isTarget ? "target" : "add-source";
+  const key = isTarget ? "target" : "source";
+  const initial = isTarget && previous ? markedId(previous) : "";
+  modal(
+    title,
+    field(
+      "频道 ID、@用户名或链接",
+      key,
+      "https://t.me/c/1234567890/",
+      initial,
+    ) +
+      `<small>支持公开频道、私有频道和原帖链接，不接受邀请链接。</small>`,
+    "识别频道",
+    async (p) => {
+      const dialogGeneration = generation;
+      const preview = await act("preview-channel", { channel: p[key] });
+      if (generation !== dialogGeneration || !$("#dlg").open) return false;
+      const id = preview.channel;
+      const resolved = preview.title ? pair("频道名称", preview.title) : "";
+      modal(
+        title,
+        resolved +
+          pair("Telegram ID", markedId(id)) +
+          pair("频道裸 ID", id) +
+          '<p class="hint">已识别频道 ID，尚未验证监听或发帖权限。</p>' +
+          nameField(
+            preview.name || Array.from(preview.title).slice(0, 48).join(""),
+          ),
+        "确认保存",
+        ({ name }) =>
+          act(op, { [key]: id, name, ...(isTarget ? { previous } : {}) }),
+      );
+      return false;
+    },
+  );
+}
+function savePair(action, revision, fields = {}) {
+  return act("channel-pair", { action, revision, confirmed: true, ...fields });
+}
+function editPair(id) {
+  const { revision, rows } = s.pairing;
+  const row = rows.find((item) => item.source === id);
+  if (id && !row) return;
+  const label = row ? "更改配对目标" : "新增频道配对";
+  const source = row ? pair("源频道", channelLabel(row.source)) : field("源频道", "source", "频道 ID、@用户名或链接");
+  modal(label, source + field("目标频道", "target", "频道 ID、@用户名或链接", row ? markedId(row.target) : ""),
+    "识别频道", async (p) => {
+      const dialogGeneration = generation;
+      const resolve = (channel) => act("preview-channel", { channel });
+      const src = row ? { channel: row.source } : await resolve(p.source);
+      const dst = await resolve(p.target);
+      if (generation !== dialogGeneration || !$("#dlg").open) return false;
+      const display = (info) => info.title ? `${info.title}（${info.channel}）` : channelLabel(info.channel);
+      modal(label, pair("源频道", display(src)) + pair("目标频道", display(dst)) +
+        '<p class="hint">请核对频道。Bot 尚未验证读写权限。</p>', "确认保存",
+        () => savePair(row ? "edit" : "add", revision, {
+          source: src.channel, target: dst.channel, source_title: src.title || "", target_title: dst.title || "",
+        }));
+      return false;
+    });
+}
+function confirmPair(id, action) {
+  const { rows, revision } = s.pairing;
+  const row = rows.find((item) => item.source === id);
+  if (!row) return;
+  const label = action === "delete" ? "删除" : row.enabled ? "暂停" : "恢复";
+  modal(`${label}频道配对`, pair("源频道", channelLabel(row.source)) + pair("目标频道", channelLabel(row.target)),
+    `确认${label}`, () => savePair(action, revision, { source: id }));
+}
+const handlers = {
+  stagedLayout: setStagedLayout,
+  stagedPage: loadStaged,
+  previewMedia: (id) => {
+    const files = staged?.items || [];
+    const file = files.find((item) => item.id === id);
+    if (!file) return;
+    showStagedFile(file);
+  },
+  addPair: () => editPair(),
+  editPair,
+  togglePair: (id) => confirmPair(id, "toggle"),
+  deletePair: (id) => confirmPair(id, "delete"),
+  activatePairs: () => {
+    const { revision } = s.pairing;
+    modal("启用严格一对一", "<p>切换后自动复制按频道配对发送。手动和批量转发继续使用默认目标，已入队任务保留原目标。</p>",
+      "确认启用", () => savePair("activate", revision));
+  },
+  deactivatePairs: () => {
+    const { pairing: { revision }, sources, config: { target } } = s;
+    const labels = sources.map(channelLabel).join("、") || "未设置";
+    const idle = !target || !sources.some((id) => markedId(id) !== markedId(target));
+    modal("关闭严格一对一",
+      "<p>确认后恢复默认目标频道。已保存的配对、源帖映射和已入队任务会保留。</p>" +
+      pair("旧版监听源", labels) + pair("默认目标频道", channelLabel(target)) +
+      (idle ? '<p class="hint">当前配置下，关闭后不会自动转发。</p>' : ""),
+      "确认关闭", () => savePair("deactivate", revision));
+  },
+  mappingPage: (id) => loadMappings(id),
+  clearMappings: () =>
+    modal(
+      "清理全部源帖映射",
+      "<p>源帖和目标帖会保留。清理后，已有对应关系将无法用于自动编辑同步或手动同步。已复制的帖子不会因此重发。</p>",
+      "确认清理",
+      async () => {
+        const { removed } = await act("clear-mappings", { confirmed: true });
+        await loadMappings(1);
+        notify(`已清理 ${removed} 条源帖映射`);
+      },
+    ),
+  new: () => newTask(),
+  target: () => configureChannel(true),
+  rename: (id) => {
+    const previous = s.channel_names[id] || "";
+    modal(
+      "编辑频道备注",
+      `<p>频道 ID：${esc(id)}</p>` +
+        nameField(previous) +
+        "<small>留空可清除备注。</small>",
+      "保存",
+      (p) => act("channel-name", { channel: id, name: p.name, previous }),
+    );
+  },
+  addSource: () => configureChannel(false),
+  removeSource: (id) =>
+    modal(
+      "移除监听源",
+      `<p>停止监听 ${esc(channelLabel(id))}，不会删除已有帖子。</p>`,
+      "移除",
+      () => act("remove-source", { source: id }),
+    ),
+  resolve: (id) =>
+    modal(
+      "确认已核对",
+      `<p>请先检查目标频道。移除 #${esc(id)} 的待核对标记不会重发消息。</p>`,
+      "已核对",
+      () => act("resolve", { id }),
+    ),
+  detail: (id) => {
+    const r = s.history.find((x) => String(x.id) === id);
+    if (!r) return;
+    const members = r.members || [];
+    const links = members.map(([src, dst]) => {
+      const confirmed = Number.isInteger(dst) && dst > 0 && dst < 2 ** 31;
+      const url = confirmed && r.target_post_base
+        ? `${r.target_post_base}/${dst}${r.album ? "?single" : ""}` : "";
+      const result = url ? "查看目标消息 " + dst
+        : confirmed ? "目标消息 " + dst : dst === 0 ? "待核对" : "未发送";
+      return pair("源消息 " + src, result, url);
+    });
+    const legacy = !members.some(([, dst]) => dst > 0) && r.legacy_target_url
+      ? pair("目标帖", "查看目标消息", r.legacy_target_url) : "";
+    modal(
+      "转发记录 " + id,
+      pair("源频道", r.source_label) + pair("目标频道", r.target_label) +
+        `<p>${esc(r.from)}</p><p>${esc(r.route || "")} ${esc(r.error || "")}</p>` +
+        (r.album_groups || [])
+          .map((ids) => pair("源相册分组", ids.join("、")))
+          .join("") +
+        legacy + links.join(""),
+      null,
+      null,
+    );
+  },
+  tdlLogin: () => openLogin("tdl"),
+  kurigramLogin: () => openLogin("kurigram"),
+};
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  const a = b.dataset.act;
+  if (Object.hasOwn(pages, a)) go(a);
+  else if (Object.hasOwn(handlers, a)) handlers[a](b.dataset.id);
+});
+let loginTicket = null,
+  generation = 0;
+async function authPost(op, p) {
+  let r = await fetch("/api/login/" + op, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Relay-Request": "1",
+      "X-CSRF-Token": csrf,
+    },
+    body: JSON.stringify(p),
+  });
+  let obj = await r.json();
+  if (r.status === 401) {
+    loginScreen("会话已过期，请重新登录。");
+    throw Error("请重新登录");
+  }
+  if (!r.ok) throw Error(obj.error || "登录请求失败");
+  return obj;
+}
+function openLogin(provider) {
+  const userLogin = provider === "kurigram",
+    replace = Boolean(s.accounts?.[provider]),
+    title =
+      (userLogin ? "Kurigram" : "TDL") + (replace ? " 重新扫码登录" : " 扫码登录");
+  const steps =
+    "<p>在已登录的 Telegram 手机上打开「设置 → 设备 → 连接桌面设备」，扫描本窗口的二维码并确认。</p>";
+  const my = ++generation;
+  const applicationFields = userLogin
+    ? `<details><summary>使用其他 Telegram 应用凭据（可选）</summary>
+       <p class="hint">默认使用${replace ? "当前会话保存的凭据" : "容器配置的凭据"}。如需更换，请同时填写两项。</p>
+       <label>API ID<input name="api_id" inputmode="numeric" pattern="[1-9][0-9]{0,9}" autocomplete="off"></label>
+       <label>API Hash<input name="api_hash" type="password" pattern="[0-9A-Fa-f]{32}" autocomplete="off"></label></details>`
+    : "";
+  modal(
+    title,
+    (replace
+      ? '<p class="note">新账号验证成功后才替换原会话，取消、超时或失败均保留原凭据。建议使用原 Telegram 账号重新授权，以保留频道权限和编辑能力。</p><p class="hint">如有任务正在执行，请先暂停队列并等待任务结束；保存时会等待当前任务完成。</p>'
+      : "") +
+      steps +
+      applicationFields,
+    replace ? "确认并生成二维码" : "生成二维码",
+    async (p) => {
+      const { flow } = await authPost("start", { provider, replace, ...p });
+      if (my !== generation || !$("#dlg").open) {
+        await authPost("cancel", { flow });
+        return false;
+      }
+      loginTicket = flow;
+      modal(title, "<p>正在连接 Telegram…</p>", null, null);
+      pollLogin(my, flow, title);
+      return false;
+    },
+  );
+}
+async function pollLogin(my, flow, title) {
+  let last = "";
+  while (my === generation && $("#dlg").open) {
+    try {
+      const v = await authPost("poll", { flow });
+      if (my !== generation) return;
+      if (v.phase === "scan") {
+        if (last !== "scan")
+          modal(
+            title,
+            '<p>打开手机 Telegram → 设置 → 设备，扫码并确认。</p><canvas class="authqr" aria-label="Telegram 设备登录二维码"></canvas><small id="qrtime"></small>',
+            null,
+            null,
+          );
+        const c = $(".authqr"),
+          n = v.qr.length;
+        c.width = c.height = n * 6;
+        const g = c.getContext("2d");
+        g.fillStyle = "#fff";
+        g.fillRect(0, 0, c.width, c.height);
+        g.fillStyle = "#111";
+        v.qr.forEach((row, y) =>
+          [...row].forEach((b, x) => {
+            if (b === "1") g.fillRect(x * 6, y * 6, 6, 6);
+          }),
+        );
+        $("#qrtime").textContent = `会话剩余 ${v.remaining} 秒 · 请勿分享截图`;
+      } else if (v.phase === "saving" && last !== "saving") {
+        modal(
+          title,
+          "<p>验证成功，正在安全保存会话。若有任务正在执行，将等待其结束；请勿关闭窗口。</p>",
+          null,
+          null,
+        );
+      } else if (v.phase === "password" && last !== "password") {
+        modal(
+          title,
+          '<label>Telegram 两步验证密码<input name="password" type="password" required maxlength="256" autocomplete="off"></label><small>仅用于本次验证，不会保存。</small>',
+          "验证",
+          async (p) => {
+            await authPost("password", { flow, password: p.password });
+            modal(title, "<p>正在验证…</p>", null, null);
+            return false;
+          },
+        );
+      } else if (["done", "expired", "failed", "cancelled"].includes(v.phase)) {
+        loginTicket = null;
+        modal(
+          title,
+          `<p>${esc(v.error || { done: title.includes("Kurigram") ? "会话已保存，正在自动启动监听。请查看工作台设置中的监听状态。" : "已授权，会话已保存在本容器的数据卷。", expired: "登录已超时，请重新开始。", cancelled: "登录已取消。" }[v.phase])}</p>`,
+          null,
+          null,
+        );
+        await refresh(true);
+        return;
+      }
+      last = v.phase;
+    } catch (e) {
+      if (my === generation) {
+        modal(title, `<p>${esc(e.message)}。关闭后重试。</p>`, null, null);
+      }
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 800));
+  }
+}
+$("#dlg").addEventListener("close", () => {
+  generation++;
+  if (loginTicket) {
+    authPost("cancel", { flow: loginTicket }).catch(() => {});
+    loginTicket = null;
+  }
+  $("#fields").replaceChildren();
+  callback = null;
+});
+$("#form").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!callback) return;
+  $("#submit").disabled = true;
+  try {
+    const keepOpen = await callback(Object.fromEntries(new FormData(e.target)));
+    if (keepOpen !== false) $("#dlg").close();
+  } catch (err) {
+    $("#error").textContent = err.message;
+  } finally {
+    $("#submit").disabled = false;
+  }
+};
+$("#back").onclick = $("#close").onclick = () => $("#dlg").close();
+function setNavigation(open) {
+  document.body.classList.toggle("open", open);
+  $("#menu").setAttribute("aria-expanded", String(open));
+  $("#menu").setAttribute("aria-label", open ? "关闭导航" : "打开导航");
+}
+function setTheme(dark) {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  $("#theme").setAttribute("aria-pressed", String(dark));
+  $("#theme").textContent = dark ? "浅色模式" : "深色模式";
+}
+let savedTheme;
+try { savedTheme = localStorage.getItem("relay-theme"); } catch {}
+setTheme(savedTheme ? savedTheme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches);
+$("#theme").onclick = () => {
+  const dark = document.documentElement.dataset.theme !== "dark";
+  setTheme(dark);
+  try { localStorage.setItem("relay-theme", dark ? "dark" : "light"); } catch {}
+};
+$("#menu").onclick = () =>
+  setNavigation(!document.body.classList.contains("open"));
+$("#shade").onclick = () => setNavigation(false);
+document.addEventListener("keydown", (event) => {
+  if (
+    event.key === "Escape" &&
+    document.body.classList.contains("open") &&
+    !$("#dlg").open && !mediaDialog.open
+  ) {
+    setNavigation(false);
+    $("#menu").focus();
+  }
+});
+let csrf = "",
+  signedIn = false,
+  authEpoch = 0;
+function loginScreen(message = "") {
+  signedIn = false;
+  authEpoch++;
+  csrf = "";
+  s = null;
+  page = "home";
+  mappings = null;
+  mappingError = "";
+  staged = null;
+  stagedError = "";
+  stopStagedThumbnails();
+  setNavigation(false);
+  if ($("#dlg").open) $("#dlg").close();
+  if (mediaDialog.open) mediaDialog.close();
+  $("#workspace").hidden = true;
+  $("#gate").hidden = false;
+  $("#page").replaceChildren();
+  $("#nav").replaceChildren();
+  $("#loginerr").textContent = message;
+}
+async function enter() {
+  signedIn = true;
+  authEpoch++;
+  $("#gate").hidden = true;
+  $("#workspace").hidden = false;
+  go(location.hash.slice(1));
+  await refresh(true);
+}
+async function boot() {
+  try {
+    if (location.hash.startsWith("#login=")) {
+      const code = location.hash.slice("#login=".length);
+      history.replaceState(null, "", location.pathname + location.search);
+      const response = await fetch("/api/auth/bot-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Relay-Request": "1" },
+        body: JSON.stringify({ code }),
+      });
+      if (response.status === 401) return loginScreen("登录链接已失效，请回 Bot 获取新链接。");
+      if (!response.ok) throw Error();
+      csrf = (await response.json()).csrf;
+      return await enter();
+    }
+    const r = await fetch("/api/auth/session", { cache: "no-store" });
+    if (!r.ok) throw Error();
+    const v = await r.json();
+    if (!v.authenticated) return loginScreen();
+    csrf = v.csrf || "";
+    await enter();
+  } catch {
+    loginScreen("无法连接服务器，请检查连接后重试。");
+  }
+}
+$("#out").onclick = async () => {
+  try {
+    if (loginTicket) {
+      await authPost("cancel", { flow: loginTicket }).catch(() => {});
+      loginTicket = null;
+    }
+    const r = await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Relay-Request": "1",
+        "X-CSRF-Token": csrf,
+      },
+      body: "{}",
+    });
+    if (!r.ok && r.status !== 401) throw Error();
+    loginScreen("已退出登录。");
+  } catch {
+    notify("退出失败，请重试。");
+  }
+};
+boot();
+setInterval(() => {
+  if (signedIn && !document.hidden) refresh();
+}, 2500);

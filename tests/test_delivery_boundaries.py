@@ -1,0 +1,307 @@
+"""Offline boundary checks for admission, recovery, receipts, and operations."""
+import asyncio
+import contextlib
+import io
+import json
+import os
+import runpy
+import sqlite3
+import sys
+import tempfile
+from datetime import datetime, timezone
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+from bot_fixture import FakeClient, MonitorHarness, SOURCE, TARGET, app, source
+from forward_records import history_list, history_detail
+from monitor_clone import read_members
+from telegram_client import Button, EventKind, RelayClient
+
+
+class KurigramTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_raw_dispatch_coalesces_split_album_and_preserves_callback_sender(self):
+        client = RelayClient('offline', 1, 'a' * 32)
+        sdk = client._client
+        await sdk.storage.open()
+        self.addAsyncCleanup(sdk.storage.close)
+        await sdk.dispatcher.start()
+        self.addAsyncCleanup(sdk.dispatcher.stop)
+        new_message, album, callback = AsyncMock(), AsyncMock(), AsyncMock()
+        client.on(EventKind.NEW_MESSAGE)(new_message)
+        client.on(EventKind.ALBUM)(album)
+        client.on(EventKind.CALLBACK)(callback)
+        callback_received, album_received = asyncio.Event(), asyncio.Event()
+        callback.side_effect = lambda _: callback_received.set()
+        album.side_effect = lambda _: album_received.set()
+        peer = app.types.PeerChannel(channel_id=SOURCE)
+        members = [app.types.UpdateNewChannelMessage(
+            message=app.types.Message(id=mid, peer_id=peer, post=True, date=1,
+                                      message='caption', grouped_id=123),
+            pts=index, pts_count=1,
+        ) for index, mid in enumerate((18, 15), 1)]
+        query = app.types.UpdateBotCallbackQuery(
+            query_id=9, user_id=61, peer=app.types.PeerUser(user_id=61),
+            msg_id=70, chat_instance=1, data=b'panel:1',
+        )
+        await sdk.handle_updates(app.types.Updates(
+            updates=[members[0]], users=[], chats=[], date=1, seq=1,
+        ))
+        album.assert_not_awaited()
+        await sdk.handle_updates(app.types.Updates(
+            updates=[members[1], query], users=[], chats=[], date=1, seq=2,
+        ))
+        await asyncio.wait_for(callback_received.wait(), 2)
+        await asyncio.wait_for(album_received.wait(), 2)
+        self.assertEqual([call.args[0].message.id for call in new_message.await_args_list], [18, 15])
+        observed = album.await_args.args[0].messages
+        self.assertEqual([message.id for message in observed], [15, 18])
+        self.assertEqual([message.raw_text for message in observed], ['caption', 'caption'])
+        event = callback.await_args.args[0]
+        self.assertEqual((event.sender_id, event.chat_id, event.message_id, event.data), (61, 61, 70, b'panel:1'))
+
+    async def test_raw_management_and_publish_preserve_markup_and_caller_nonce(self):
+        client = RelayClient('offline', 1, 'a' * 32)
+        sdk = client._client
+        sdk.resolve_peer = AsyncMock(return_value=app.types.InputPeerUser(user_id=61, access_hash=1))
+        acknowledgement = app.types.UpdateShortSentMessage(id=70, pts=1, pts_count=1, date=1, out=True)
+        sdk.invoke = AsyncMock(return_value=acknowledgement)
+        status = await client.send_message(61, 'status', buttons=[[Button.inline('确认', b'panel:1')]], reply_to=69)
+        send = sdk.invoke.await_args.args[0]
+        self.assertEqual((status.id, status.chat_id, send.reply_to.reply_to_msg_id), (70, 61, 69))
+        self.assertEqual(send.reply_markup.rows[0].buttons[0].type.data, b'panel:1')
+        self.assertTrue(send.write())
+        await status.edit('updated')
+        self.assertIsNone(sdk.invoke.await_args.args[0].reply_markup)
+        source = app.types.InputPeerChannel(channel_id=SOURCE, access_hash=1)
+        target = app.types.InputPeerChannel(channel_id=TARGET, access_hash=2)
+        request = app.functions.messages.ForwardMessages(
+            from_peer=source, to_peer=target, id=[15, 18], random_id=[200, 201], drop_author=True,
+        )
+        sdk.invoke.return_value = NS(updates=[
+            app.types.UpdateMessageID(id=405, random_id=201),
+            app.types.UpdateMessageID(id=401, random_id=200),
+        ])
+        result = await client(request)
+        sdk.invoke.assert_awaited_with(request, retries=1, sleep_threshold=0, retry_delay=0)
+        self.assertTrue(request.write())
+        self.assertEqual(app.receipt_pairs(result, {15: 200, 18: 201}), {15: 401, 18: 405})
+
+
+class DeliveryBoundaryTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
+    def test_message_links_respect_numeric_peer_and_post_limits(self):
+        maximum = 2**31 - 1
+        for link in (f'https://t.me/name/{maximum+1}', f'https://t.me/c/{app.MAX_CHANNEL_ID+1}/1',
+                     'https://t.me/name/' + '1' * 5000):
+            self.assertIsNone(self.bot.extract_link(link), link[:80])
+        link = f'https://t.me/c/{app.MAX_CHANNEL_ID}/{maximum}'
+        self.assertEqual(self.bot.extract_link(link), link)
+        for suffix in ('', '/1'):
+            args = ['/export_range', f'https://t.me/c/{app.MAX_CHANNEL_ID+1}{suffix}']
+            args += ['2'] if suffix else ['1', '2']
+            self.assertIsNotNone(app.parse_export_range_args(args)[3])
+
+    async def test_album_query_stays_inside_wire_id_range(self):
+        maximum = 2**31 - 1
+        ids = [maximum-1, maximum]
+        client = self.bot.client
+        client.get_messages.return_value = self.event(*ids, album=5).messages
+        posts = await read_members(client, SOURCE, ids, 5)
+        self.assertEqual([m.id for m in posts], ids)
+        self.assertEqual(max(client.get_messages.await_args.kwargs['ids']), maximum)
+
+    async def test_expiring_media_is_not_converted_to_a_permanent_copy(self):
+        client = self.bot.client
+        client.forward.side_effect = app.errors.ChatForwardsRestricted(None)
+        client.upload_file = AsyncMock()
+        self.bot.tdl.download_media = AsyncMock()
+        now = datetime.now(timezone.utc)
+        photo = app.types.Photo(id=5, access_hash=1, file_reference=b'ref', date=now, sizes=[app.types.PhotoSize(type='x', w=10, h=10, size=8)], dc_id=2)
+        doc = app.types.Document(id=7, access_hash=1, file_reference=b'ref', date=now, mime_type='text/plain', size=8, dc_id=2, attributes=[])
+        media = [app.types.MessageMediaPhoto(photo=photo, ttl_seconds=15),
+                 app.types.MessageMediaDocument(document=doc, ttl_seconds=15)]
+        with patch.object(app, 'MONITOR_TDL_FALLBACK', True):
+            for mid, item in enumerate(media, 5):
+                client.get_messages.return_value = [NS(id=mid, grouped_id=None, media=item, raw_text='', entities=[])]
+                await self.enqueue(self.event(mid))
+                with self.assertLogs(app.logger, 'ERROR'):
+                    task = await self.process()
+                self.assertEqual(task.status, app.TaskStatus.FAILED)
+                self.assertIn('限时', task.error_msg)
+                self.assertEqual(self.bot.monitor_message_map().copy_state(SOURCE, mid, TARGET), app.TaskStatus.PENDING)
+        self.bot.tdl.download_media.assert_not_awaited()
+        client.upload_file.assert_not_awaited()
+        self.assertEqual(client.forward.await_count, 2)  # Only the explicitly rejected native forwards.
+
+    async def test_unknown_job_state_is_not_replayed_or_rewritten_on_restore(self):
+        q = self.bot.task_queue
+        for state in ('sending', 'newer-format'):
+            q.journal.save(app.ForwardTask(None, 'manual', None, 1, TARGET), state)
+        before = q.journal.restore()
+        with self.assertRaisesRegex(RuntimeError, '#2'):
+            q._restore()
+        self.assertEqual(q.journal.restore(), before)
+        self.assertTrue(q.queue.empty())
+
+    async def start_ambiguous_edit(self):
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {7: 91})
+        self.bot.client.edit_message.side_effect = TimeoutError('lost acknowledgement')
+        await self.enqueue(self.event(7), edited=True)
+        return await self.process()
+
+    async def test_cancel_uncertain_edit_keeps_review_but_cancels_timer(self):
+        q = self.bot.task_queue
+        await self.start_ambiguous_edit()
+        self.assertEqual(await q.stop_tdl_tasks(), (False, 1))
+        self.assertFalse(q._retry_timers)
+        self.assertEqual(q.journal.reviews()[0], 1)
+        await self.bot.stop()
+        self.bot = self.make_bot()
+        self.bot.task_queue._restore()
+        self.assertTrue(self.bot.task_queue.queue.empty())
+        self.assertEqual(self.bot.task_queue.journal.reviews()[0], 1)
+
+    async def test_cancel_explicitly_rejected_edit_does_not_create_review(self):
+        q = self.bot.task_queue
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {7: 91})
+        self.bot.client.edit_message.side_effect = app.errors.FloodWait(60)
+        await self.enqueue(self.event(7), edited=True)
+        await self.process()
+        self.assertEqual(await q.stop_tdl_tasks(), (False, 1))
+        self.assertEqual(q.journal.restore(), [])
+
+    async def test_failed_verification_cannot_discard_ambiguous_edit(self):
+        q = self.bot.task_queue
+        task = await self.start_ambiguous_edit()
+        timer, _ = q._retry_timers.popitem()
+        timer.cancel()
+        q.queue.put_nowait(task)
+        self.bot.client.get_messages.return_value = None
+        with self.assertLogs(app.logger, 'ERROR'):
+            self.assertEqual((await self.process()).status, app.TaskStatus.UNCONFIRMED)
+        self.bot.client.edit_message.assert_awaited_once()
+        self.assertEqual(q.journal.reviews()[0], 1)
+
+    async def test_failed_reservation_release_preserves_copy_for_review(self):
+        self.bot.client.forward.side_effect = app.errors.ChatWriteForbidden(None)
+        m = self.bot.monitor_message_map()
+        await self.enqueue(self.event(9))
+        with patch.object(m, 'release_rejected', side_effect=sqlite3.OperationalError('unavailable')), self.assertLogs(app.logger, 'ERROR'):
+            self.assertEqual((await self.process()).status, app.TaskStatus.UNCONFIRMED)
+        self.assertEqual(self.bot.task_queue.journal.reviews()[1][0]['message_ids'], [9])
+        self.bot.client.forward.assert_awaited_once()
+
+    async def test_rolled_back_reservation_is_not_an_uncertain_delivery(self):
+        m = self.bot.monitor_message_map()
+        await self.enqueue(self.event(8))
+        with patch.object(m, 'reserve', side_effect=sqlite3.OperationalError('disk I/O error')), self.assertLogs(app.logger, 'ERROR'):
+            self.assertEqual((await self.process()).status, app.TaskStatus.FAILED)
+        self.assertEqual(self.bot.task_queue.journal.restore(), [])
+        self.bot.client.forward.assert_not_awaited()
+
+    async def test_clipped_tdl_record_cannot_prove_success(self):
+        # The full item-error marker is outside both retained diagnostic ends; no final newline.
+        cmd = [sys.executable, '-c', 'import sys; sys.stdout.write("x"*12000+" S(1):8 -> T(2) error: fail "+"y"*12000)']
+        ok, detail = await self.bot.tdl._forward_receipt(cmd, None)
+        self.assertFalse(ok)
+        self.assertIsInstance(detail, app.UnconfirmedReceipt)
+        self.assertLess(len(detail), 3000)
+
+    async def test_large_failure_batch_has_bounded_diagnostics(self):
+        async def run(cmd, progress, *, on_record):
+            for mid in range(1, 700):
+                on_record(f'S(1):{mid} -> T(2) error: denied')
+            return 0, '', ''
+        with patch.object(self.bot.tdl, '_run_command', side_effect=run):
+            ok, detail = await self.bot.tdl.forward_clone('manual', TARGET)
+        self.assertFalse(ok)
+        self.assertIsInstance(detail, app.UnconfirmedReceipt)
+        self.assertLess(len(detail), 3000)
+        self.assertIn('1/1', detail)
+
+    async def test_large_source_list_preserves_admin_action_receipt(self):
+        self.bot.monitor_chat_ids = list(range(SOURCE, SOURCE+600))
+        ev, result = NS(sender_id=61), AsyncMock()
+        with patch.object(app, 'ADMIN_IDS', [61]):
+            await self.bot.run_admin_action(ev, ['/monitor', 'add', str(SOURCE+600)], result)
+        text = result.await_args.args[0]
+        self.assertIn('已添加', text)
+        self.assertIn('601', text)
+        self.assertLessEqual(len(text.encode('utf-16-le')), 8192)
+        self.assertEqual(len(self.bot.monitor_chat_ids), 601)
+
+    async def test_bot_identity_is_not_accepted_as_user_monitor(self):
+        client = FakeClient()
+        client.connect = AsyncMock()
+        client.get_me = AsyncMock(return_value=NS(is_bot=True))
+        self.bot.user_client = client
+        retry = await self.bot._connect_user_monitor(client, initial=True)
+        self.assertIsNone(retry)
+        self.assertFalse(self.bot.is_user_monitor_active())
+        client.disconnect.assert_awaited_once()
+
+
+class LocalStorageAndSessionTests(unittest.TestCase):
+    def test_history_links_only_to_a_recorded_target_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'history.json'
+            history = app.ForwardLog(path)
+            source_link = f'https://t.me/c/{SOURCE}/10'
+            history.add(source_link, TARGET, True, target_message_id=730)
+            history.add(source_link, TARGET, True)  # Manual delivery or legacy row, even for the same source.
+            rows = app.ForwardLog(path).get_all()
+            text, _ = history_list(rows[::-1], 1)
+            self.assertEqual(text.count(f'href="https://t.me/c/{TARGET}/730"'), 1)
+            self.assertIn('未取得目标消息 ID，暂无链接', text)
+            self.assertEqual(text.count('旧版未记录'), 2)
+
+    def test_older_mapping_keeps_its_target_and_unknown_media_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'map.sqlite3')
+            with contextlib.closing(sqlite3.connect(path)) as old, old:
+                old.execute('CREATE TABLE monitor_messages (source_chat_id INTEGER, source_message_id INTEGER, '
+                            'target_chat_id INTEGER, target_message_id INTEGER, confirmed_at INTEGER, '
+                            'sender_role TEXT, cloned_media_key TEXT, PRIMARY KEY(source_chat_id,source_message_id,target_chat_id))')
+                old.execute('INSERT INTO monitor_messages VALUES (?,?,?,?,?,?,?)',
+                            (SOURCE, 7, TARGET, 91, 123, 'bot', 'photo:5:False'))
+            with contextlib.closing(app.MonitorMessageMap(path)) as upgraded:
+                self.assertEqual(upgraded.mapped_post(SOURCE, 7, TARGET), (91, False))
+                self.assertEqual(upgraded.cloned_media_keys(SOURCE, 7, TARGET), ('photo:5:False', None))
+                self.assertEqual(upgraded.copy_state(SOURCE, 7, TARGET), app.TaskStatus.COMPLETED)
+
+    def test_unconfirmed_history_survives_json_and_is_not_failure_or_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'history.json'
+            history = app.ForwardLog(path)
+            history.add('manual', TARGET, False, app.UnconfirmedReceipt('no delivery receipts'))
+            rows = app.ForwardLog(path).get_all()
+            self.assertFalse(rows[0]['success'])
+            message, _ = history_detail(rows[0], 1, 1)
+            self.assertIn('⚠️ #', message)
+            self.assertIn('no delivery receipts', message)
+            self.assertNotIn('✅', message)
+            self.assertNotIn('❌', message)
+
+    def test_idle_flush_retries_removal_of_expired_rows_after_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'history.json'
+            path.write_text(json.dumps([dict(id='7', timestamp=1, date='old', to=2, success=True, **{'from': 'x'})]))
+            store = app.ForwardLog(path)
+            self.assertEqual(store.get_all(), [])
+            with patch.object(store, '_save', return_value=False):
+                self.assertFalse(store.flush())
+            self.assertTrue(store.flush())
+            self.assertEqual(json.loads(path.read_text()), [])
+
+    def test_session_generator_does_not_export_a_bot_login(self):
+        client = AsyncMock()
+        client.get_me.return_value = NS(is_bot=True)
+        client.export_session_string.return_value = 'not-a-real-session'
+        output = io.StringIO()
+        with patch.dict(os.environ, API_ID='1', API_HASH='dummy'), patch('pyrogram.Client') as cls, contextlib.redirect_stdout(output):
+            cls.return_value.__aenter__.return_value = client
+            with self.assertRaises(SystemExit):
+                runpy.run_path(str(source.with_name('gen_kurigram_session.py')), run_name='__main__')
+        client.export_session_string.assert_not_called()
+        self.assertNotIn('KURIGRAM_USER_SESSION_STRING=', output.getvalue())
