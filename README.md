@@ -2,26 +2,23 @@
 
 通过 Telegram Bot 和网页管理频道转发。需要一台装有 Docker 的 Linux VPS，以及 Telegram Bot Token、API ID、API Hash 和管理员的 Telegram 用户 ID。
 
-## 一键启动
+## 一键安装
 
-将命令中的示例值替换为自己的信息。开放 VPS 的 TCP **8765** 端口，建议只允许自己的 IP 访问。
+在装有 Docker、Python 3.8 或更新版本、curl 和 GNU tar 的 Linux VPS 上，进入完整的项目目录。要启用 Bot 内更新，宿主机还需运行 systemd。
 
 ```bash
-docker run -d --init --restart unless-stopped \
-  --name telegram-forwarder-bot \
-  --security-opt no-new-privileges \
-  --log-opt max-size=10m --log-opt max-file=3 \
-  -p 8765:8765 \
-  -v /root/telegram-forwarder/data:/data \
-  -v /root/telegram-forwarder/downloads:/downloads \
-  -e API_ID='你的API_ID' \
-  -e API_HASH='你的API_HASH' \
-  -e BOT_TOKEN='你的Bot Token' \
-  -e ADMIN_IDS='你的Telegram用户ID' \
-  ghcr.io/homomimo/telegram-forwarder-botui:latest
+git clone https://github.com/Homomimo/telegram-forwarder-botui.git
+cd telegram-forwarder-botui
+sudo sh install.sh
 ```
 
-容器启动时会通过 HTTPS 查询公网 IPv4，用于 WebUI 地址、证书和 Bot 登录链接。需要手动指定地址时，在 `docker run` 里加 `-e RELAY_VPS_IP='你的VPS公网IPv4'`，或在运行 `start.sh` 前导出同名变量。手动设置优先。查询失败时，容器会在启动日志中提示检查 IPv4 出网或手动指定。经过共享 NAT 等环境时，请手动指定浏览器实际能访问的 IPv4。
+在菜单中选择 **1. 安装**。逐项填写 WebUI 端口、管理员 Telegram 用户 ID、Bot Token、API ID、API Hash 等配置。回车采用显示的预设，也可以直接输入新值。可以在 VPS 上的本地脚本副本中编辑 `PRESETS`，也可以每次在菜单里填写。Bot Token 和 API Hash 会隐藏输入，确认页只显示「已设置」。如果把真实凭据写入脚本，请限制该文件的读取权限并避免提交到 Git。拥有 Docker 管理权限的人仍能查看容器环境变量。
+
+- **WebUI 端口**默认为 `8765`。修改后，脚本会同步设置 Docker 端口映射和 Bot 登录链接。请在安全组放行所选 TCP 端口。
+- **公网 IPv4**留空时自动检测。经过共享 NAT 等环境时，请填写浏览器实际能访问的 IPv4。
+- **数据和下载目录**默认分别是 `/root/telegram-forwarder/data` 和 `/root/telegram-forwarder/downloads`。安装时可以改用各自独立的宿主机目录。
+- **Bot 内更新**默认启用。确认后，脚本会配置宿主机 systemd 服务和容器挂载。不使用 systemd 时，可在安装时关闭此选项。
+- **镜像来源**默认拉取公开 GHCR 镜像。如果已发布的镜像还未包含 Bot 更新功能，可在安装时选择从当前源码构建。
 
 管理员在 Bot 私聊中发送 `/start`，点击首页第一行的「🌐 打开 WebUI」，再打开 Bot 发来的一次性登录链接。链接 2 分钟内可用一次。链接失效时，回 Bot 点击同一个按钮获取新链接。没有有效会话时，直接访问 WebUI 会显示「请从 Telegram Bot 打开」。
 
@@ -31,16 +28,12 @@ docker run -d --init --restart unless-stopped \
 docker logs telegram-forwarder-bot 2>&1 | grep -E '\[启动/WebUI\]|HTTPS SHA256:'
 ```
 
-若把宿主机端口改为例如 `9443`，请在 `docker run` 中同时使用 `-p 9443:8765` 和 `-e WEB_PORT=9443`，并在安全组放行对应端口。
-
-> 命令中的凭据会留在终端历史中，也可被有 Docker 管理权限的人通过 `docker inspect` 查看。请勿公开日志或泄露凭据。
-
 ## 首次配置
 
 登录 WebUI 后，打开「工作台设置」。在所需账号的卡片上点「扫码登录」，再点「生成二维码」并用 Telegram 扫码。
 
 - **TDL 转发账号**用于读取源帖和必要时发布内容。手动无引用转发、批量转发，或自动复制遇到禁转并通过 TDL 重新发布时，需要登录此账号。
-- **Kurigram 用户会话**用于通过个人 Telegram 账号监听源频道。如果 Bot 已能收到所需频道的更新，可以跳过。首次登录默认使用 `docker run` 中的 `API_ID` 和 `API_HASH`，重新扫码默认沿用原会话的应用凭据。
+- **Kurigram 用户会话**用于通过个人 Telegram 账号监听源频道。如果 Bot 已能收到所需频道的更新，可以跳过。首次登录默认使用安装时填写的 `API_ID` 和 `API_HASH`，重新扫码默认沿用原会话的应用凭据。
 
 从 Telethon 版本升级后，请在工作台为 Kurigram 用户会话重新扫码。有自定义应用凭据时，在扫码设置中填写原 API ID 和 API Hash。TDL 授权、历史和转发映射继续使用原有数据。
 
@@ -69,55 +62,23 @@ docker logs telegram-forwarder-bot 2>&1 | grep -E '\[启动/WebUI\]|HTTPS SHA256
 
 镜像发布后不会自动替换运行中的容器。可以手动更新，也可以配置宿主机服务后在 Bot 中确认更新。
 
-### 手动更新
+### 在终端更新
 
-先在 Bot 中用 `/queue` 确认没有正在转发或等待的任务，再以 **root** 在 VPS 上执行（需要 Python 3、curl 和 GNU tar，无需克隆仓库或重填 Token）：
+确认现有容器正在运行后，执行 `sudo sh install.sh`，选择 **2. 更新**。脚本会展示当前版本和 GHCR 目标版本，确认后沿用已有容器的凭据、端口和数据目录。旧容器只有 `/data` 时，可以同时添加独立的下载目录。目标镜像支持 Bot 内更新时，也可选择为旧容器启用该功能。已安装旧版宿主机更新服务的用户，选择此菜单可刷新桥接脚本和 systemd 单元。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Homomimo/telegram-forwarder-botui/main/update.sh -o /root/telegram-forwarder/update.sh && sh /root/telegram-forwarder/update.sh
-```
+脚本在停机前后检查转发队列和文件任务，备份 `/data` 到 `/root/telegram-forwarder/backups/`，再启动目标镜像并检查 Bot 和 WebUI。镜像与挂载均未改变时无需停机。`/downloads` 的媒体可单独备份。`/data` 的停机备份包含文件目录索引。
 
-私有仓库的 `update.sh` 可从有权访问的本地检出复制到相同路径，再执行脚本。请确保运行更新脚本的 root 用户也能拉取私有 GHCR 镜像。
-
-旧容器只有 `/data` 时，可以照常更新。要同时启用文件暂存区，使用已下载的更新脚本显式添加一个独立目录：
-
-```bash
-sh /root/telegram-forwarder/update.sh --downloads /root/telegram-forwarder/downloads
-```
-
-后续更新会沿用原有挂载。更新前请在 Bot 的「📥 下载暂存 → 查看文件任务」确认文件任务已完成。`/downloads` 中的媒体可按需单独备份。`/data` 的停机备份包含文件目录索引。
-
-脚本拉取 `latest`。镜像与挂载都没变时无需停机。有更新时先停机备份 `/data` 到 `/root/telegram-forwarder/backups/`，再沿用原容器配置启动。已有的 `RELAY_VPS_IP` 会继续作为手动配置。健康检查使用容器实际启用的 WebUI 地址。看到「更新成功」后，在 Bot 私聊发送 `/start`，点击「🌐 打开 WebUI」并打开新发来的一次性链接，验证外部访问。
-
-若更新失败，脚本会尝试恢复旧容器。若 VPS 断电或回退失败，先用 `docker ps -a` 检查 `.previous`、`.next` 和正式容器，确认数据目录完整后再手动启动。备份含账号会话和 HTTPS 私钥，请妥善保管，按需清理。
+若新容器启动检查失败，脚本会尝试恢复旧容器。若 VPS 断电或回退失败，先用 `docker ps -a` 核对正式容器及 `.previous`、`.next`，确认数据目录完整后再手动启动。备份含账号会话和 HTTPS 私钥，请妥善保管。
 
 ### 在 Bot 中确认更新
 
-Linux VPS 使用 systemd 和上述 `docker run` 部署时，可以启用 Bot 的更新按钮。先将这个仓库对应版本的源码复制到 VPS。在仓库目录以 root 执行一次：
-
-```bash
-install -d -o root -g root -m 0755 /usr/local/lib/telegram-forwarder-botui
-install -o root -g root -m 0644 update.sh update_bridge.py /usr/local/lib/telegram-forwarder-botui/
-install -d -o root -g root -m 0755 /var/lib/telegram-forwarder-botui-update
-install -d -o root -g 10001 -m 0770 /var/lib/telegram-forwarder-botui-update/requests
-install -o root -g root -m 0644 \
-  deploy/systemd/telegram-forwarder-botui-update.path \
-  deploy/systemd/telegram-forwarder-botui-update.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now telegram-forwarder-botui-update.path
-```
-
-首次启用时，在一键启动命令中加入以下参数。已有部署需要在队列和文件任务清空后，停止旧容器并改名留存，再以原容器名、凭据、端口和数据目录重新创建支持 Bot 更新的容器。确认新容器正常后可删除留存的旧容器。后续由更新脚本保留此挂载。
-
-```bash
---mount type=bind,source=/var/lib/telegram-forwarder-botui-update,target=/update-control
-```
+在安装或终端更新时启用 Bot 内更新后，可在 Bot 私聊发起更新。宿主机负责调用安装脚本的更新流程。
 
 #### 在 Bot 中操作
 
-1. 管理员在 Bot 私聊发送 `/start`，打开「⚙️ 系统管理」，查看「当前版本」和「最新版本」。GHCR 上有较新的稳定版本且更新挂载已配置时，会显示更新按钮，例如「⬆️ 更新到 1.1.0」。如果显示「最新版本：暂时无法获取」，请稍后重新打开系统管理。如果显示「宿主机更新服务未配置。」，请检查上面的 systemd 安装和容器挂载步骤。
+1. 管理员在 Bot 私聊发送 `/start`，打开「⚙️ 系统管理」，查看「当前版本」和「最新版本」。GHCR 上有较新的稳定版本且更新挂载已配置时，会显示更新按钮，例如「⬆️ 更新到 1.1.0」。如果显示「最新版本：暂时无法获取」，请稍后重新打开系统管理。如果显示「宿主机更新服务未配置。」，请在终端更新菜单中启用 Bot 内更新。
 2. 点击更新按钮。在「⚠️ 待确认 · 尚未执行」页面核对当前和目标版本，5 分钟内选择「确认执行」或「⬅️ 取消并返回」。如果转发队列或文件任务未清空，Bot 会提示处理完再更新。
-3. 请求受理后，更新期间的「系统管理」会显示「更新已受理，宿主机正在处理。」宿主机服务调用本地 `update.sh`，按确认页对应的镜像摘要拉取。脚本会在停机前后检查队列，备份 `/data`，并在新容器启动检查失败时尝试恢复旧容器。
+3. 请求受理后，更新期间的「系统管理」会显示「更新已受理，宿主机正在处理。」宿主机服务调用本地 `install.sh`，按确认页对应的镜像摘要拉取。脚本会在停机前后检查队列，备份 `/data`，并在新容器启动检查失败时尝试恢复旧容器。
 4. Bot 可用后会通知发起更新的管理员。也可以重新打开「⚙️ 系统管理」查看最近一次更新结果。
 
 以下以更新到 `1.1.0` 为例。
@@ -129,13 +90,17 @@ systemctl enable --now telegram-forwarder-botui-update.path
 | 失败 | ❌ 更新到 1.1.0 失败，请查看宿主机更新日志。 |
 | 中断 | ⚠️ 更新到 1.1.0 中断，请检查宿主机容器状态。 |
 
-宿主机更新日志用 `journalctl -u telegram-forwarder-botui-update.service` 查看。若管理服务需要升级，用对应版本的源码重新执行上述安装命令。
+宿主机更新日志用 `journalctl -u telegram-forwarder-botui-update.service` 查看。需要刷新宿主机服务时，从对应版本的项目目录运行 `sudo sh install.sh` 并选择 **2. 更新**。
+
+## 卸载
+
+运行 `sudo sh install.sh`，选择 **3. 卸载**。确认后会停止并移除容器，并卸载本项目的宿主机更新服务。数据、下载、备份、更新记录和本地镜像都会保留。重新安装时可以选回原数据和下载目录。
 
 ## 注意事项
 
 - `ADMIN_IDS` 填 Telegram **用户 ID**，不是频道 ID；多个管理员用逗号分隔。
 - `API_ID` 和 `API_HASH` 从 Telegram 应用设置获取；不能用 Bot Token 代替。
-- 按一键启动命令部署时，容器内的 `/data` 对应宿主机的 `/root/telegram-forwarder/data`。同一数据目录只供一个容器使用。手动备份前先停止容器。
+- 使用安装脚本的默认数据目录时，容器内的 `/data` 对应宿主机的 `/root/telegram-forwarder/data`。同一数据目录只供一个容器使用。手动备份前先停止容器。
 - `/queue` 显示「等待相册补齐」时，如果目标频道没有这组消息，先在源频道数清这一个相册的项数，再私聊 Bot 发送 `/queue album <任务ID> <实际项数>`（2–10）。数量不符不会发送。不要另外手动转发同一相册。
 - 发送结果不确定时，任务会保留待核对状态，不会自动重发。核对目标频道后再处理，避免重复发送。
 

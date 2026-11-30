@@ -3,6 +3,8 @@
 set -euo pipefail
 version=${APP_VERSION:-$(cat VERSION)}
 image="telegram-relay-ci:$version"
+sh -n install.sh
+python3 -B -m unittest discover -s tests -p test_install.py -q
 docker build --build-arg "APP_VERSION=$version" -t "$image" .
 docker run --rm -i --network none --entrypoint python "$image" - <<'PY'
 from importlib import metadata, util

@@ -131,13 +131,14 @@ def run_host_update(root, script):
             _write_json(root / STATUS, {**request, 'phase': 'running'})
             try:
                 result = subprocess.run(
-                    ['/bin/sh', str(script), '--target-version', request['version'],
-                     '--target-digest', request['digest']],
+                    ['/bin/sh', str(script)],
+                    env={**os.environ, 'BOTUI_HOST_UPDATE': '1', 'BOTUI_TARGET_VERSION': request['version'],
+                         'BOTUI_TARGET_DIGEST': request['digest']},
                     check=False,
                 )
                 phase = {0: 'succeeded', 3: 'rolled_back'}.get(result.returncode, 'failed')
             except OSError:
-                print('无法启动宿主机上的 update.sh。', flush=True)
+                print('无法启动宿主机上的 install.sh。', flush=True)
                 phase = 'failed'
         _write_json(root / STATUS, {**request, 'phase': phase})
     finally:
@@ -149,7 +150,7 @@ def run_host_update(root, script):
 
 
 if __name__ == '__main__':
-    # systemd also signals update.sh, which handles SIGTERM and can roll back.
+    # systemd also signals install.sh, which handles SIGTERM and can roll back.
     # Keep the bridge alive until the updater finishes and its result is saved.
     signal.signal(signal.SIGTERM, lambda *_: None)
-    run_host_update(HOST_STATE, Path(__file__).with_name('update.sh'))
+    run_host_update(HOST_STATE, Path(__file__).with_name('install.sh'))

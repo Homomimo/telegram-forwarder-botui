@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ class UpdateBridgeTests(unittest.TestCase):
         self.pending.parent.mkdir()
         self.active = self.root / bridge.ACTIVE
         self.digest = 'sha256:' + 'f' * 64
-        self.script = Path('/installed/update.sh')
+        self.script = Path('/installed/install.sh')
         self.run = self.enterContext(patch.object(bridge.subprocess, 'run'))
 
     def submit(self):
@@ -29,7 +30,10 @@ class UpdateBridgeTests(unittest.TestCase):
             self.assertTrue(self.active.is_file())
             self.assertEqual(bridge.read_status(self.root)['phase'], 'running')
             self.run.assert_called_with(
-                ['/bin/sh', str(self.script), '--target-version', '2.4.1', '--target-digest', self.digest], check=False,
+                ['/bin/sh', str(self.script)],
+                env={**os.environ, 'BOTUI_HOST_UPDATE': '1', 'BOTUI_TARGET_VERSION': '2.4.1',
+                     'BOTUI_TARGET_DIGEST': self.digest},
+                check=False,
             )
             with self.assertRaisesRegex(ValueError, '已有更新'):
                 self.submit()
@@ -74,7 +78,7 @@ class UpdateNotificationTests(unittest.IsolatedAsyncioTestCase):
         data.mkdir()
         bridge.submit(update_root, 123, '2.4.1', 'sha256:' + 'a' * 64)
         with patch.object(bridge.subprocess, 'run', return_value=Mock(returncode=3)):
-            bridge.run_host_update(update_root, Path('/installed/update.sh'))
+            bridge.run_host_update(update_root, Path('/installed/install.sh'))
         panel = SimpleNamespace(update_root=update_root, allowed=Mock(return_value=True))
         bot = SimpleNamespace(_startup_phase='启动', admin_panel=panel,
                               client=SimpleNamespace(send_message=AsyncMock()))
