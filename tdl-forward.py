@@ -1045,9 +1045,9 @@ class TaskQueue:
 # 管理员启动通知和 /start 使用简明首页；/help 提供分步向导和命令用法。
 START_MESSAGE_ADMIN = """🤖 消息转发助手 · 管理面板
 
-• 转发帖子：直接发原消息或帖子链接。批量转发请点击「📦 批量转发」。
-• 自动复制：设置目标频道和监听频道后，新帖会自动复制，原帖编辑会同步到对应的目标帖。
-• 手动同步：点击「🔄 手动同步」，可重新同步已有映射的帖子。"""
+• 转发帖子：直接发送原消息或帖子链接。
+• 自动转发：配置监听频道和目标频道后，新帖会自动转发，原帖编辑会同步到目标帖。
+• 手动同步：点击「🔄 手动同步」后发送原帖链接，可更新已有映射的帖子。"""
 
 HELP_MESSAGE_ADMIN = """👋 欢迎使用消息转发助手
 
@@ -3121,7 +3121,14 @@ class TelegramBot:
 
     async def show_admin_page(self, event, *, guide=False):
         if event.chat_id == event.sender_id and event.sender_id in ADMIN_IDS:
-            await self.admin_panel.open(event.sender_id, event.respond, guide=guide)
+            if guide:
+                await self.admin_panel.open(event.sender_id, event.respond, guide=True)
+                return
+            try:
+                await self.admin_panel.open(event.sender_id, event.respond, fresh_home=True)
+            except Exception:
+                logger.exception('无法发送 /start 管理面板')
+                await event.respond('暂时无法打开管理面板，请稍后发送 /start 重试。', link_preview=False)
         else:  # /start and /help in groups retain plain text; never attach management buttons.
             await event.respond(HELP_MESSAGE_ADMIN if guide else START_MESSAGE_ADMIN, link_preview=False)
 

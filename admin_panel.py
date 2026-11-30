@@ -155,7 +155,7 @@ class AdminPanel:
         first_row = [('🌐 打开 WebUI', 'webui'), *HOME[0]]
         return self.home + hint + guide_hint, [first_row, *HOME[1:]]
 
-    async def open(self, uid, send, *, guide=False, history=None, mappings=None):
+    async def open(self, uid, send, *, guide=False, history=None, mappings=None, fresh_home=False):
         if not self.allowed(uid):
             return
         async with self._lock(uid):
@@ -169,7 +169,8 @@ class AdminPanel:
             else:
                 text, rows = (self.history_view(session, history) if history is not None else
                               (self.guide, [BACK]) if guide else self.home_view())
-            session.mid = self.journal.reusable_panel(self.bot_id, uid)
+            if not fresh_home:
+                session.mid = self.journal.reusable_panel(self.bot_id, uid)
             mode = 'html' if history is not None or mappings is not None else None
             await self._screen(session, text, rows, send=send, parse_mode=mode)
 
@@ -300,7 +301,7 @@ class AdminPanel:
             except Exception as exc:
                 logger.warning('未能删除旧面板，尝试移除旧按钮', exc_info=True)
                 # Keep a retired input recognizable if someone replies to it later.
-                notice = (PROMPT if old_kind in ('prompt', 'sync-controls') else '') + '请使用最新的机器人消息。'
+                notice = (PROMPT if old_kind in ('prompt', 'sync-controls') else '') + '此面板已关闭，请使用最新的管理面板。'
                 try:
                     await self.bot.client.edit_message(s.owner, old_mid, notice, buttons=None)
                 except errors.MessageIdInvalid:
@@ -310,7 +311,10 @@ class AdminPanel:
                 else:
                     if not isinstance(exc, errors.MessageDeleteForbidden):
                         continue  # Retry transient deletion failures on the next open or replacement.
-            self.journal.forget_retired_panel(self.bot_id, s.owner, old_mid)
+            try:
+                self.journal.forget_retired_panel(self.bot_id, s.owner, old_mid)
+            except sqlite3.Error:
+                logger.warning('未能清除已停用面板的记录', exc_info=True)
 
     async def callback(self, event):
         if not isinstance(event.data, bytes) or not event.data.startswith(PREFIX):
@@ -326,7 +330,7 @@ class AdminPanel:
             prompt_controls = bool(s and s.prompt_id and s.sync_controls_mid
                                    and event.message_id == s.sync_controls_mid)
             if not s or (event.message_id != s.mid and not prompt_controls) or event.data not in s.choices:
-                await event.answer('按钮已失效，请使用最新面板或发送 /start。', alert=True)
+                await event.answer('此面板已失效。请使用最新的管理面板，或发送 /start 重新打开。', alert=True)
                 if s and event.message_id != s.mid:
                     await self._remove_old_keyboard(event)
                 return

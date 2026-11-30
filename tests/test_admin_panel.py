@@ -230,7 +230,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.hit(key, mid=legacy.id, message=legacy)
         self.assertEqual(list(self.messages), [current.id])
         await self.text('/start')
-        self.assertIs(self.page, current)
+        self.assertNotEqual(self.page.id, current.id)
+        self.assertEqual(list(self.messages), [self.page.id])
 
     async def test_prompt_failure_preserves_old_panel(self):
         root = self.page
@@ -248,7 +249,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs('admin_panel', 'WARNING'):
                 await self.click('🔄 手动同步')
         self.assertIsNone(replacement.buttons)
-        self.assertEqual(replacement.raw_text, '请使用最新的机器人消息。')
+        self.assertEqual(replacement.raw_text, '此面板已关闭，请使用最新的管理面板。')
         self.assert_input_receipt(await self.reply('取消'), '已取消')
 
     async def test_replacement_is_durable_before_the_previous_panel_is_deleted(self):
@@ -922,26 +923,65 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request.get_method(), 'HEAD')
                 self.assertTrue(request.full_url.endswith('/manifests/1.10.0'))
 
-    async def test_start_refreshes_the_startup_panel_without_sending_another(self):
+    async def test_start_sends_new_home_and_navigation_edits_it_in_place(self):
         root = self.page
         await self.click('⚙️ 系统管理')
+        self.client.edit_message.reset_mock()
         first = await self.text('/start')
+        first_panel = self.page
         await self.new(first)
         second = await self.text('/start')
-        self.assertIs(self.page, root)
-        self.assertEqual(root.raw_text, self.bot.admin_panel.home_view()[0])
-        first.respond.assert_not_awaited()
-        second.respond.assert_not_awaited()
+        self.assertGreater(first_panel.id, root.id)
+        self.assertGreater(self.page.id, first_panel.id)
+        self.assertEqual(list(self.messages), [self.page.id])
+        self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
+        first.respond.assert_awaited_once()
+        second.respond.assert_awaited_once()
+        self.client.edit_message.assert_not_awaited()
         self.client.send_message.assert_awaited_once()
+        current = self.page
+        await self.click('📖 使用向导')
+        self.assertIs(self.page, current)
+        self.assertEqual(self.page.raw_text, app.HELP_MESSAGE_ADMIN)
+        self.assertEqual(self.client.edit_message.await_args.args[:2], (UID, current.id))
+
+    async def test_start_disables_old_buttons_when_deletion_is_rejected(self):
+        old = self.page
+        old_button = self.button('🎯 目标频道')
+        with patch.object(self.client.delete_messages, 'side_effect', app.errors.MessageDeleteForbidden(None)):
+            with self.assertLogs('admin_panel', 'WARNING'):
+                event = await self.text('/start')
+        event.respond.assert_awaited_once()
+        self.assertNotEqual(self.session.mid, old.id)
+        self.assertIsNone(old.buttons)
+        self.assertEqual(old.raw_text, '此面板已关闭，请使用最新的管理面板。')
+        stale = await self.hit(old_button, mid=old.id, message=old)
+        self.assertIn('此面板已失效', stale.answer.await_args.args[0])
         await self.click('🎯 目标频道')
 
-    async def test_start_sends_replacement_when_the_old_panel_cannot_be_edited(self):
-        old_mid = self.session.mid
-        with patch.object(self.client.edit_message, 'side_effect', app.errors.MessageIdInvalid(None)):
-            event = await self.text('/start')
-        event.respond.assert_awaited_once()
-        self.assertNotEqual(self.session.mid, old_mid)
-        self.assertNotIn(old_mid, self.messages)
+    async def test_start_send_failure_preserves_panel_or_active_input(self):
+        for waiting in (False, True):
+            if waiting:
+                await self.click('🔄 手动同步')
+            previous = self.session
+            original_ids = set(self.messages)
+            send = self.send
+
+            def fail_panel(chat, text, **options):
+                if options.get('buttons'):
+                    raise ConnectionError('new panel unavailable')
+                return send(chat, text, **options)
+
+            self.client.delete_messages.reset_mock()
+            with patch.object(self, 'send', side_effect=fail_panel):
+                with self.assertLogs(app.logger, 'ERROR'):
+                    event = await self.text('/start', reply=previous.prompt_id or None)
+            self.assertIs(self.session, previous)
+            self.assertTrue(original_ids.issubset(self.messages))
+            self.client.delete_messages.assert_not_awaited()
+            self.assertEqual(event.respond.await_count, 2)
+            self.assertEqual(event.respond.await_args.args[0], '暂时无法打开管理面板，请稍后发送 /start 重试。')
+        await self.click('⬅️ 取消并返回')
         self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
 
     async def test_all_panel_commands_keep_one_message_per_admin(self):
