@@ -427,8 +427,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guide_button.text, '📖 使用向导')
         self.assertEqual([[b.text for b in row.buttons] for row in markup.rows], [
             [label, '📖 使用向导'],
-            ['📥 下载暂存'],
-            ['📡 频道管理'],
+            ['📥 下载暂存', '📡 频道管理'],
             ['🔄 手动同步', '📦 批量转发'],
             ['📋 任务队列', '📝 转发记录'],
             ['🔗 源帖映射', '⚙️ 系统管理'],
@@ -841,7 +840,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_home_pages_refresh_back_and_context(self):
         self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
-        self.assertEqual(len(self.page.buttons), 6)
+        self.assertEqual(len(self.page.buttons), 5)
         for label, expected in [('📡 频道管理', f'默认目标：{TARGET}\n监听频道：1 个\n自动转发：使用默认目标'),
                                 ('📋 任务队列', '队列为空'), ('📝 转发记录', '暂无转发'),
                                 ('🔗 源帖映射', '暂无已确认的源帖映射。'),

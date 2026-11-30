@@ -39,8 +39,7 @@ DOWNLOAD_USAGE = ('用法：/download · /download <一条或多条原帖链接>
                   '\n/download tasks · /download pause <任务ID|all> · /download resume <任务ID|all>'
                   ' · /download restart <任务ID>')
 HOME = [[('📖 使用向导', 'help')],
-        [('📥 下载暂存', 'files:downloads')],
-        [('📡 频道管理', 'channels')],
+        [('📥 下载暂存', 'files:downloads'), ('📡 频道管理', 'channels')],
         [('🔄 手动同步', 'input:sync'), ('📦 批量转发', 'input:export')],
         [('📋 任务队列', 'queue'), ('📝 转发记录', 'history')],
         [('🔗 源帖映射', 'mappings:1'), ('⚙️ 系统管理', 'system')]]
