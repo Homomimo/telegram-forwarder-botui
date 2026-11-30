@@ -60,10 +60,13 @@ class InstallerTests(unittest.TestCase):
         args, kwargs = self.docker.call_args
         self.assertEqual(args[:2], ('run', '-d'))
         self.assertIn('9443:8765', args)
+        self.assertIn('TZ', args)
         self.assertIn(f'{app.CONTROL}:/update-control', args)
         self.assertEqual(kwargs['env']['ADMIN_IDS'], '123,456')
         self.assertEqual(kwargs['env']['BOT_TOKEN'], '123:secret-preset')
         self.assertEqual(kwargs['env']['API_HASH'], 'a' * 32)
+        self.assertEqual(kwargs['env']['TZ'], 'Asia/Shanghai')
+        self.assertIn('容器时区：Asia/Shanghai', sys.stdout.getvalue())
         for secret in ('123:secret-preset', 'a' * 32):
             self.assertNotIn(secret, args)
             self.assertNotIn(secret, sys.stdout.getvalue())
@@ -93,11 +96,17 @@ class InstallerTests(unittest.TestCase):
         interactive = case == 'migration'
         current = self.image('1.1.0' if interactive else '1.0.0', 'old-image')
         target = self.image('1.1.0', 'old-image' if interactive else 'new-image')
+        target['Config']['Env'] = ['TZ=Asia/Shanghai']
+        if interactive:
+            current['Config']['Env'] = target['Config']['Env']
+        overrides = {'TZ': 'UTC'} if case == 'unhealthy' else {}
         current_mounts = [{'Destination': '/data', 'Type': 'bind', 'RW': True, 'Source': str(self.data)}]
         new_mounts = list(current_mounts)
         if interactive:
             new_mounts.append({'Destination': '/update-control', 'Type': 'bind', 'RW': True, 'Source': str(app.CONTROL)})
         old = dict(Id='old', Config=current['Config'], Image=current['Id'], Mounts=current_mounts, HostConfig={})
+        if overrides:
+            old['Config'] = {**old['Config'], 'Env': ['TZ=UTC']}
         states = {'old': [app.NAME, True], 'candidate': [app.STAGED, False]}
         events = []
 
@@ -105,8 +114,11 @@ class InstallerTests(unittest.TestCase):
             if kind == 'image':
                 return target
             name, running = states[cid]
+            _, _, candidate_overrides, _, host = staged.call_args.args
+            env = {**app.environment(target['Config']), **candidate_overrides}
+            config = {**target['Config'], 'Env': [f'{key}={value}' for key, value in env.items()]}
             return dict(Name='/' + name, State=dict(Running=running, Status='running' if running else 'exited', ExitCode=0),
-                        HostConfig=staged.call_args.args[-1], Mounts=new_mounts, Config=target['Config'])
+                        HostConfig=host, Mounts=new_mounts, Config=config)
 
         def docker(command, *args):
             events.append((command, *args))
@@ -147,6 +159,7 @@ class InstallerTests(unittest.TestCase):
                         app.update(target_version='1.1.0', target_digest=digest)
                     self.assertEqual(events[0], ('pull', app.IMAGE_REPO + '@' + digest))
         stop = events.index(('stop', '-t', '60', 'old'))
+        self.assertEqual(staged.call_args.args[2], overrides)
         self.assertEqual(events[stop - 1], ('check_queue',))
         self.assertEqual(events[stop + 1], ('check_queue',))
         if interactive:

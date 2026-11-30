@@ -4,17 +4,22 @@
 
 ## 一键安装
 
-在装有 Docker、Python 3.8 或更新版本、curl 和 GNU tar 的 Linux VPS 上，进入完整的项目目录。要启用 Bot 内更新，宿主机还需运行 systemd。
+Linux VPS 需装有 Docker、Python 3.8+、curl 和 GNU tar。若要从 Bot 发起更新，宿主机还需运行 systemd。
+
+在 VPS 的终端执行下方命令，即可下载脚本并打开安装菜单。
 
 ```bash
-git clone https://github.com/Homomimo/telegram-forwarder-botui.git
-cd telegram-forwarder-botui
-sudo sh install.sh
+curl -fsSL https://raw.githubusercontent.com/Homomimo/telegram-forwarder-botui/main/install.sh -o install.sh && sudo sh ./install.sh
 ```
 
-在菜单中选择 **1. 安装**。逐项填写 WebUI 端口、管理员 Telegram 用户 ID、Bot Token、API ID、API Hash 等配置。回车采用显示的预设，也可以直接输入新值。可以在 VPS 上的本地脚本副本中编辑 `PRESETS`，也可以每次在菜单里填写。Bot Token 和 API Hash 会隐藏输入，确认页只显示「已设置」。如果把真实凭据写入脚本，请限制该文件的读取权限并避免提交到 Git。拥有 Docker 管理权限的人仍能查看容器环境变量。
+单独下载的 `install.sh` 会自动准备配套安装文件，菜单退出后清理临时文件。也可以从完整源码目录直接运行 `sudo sh ./install.sh`。[下载 install.sh](https://raw.githubusercontent.com/Homomimo/telegram-forwarder-botui/main/install.sh)
+
+在菜单中选择 **1. 安装**。逐项填写 WebUI 端口、管理员 Telegram 用户 ID、Bot Token、API ID、API Hash 等配置。回车采用显示的预设，也可以直接输入新值。Bot Token 和 API Hash 会隐藏输入，确认页只显示「已设置」。拥有 Docker 管理权限的人仍能查看容器环境变量。
+
+如需编辑预设，下载并解压源码包，在本地的 `install.sh` 中修改 `PRESETS`，再执行 `sudo sh install.sh`。如果把真实凭据写入脚本，请限制该文件的读取权限并避免提交到 Git。[源码包](https://github.com/Homomimo/telegram-forwarder-botui/archive/refs/heads/main.tar.gz)
 
 - **WebUI 端口**默认为 `8765`。修改后，脚本会同步设置 Docker 端口映射和 Bot 登录链接。请在安全组放行所选 TCP 端口。
+- **容器时区**默认为 `Asia/Shanghai`（UTC+08:00）。如需为新容器指定其他时区，可以修改 `install.sh` 的 `PRESETS` 中的 `TZ`。容器日志使用容器时区，WebUI 的源帖映射时间仍用浏览器本地时区。
 - **公网 IPv4**留空时自动检测。经过共享 NAT 等环境时，请填写浏览器实际能访问的 IPv4。
 - **数据和下载目录**默认分别是 `/root/telegram-forwarder/data` 和 `/root/telegram-forwarder/downloads`。安装时可以改用各自独立的宿主机目录。
 - **Bot 内更新**默认启用。确认后，脚本会配置宿主机 systemd 服务和容器挂载。不使用 systemd 时，可在安装时关闭此选项。
@@ -64,7 +69,9 @@ docker logs telegram-forwarder-bot 2>&1 | grep -E '\[启动/WebUI\]|HTTPS SHA256
 
 ### 在终端更新
 
-确认现有容器正在运行后，执行 `sudo sh install.sh`，选择 **2. 更新**。脚本会展示当前版本和 GHCR 目标版本，确认后沿用已有容器的凭据、端口和数据目录。旧容器只有 `/data` 时，可以同时添加独立的下载目录。目标镜像支持 Bot 内更新时，也可选择为旧容器启用该功能。已安装旧版宿主机更新服务的用户，选择此菜单可刷新桥接脚本和 systemd 单元。
+确认现有容器正在运行后，执行 `sudo sh ./install.sh`，选择 **2. 更新**。脚本会展示当前版本和 GHCR 目标版本，确认后沿用已有容器的凭据、端口和数据目录。旧容器只有 `/data` 时，可以同时添加独立的下载目录。目标镜像支持 Bot 内更新时，也可选择为旧容器启用该功能。已安装旧版宿主机更新服务的用户，选择此菜单可刷新桥接脚本和 systemd 单元。
+
+更新到包含新默认时区的镜像后，已有的自定义 `TZ` 会继续生效。未配置 `TZ` 的旧容器会使用新镜像的上海时区。可用 `docker exec telegram-forwarder-bot date '+%Y-%m-%d %H:%M:%S %Z %z'` 查看容器时间。
 
 脚本在停机前后检查转发队列和文件任务，备份 `/data` 到 `/root/telegram-forwarder/backups/`，再启动目标镜像并检查 Bot 和 WebUI。镜像与挂载均未改变时无需停机。`/downloads` 的媒体可单独备份。`/data` 的停机备份包含文件目录索引。
 
@@ -90,11 +97,11 @@ docker logs telegram-forwarder-bot 2>&1 | grep -E '\[启动/WebUI\]|HTTPS SHA256
 | 失败 | ❌ 更新到 1.1.0 失败，请查看宿主机更新日志。 |
 | 中断 | ⚠️ 更新到 1.1.0 中断，请检查宿主机容器状态。 |
 
-宿主机更新日志用 `journalctl -u telegram-forwarder-botui-update.service` 查看。需要刷新宿主机服务时，从对应版本的项目目录运行 `sudo sh install.sh` 并选择 **2. 更新**。
+宿主机更新日志用 `journalctl -u telegram-forwarder-botui-update.service` 查看。需要刷新宿主机服务时，运行一键安装脚本并选择 **2. 更新**。
 
 ## 卸载
 
-运行 `sudo sh install.sh`，选择 **3. 卸载**。确认后会停止并移除容器，并卸载本项目的宿主机更新服务。数据、下载、备份、更新记录和本地镜像都会保留。重新安装时可以选回原数据和下载目录。
+运行 `sudo sh ./install.sh`，选择 **3. 卸载**。确认后会停止并移除容器，并卸载本项目的宿主机更新服务。数据、下载、备份、更新记录和本地镜像都会保留。重新安装时可以选回原数据和下载目录。
 
 ## 注意事项
 

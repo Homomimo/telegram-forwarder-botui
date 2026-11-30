@@ -7,7 +7,7 @@ RUN rm -rf /app && mkdir /app
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip uninstall -y Telethon && python -m pip install --no-cache-dir -r requirements.txt
-ENV RELAY_MODE=live RELAY_DATA=/data BIND=0.0.0.0 PORT=8765
+ENV RELAY_MODE=live RELAY_DATA=/data BIND=0.0.0.0 PORT=8765 TZ=Asia/Shanghai
 ARG APP_VERSION=dev
 ENV RELAY_VERSION=${APP_VERSION}
 LABEL org.opencontainers.image.title="Telegram Forwarder · Bot + WebUI" \

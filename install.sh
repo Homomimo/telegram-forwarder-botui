@@ -5,6 +5,32 @@ if [ "$#" -ne 0 ]; then
     printf '%s\n' '请运行 sh install.sh，在菜单中选择操作。' >&2
     exit 2
 fi
+
+has_install_files() {
+    [ -f "$1/Dockerfile" ] && [ -f "$1/VERSION" ] && [ -f "$1/update_bridge.py" ] &&
+        [ -f "$1/deploy/systemd/telegram-forwarder-botui-update.path" ] &&
+        [ -f "$1/deploy/systemd/telegram-forwarder-botui-update.service" ]
+}
+
+# The systemd copy only runs the updater and already has everything it needs.
+if [ "${BOTUI_HOST_UPDATE:-0}" != 1 ] && ! has_install_files "$(dirname -- "$0")"; then
+    workspace=$(mktemp -d)
+    trap 'rm -rf -- "$workspace"' 0
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' '正在下载 Telegram Forwarder 安装文件…'
+    curl -fsSL --proto '=https' --proto-redir '=https' \
+        'https://codeload.github.com/Homomimo/telegram-forwarder-botui/tar.gz/refs/heads/main' \
+        -o "$workspace/source.tar.gz"
+    mkdir "$workspace/source"
+    tar -xzf "$workspace/source.tar.gz" --strip-components=1 -C "$workspace/source"
+    if [ ! -f "$workspace/source/install.sh" ] || ! has_install_files "$workspace/source"; then
+        printf '%s\n' '下载的源码包缺少安装文件，请稍后重试。' >&2
+        exit 1
+    fi
+    sh "$workspace/source/install.sh"
+    exit
+fi
+
 # Preserve terminal input while Python loads the embedded program.
 exec 3<&0
 exec python3 -u - "$0" <<'PY'
@@ -46,6 +72,7 @@ stop_requested = False
 # BEGIN USER PRESETS
 PRESETS = {
     'WEB_PORT': '8765',
+    'TZ': 'Asia/Shanghai',
     'ADMIN_IDS': '',
     'BOT_TOKEN': '',
     'API_ID': '',
@@ -470,7 +497,7 @@ def bind_directory(value):
 
 
 def read_install_config():
-    config = {}
+    config = {'TZ': PRESETS['TZ']}
     for key, label in (
         ('WEB_PORT', 'WebUI 端口'), ('ADMIN_IDS', '管理员 Telegram 用户 ID（多个用逗号分隔）'),
         ('API_ID', 'Telegram API ID'), ('SUBMITTER_IDS', '投稿者用户 ID（可留空）'),
@@ -577,7 +604,7 @@ def install(source):
     if enable_update and not SYSTEMD_RUNTIME.is_dir():
         raise RuntimeError('启用 Bot 内更新需要 systemd。可重新进入安装并关闭此选项。')
 
-    print(f'\nWebUI 端口：{config["WEB_PORT"]}，管理员：{config["ADMIN_IDS"]}')
+    print(f'\nWebUI 端口：{config["WEB_PORT"]}，管理员：{config["ADMIN_IDS"]}，容器时区：{config["TZ"]}')
     print(f'API ID：{config["API_ID"]}，Bot Token：已设置，API Hash：已设置')
     print(f'公网 IPv4：{config["RELAY_VPS_IP"] or "自动检测"}，投稿者：{config["SUBMITTER_IDS"] or "未设置"}')
     print(f'数据目录：{data}\n下载目录：{downloads}')

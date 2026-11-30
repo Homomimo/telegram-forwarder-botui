@@ -7,7 +7,9 @@ sh -n install.sh
 python3 -B -m unittest discover -s tests -p test_install.py -q
 docker build --build-arg "APP_VERSION=$version" -t "$image" .
 docker run --rm -i --network none --entrypoint python "$image" - <<'PY'
+from datetime import datetime, timedelta
 from importlib import metadata, util
+from os import environ
 
 import kuricrypt
 import pyrogram
@@ -16,6 +18,8 @@ from pyrogram.crypto import aes
 assert pyrogram.__version__ == metadata.version("Kurigram")
 assert util.find_spec("telethon") is None
 assert aes._crypto_backend is kuricrypt, "Kurigram did not load kuricrypt"
+assert environ["TZ"] == "Asia/Shanghai"
+assert datetime.now().astimezone().utcoffset() == timedelta(hours=8), "container timezone offset is not UTC+08:00"
 PY
 docker run --rm --network none --entrypoint python \
   -v "$PWD/tests:/app/tests:ro" "$image" -B -m unittest discover -s /app/tests -q
