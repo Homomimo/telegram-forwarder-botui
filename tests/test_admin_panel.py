@@ -6,11 +6,15 @@ import tempfile
 import unittest
 from contextlib import closing
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
 from pyrogram.raw import types
+import admin_panel
+import update_bridge
+import versions
 from telegram_client import EventKind, reply_markup
 from bot_fixture import app, FakeClient, SOURCE, TARGET
 from web_sessions import WebSessions
@@ -25,6 +29,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(patch.stopall)
+        self.fetch_latest_version = patch.object(admin_panel, 'fetch_latest_image_version', return_value='1.10.0').start()
         for key, val in dict(ADMIN_IDS=[UID], SUBMITTER_IDS={71}, USER_MONITOR_ENABLED=False,
                              MONITOR_MAP_RETENTION_DAYS=0, MONITOR_MAP_FILE=str(Path(tmp.name)/'map.db'),
                              RelayClient=FakeClient, ForwardLog=Mock).items():
@@ -598,6 +603,105 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('TDL 转发账号：手动无引用转发或批量转发前，需要扫码登录', self.page.raw_text)
         self.assertIn('Kurigram 用户会话：想用个人 Telegram 账号监听源频道时', self.page.raw_text)
         await self.click('⬅️ 返回面板')
+
+    async def test_system_management_displays_versions_and_recovers_after_lookup_failure(self):
+        self.fetch_latest_version.side_effect = [OSError('offline'), '1.10.0']
+        await self.click('⚙️ 系统管理')
+        self.assertIn(f'当前版本：{versions.VERSION}', self.page.raw_text)
+        self.assertIn('最新版本：暂时无法获取', self.page.raw_text)
+        self.assertTrue(self.button('🔄 重启机器人…'))
+        await self.click('⬅️ 返回面板')
+        await self.click('⚙️ 系统管理')
+        self.fetch_latest_version.assert_called_once()
+
+        self.bot.admin_panel._version_expires = 0
+        await self.click('⬅️ 返回面板')
+        await self.click('⚙️ 系统管理')
+        self.assertIn('最新版本：1.10.0', self.page.raw_text)
+        await self.click('⬅️ 返回面板')
+        await self.click('⚙️ 系统管理')
+        self.assertEqual(self.fetch_latest_version.call_count, 2)
+
+    def test_registry_lookup_selects_the_highest_stable_numeric_tag(self):
+        replies = [
+            BytesIO(b'{"token":"anonymous"}'),
+            BytesIO(b'{"tags":["latest","1.2.4","1.10.0","1.2.3","2.0.0-rc1",null]}'),
+        ]
+        with patch.object(versions, 'urlopen', side_effect=replies) as open_url:
+            self.assertEqual(versions.fetch_latest_image_version(), '1.10.0')
+        self.assertEqual(open_url.call_args.args[0].get_header('Authorization'), 'Bearer anonymous')
+
+    async def test_system_update_requires_private_confirmation_and_empty_queues(self):
+        self.enterContext(patch.object(admin_panel, 'VERSION', '1.0.0'))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        panel = self.bot.admin_panel
+        panel.update_root = root
+        request = root / update_bridge.REQUEST
+        digest = 'sha256:' + 'b' * 64
+        lookup = self.enterContext(patch.object(admin_panel, 'fetch_image_digest', return_value=digest))
+        queue = self.enterContext(patch.object(self.bot.task_queue, 'get_queue_status'))
+        self.bot.file_staging = Mock()
+        self.bot.file_staging.stop = AsyncMock()
+        self.bot.file_staging.has_pending.return_value = False
+
+        await self.click('⚙️ 系统管理')
+        self.assertIn('宿主机更新服务未配置', self.page.raw_text)
+        await self.click('⬅️ 返回面板')
+        request.parent.mkdir()
+
+        async def confirmation():
+            await self.click('⚙️ 系统管理')
+            await self.click('⬆️ 更新到 1.10.0')
+            self.assertIn('1.0.0 → 1.10.0', self.page.raw_text)
+            self.assertFalse(request.exists())
+
+        await confirmation()
+        code = self.button('确认执行')
+        await self.hit(code, uid=71, chat=71)
+        await self.hit(code, chat=-90)
+        self.assertFalse(request.exists())
+        await self.click('⬅️ 取消并返回')
+        self.assertFalse(request.exists())
+
+        await confirmation()
+        queue.return_value = dict(queue_size=1, current_task=None)
+        await self.click('确认执行')
+        self.assertIn('转发队列有任务', self.page.raw_text)
+        self.assertFalse(request.exists())
+        await self.click('⬅️ 返回面板')
+
+        await confirmation()
+        queue.return_value = dict(queue_size=0, current_task=None)
+        self.bot.file_staging.has_pending.return_value = True
+        await self.click('确认执行')
+        self.assertIn('有未完成的文件任务', self.page.raw_text)
+        self.assertFalse(request.exists())
+        await self.click('⬅️ 返回面板')
+
+        await confirmation()
+        self.bot.file_staging.has_pending.return_value = False
+        await self.click('确认执行')
+        self.assertIn('已受理', self.page.raw_text)
+        payload = json.loads(request.read_text('utf-8'))
+        self.assertEqual((payload['owner'], payload['version'], payload['digest']), (UID, '1.10.0', digest))
+        self.assertEqual(lookup.call_count, 4)
+        await self.click('⬅️ 返回面板')
+        await self.click('⚙️ 系统管理')
+        self.assertIn('宿主机正在处理', self.page.raw_text)
+        with self.assertRaises(StopIteration):
+            self.button('⬆️ 更新到 1.10.0')
+
+    def test_registry_digest_uses_the_specific_version_and_checks_the_header(self):
+        digest = 'sha256:' + 'd' * 64
+        for header, expected in ((digest, digest), ('unverified', None)):
+            with self.subTest(header=header):
+                response = BytesIO()
+                response.headers = {'Docker-Content-Digest': header}
+                with patch.object(versions, 'urlopen', side_effect=[BytesIO(b'{"token":"anonymous"}'), response]) as url:
+                    self.assertEqual(versions.fetch_image_digest('1.10.0'), expected)
+                request = url.call_args.args[0]
+                self.assertEqual(request.get_method(), 'HEAD')
+                self.assertTrue(request.full_url.endswith('/manifests/1.10.0'))
 
     async def test_start_refreshes_the_startup_panel_without_sending_another(self):
         root = self.page

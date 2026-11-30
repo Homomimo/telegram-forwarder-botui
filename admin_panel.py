@@ -2,10 +2,12 @@
 import asyncio
 import logging
 import secrets
+import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
 from html import escape
+from http.client import HTTPException
 
 from pyrogram import errors
 from pyrogram.raw import types
@@ -13,6 +15,8 @@ from pyrogram.raw import types
 from telegram_client import Button
 from file_staging import PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
 from forward_records import PAGE_SIZE, history_list, history_detail
+import update_bridge
+from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
 from web_sessions import LINK_TTL, SESSIONS
 
 logger = logging.getLogger(__name__)
@@ -20,6 +24,8 @@ logger = logging.getLogger(__name__)
 PREFIX = b'ap1:'
 PROMPT = '⌨️ 管理面板输入｜'
 TTL = 300
+VERSION_CACHE_TTL = 300
+VERSION_RETRY_TTL = 60
 HOME = [[('📖 使用向导', 'help')],
         [('📥 下载暂存', 'files:downloads')],
         [('🎯 目标频道', 'target'), ('📡 监听频道', 'monitor')],
@@ -96,6 +102,10 @@ class AdminPanel:
         self.post_link, self.export_range = post_link, export_range
         self.sessions: dict[int, Session] = {}  # At most one current panel and lock per administrator.
         self.locks: dict[int, asyncio.Lock] = {}
+        self._version_lock = asyncio.Lock()
+        self._latest_version = None
+        self._version_expires = 0.0
+        self.update_root = update_bridge.MOUNT
 
     def _lock(self, uid):
         if uid not in self.locks:
@@ -415,7 +425,9 @@ class AdminPanel:
         elif action == 'help':
             await self._screen(s, self.guide, [BACK])
         elif action == 'system':
-            await self._screen(s, '⚙️ 系统管理', [[('🔄 重启机器人…', 'ask:restart')], BACK])
+            await self._system_view(s)
+        elif action.startswith('update:'):
+            await self._confirm_update(s, action.partition(':')[2])
         elif action.startswith('files:'):
             await self._files_action(s, action.split(':')[1:])
         elif action == 'history' or action.startswith(('hpage:', 'hdetail:')):
@@ -460,6 +472,55 @@ class AdminPanel:
                 return
             s.guard = self._snapshot(('/resync',)) if stage == 'sync' else self.bot.target_chat_id if stage == 'export' else None
             await self._prompt(s, stage)
+
+    async def _system_view(self, s):
+        async with self._version_lock:
+            if time.monotonic() >= self._version_expires:
+                try:
+                    self._latest_version = await asyncio.wait_for(
+                        asyncio.to_thread(fetch_latest_image_version), timeout=5,
+                    )
+                except (OSError, ValueError, HTTPException):
+                    self._latest_version = None
+                ttl = VERSION_CACHE_TTL if self._latest_version else VERSION_RETRY_TTL
+                self._version_expires = time.monotonic() + ttl
+        latest = self._latest_version or '暂时无法获取'
+        text = f'⚙️ 系统管理\n\n当前版本：{VERSION}\n最新版本：{latest}'
+        rows = []
+        if update_bridge.enabled(self.update_root):
+            status = update_bridge.read_status(self.update_root)
+            if update_bridge.busy(self.update_root):
+                text += '\n\n更新已受理，宿主机正在处理。'
+            else:
+                if status:
+                    text += '\n\n' + update_bridge.status_text(status)
+                if self._update_available(latest):
+                    rows.append([(f'⬆️ 更新到 {latest}', f'update:{latest}')])
+        elif self._update_available(latest):
+            text += '\n\n宿主机更新服务未配置。'
+        await self._screen(s, text, [*rows, [('🔄 重启机器人…', 'ask:restart')], BACK])
+
+    @staticmethod
+    def _update_available(version):
+        return (len(version) <= 128 and STABLE_TAG.fullmatch(version) and STABLE_TAG.fullmatch(VERSION)
+                and tuple(map(int, version.split('.'))) > tuple(map(int, VERSION.split('.'))))
+
+    async def _confirm_update(self, s, version):
+        if not self._update_available(version) or not update_bridge.enabled(self.update_root):
+            await self._result(s, '当前无法从 Bot 更新。请重新打开系统管理。')
+            return
+        if update_bridge.busy(self.update_root):
+            await self._result(s, '已有更新正在处理，请稍后查看系统管理。')
+            return
+        try:
+            digest = await asyncio.wait_for(asyncio.to_thread(fetch_image_digest, version), timeout=5)
+        except (OSError, ValueError, HTTPException):
+            digest = None
+        if not digest:
+            await self._result(s, '无法核实目标镜像，请稍后重试。')
+            return
+        await self._confirm(s, ('update', version, digest),
+                            f'更新 {VERSION} → {version}。\n宿主机将检查队列、备份数据并短暂停机。')
 
     async def _pairs(self, s, action):
         _, verb, *args = action.split(':')
@@ -856,7 +917,7 @@ class AdminPanel:
 
     async def _confirm(self, s, cmd, detail, *, event=None):
         s.command, s.guard = cmd, self._snapshot(cmd)
-        cancel_label = '⬅️ 取消并返回' if cmd[0] == '/export_range' else '取消'
+        cancel_label = '⬅️ 取消并返回' if cmd[0] in ('/export_range', 'update') else '取消'
         text = f'⚠️ 待确认 · 尚未执行\n\n{detail}\n\n请在 5 分钟内选择「确认执行」或「{cancel_label}」。'
         rows = [[('确认执行', 'confirm'), (cancel_label, 'cancel')]]
         if event is not None:
@@ -902,6 +963,22 @@ class AdminPanel:
             await result('配置已改变或操作已失效。未执行，请重新开始。')
             return
         s.command, s.expires = (), 0
+        if cmd[0] == 'update':
+            version, digest = cmd[1:]
+            try:
+                queue = self.bot.task_queue.get_queue_status()
+                if queue['queue_size'] or queue['current_task']:
+                    raise ValueError('转发队列有任务，请处理完再更新。')
+                if self.bot.file_staging and self.bot.file_staging.has_pending():
+                    raise ValueError('有未完成的文件任务，请处理完再更新。')
+                update_bridge.submit(self.update_root, s.owner, version, digest)
+            except ValueError as exc:
+                await result(f'❌ {exc}')
+            except (OSError, sqlite3.Error):
+                await result('❌ 无法核对任务或提交更新，请查看宿主机更新服务。')
+            else:
+                await result(f'更新到 {version} 已受理。更新结果会在 Bot 恢复后通知你。')
+            return
         if cmd[0] == 'pairs':
             source_title, target_title = s.pair_titles
             s.pair_titles = ('', '')

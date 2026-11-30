@@ -125,6 +125,10 @@ class FileStaging:
     def connect(self):
         return sqlite3.connect(self.db_path)
 
+    def has_pending(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM jobs WHERE state IN ('pending','working','sending') LIMIT 1").fetchone() is not None
+
     def start(self):
         with closing(self.connect()) as db, db:
             # Keep old publication records for verification while preventing any queued send from resuming.

@@ -12,6 +12,7 @@ import sys
 import threading
 
 import accounts
+import update_bridge
 from console_http import Console, Handler
 from file_staging import FileStaging, mounted_downloads
 import vps_https
@@ -82,6 +83,31 @@ async def refresh_account(bot, path):
             previous = current
         finally:
             accounts.runtime_lock.release()
+
+
+async def notify_update_result(bot, data):
+    delivered = data / 'update-notified.json'
+    try:
+        previous = json.loads(delivered.read_text('utf-8'))
+    except (OSError, ValueError):
+        previous = None
+    while True:
+        if bot._startup_phase is None:
+            status = update_bridge.read_status(bot.admin_panel.update_root)
+            if (status and status['phase'] != 'running' and status['id'] != previous
+                    and bot.admin_panel.allowed(status['owner'])):
+                try:
+                    await asyncio.wait_for(bot.client.send_message(status['owner'], update_bridge.status_text(status)),
+                                           timeout=5)
+                except Exception:
+                    pass  # Retry a temporary Telegram failure without delaying startup.
+                else:
+                    previous = status['id']
+                    try:
+                        accounts.private_write(delivered, previous)
+                    except OSError:
+                        pass
+        await asyncio.sleep(5)
 
 
 async def serve(data):
@@ -171,6 +197,8 @@ async def serve(data):
         asyncio.create_task(refresh_account(bot, data / "accounts" / "kurigram.json")),
         asyncio.create_task(bot.start()),
     ]
+    if update_bridge.enabled(bot.admin_panel.update_root):
+        tasks.append(asyncio.create_task(notify_update_result(bot, data)))
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:

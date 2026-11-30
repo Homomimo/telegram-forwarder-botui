@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
@@ -15,7 +16,8 @@ import tempfile
 import time
 
 NAME = 'telegram-forwarder-bot'
-IMAGE = 'ghcr.io/homomimo/telegram-forwarder-botui:latest'
+IMAGE_REPO = 'ghcr.io/homomimo/telegram-forwarder-botui'
+CONTROL = Path('/var/lib/telegram-forwarder-botui-update')
 SOCKET = '/var/run/docker.sock'
 BACKUPS = Path('/root/telegram-forwarder/backups')
 DATA_LAYOUT_LABEL = 'io.github.homomimo.telegram-forwarder.data-layout'
@@ -23,6 +25,10 @@ QUEUE_DB = 'message_map.sqlite3.queue.sqlite3'
 STAGED = NAME + '.next'
 PREVIOUS = NAME + '.previous'
 stop_requested = False
+
+
+class RolledBack(RuntimeError):
+    pass
 
 
 def docker(*args, include_stderr=False):
@@ -95,14 +101,23 @@ def data_directory(old):
     ):
         raise RuntimeError('需要将容器 8765/tcp 映射到固定宿主机端口。')
     destinations = {mount['Destination']: mount for mount in mounts}
-    if (len(mounts) != len(destinations) or set(destinations) not in ({'/data'}, {'/data', '/downloads'})
+    control_mount = destinations.pop('/update-control', None)
+    if (len(mounts) != len(destinations) + bool(control_mount)
+            or set(destinations) not in ({'/data'}, {'/data', '/downloads'})
             or any(mount['Type'] != 'bind' or not mount['RW'] for mount in mounts)
             or environment(old['Config']).get('RELAY_DATA') != '/data'):
-        raise RuntimeError('部署必须可写绑定 /data，可选另一个独立的 /downloads 绑定目录。')
+        raise RuntimeError('部署必须可写绑定 /data，可选 /downloads 和 /update-control。')
     data = Path(destinations['/data']['Source']).resolve(strict=True)
     backups = BACKUPS.resolve()
     if not data.is_dir() or data == backups or data in backups.parents:
         raise RuntimeError('数据目录不正确，或备份目录位于数据目录内。')
+    if control_mount:
+        control = Path(control_mount['Source']).resolve(strict=True)
+        if control != CONTROL or not control.is_dir() or any(
+            control == other or control in other.parents or other in control.parents
+            for other in (data, backups)
+        ):
+            raise RuntimeError('宿主机更新目录路径无效，或与数据、备份目录重叠。')
     return data
 
 
@@ -111,8 +126,8 @@ def downloads_directory(path, data, *, create=False):
         raise RuntimeError('/downloads 的宿主机目录必须是绝对路径，不能包含冒号或换行。')
     resolved = path.resolve()
     if any(resolved == other or resolved in other.parents or other in resolved.parents
-           for other in (data, BACKUPS.resolve())):
-        raise RuntimeError('/downloads 必须独立于 /data 和备份目录。')
+           for other in (data, BACKUPS.resolve(), CONTROL)):
+        raise RuntimeError('/downloads 必须独立于数据、备份和宿主机更新目录。')
     if create:
         resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not resolved.is_dir() or any(c in str(resolved) for c in ':\r\n'):
@@ -190,7 +205,12 @@ def wait_ready(cid):
     raise RuntimeError('180 秒内未收到 Bot 就绪日志。')
 
 
-def update(downloads=None):
+def stable_version(value):
+    if len(value) <= 128 and re.fullmatch(r'[1-9][0-9]*\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', value):
+        return tuple(map(int, value.split('.')))
+
+
+def update(downloads=None, *, target_version=None, target_digest=None):
     global stop_requested
     old = inspect('container', NAME)
     previous_id = old['Id']
@@ -198,19 +218,28 @@ def update(downloads=None):
     base_labels = base.get('Labels') or {}
     if base_labels.get('org.opencontainers.image.title') != 'Telegram Forwarder · Bot + WebUI':
         raise RuntimeError('同名容器并非本项目的镜像，未改动。')
-    print('正在检查', IMAGE)
-    docker('pull', IMAGE)
-    image = inspect('image', IMAGE)
+    reference = f'{IMAGE_REPO}@{target_digest}' if target_digest else f'{IMAGE_REPO}:latest'
+    print('正在检查', reference)
+    docker('pull', reference)
+    image = inspect('image', reference)
+    image_labels = image['Config'].get('Labels') or {}
+    if target_version and image_labels.get('org.opencontainers.image.version') != target_version:
+        raise RuntimeError('拉取的镜像与管理员确认的版本不符，取消更新。')
     names = docker('container', 'ls', '-a', '--format', '{{.Names}}').decode().splitlines()
     if STAGED in names or PREVIOUS in names:
         raise RuntimeError('发现上次更新留下的 .next 或 .previous 容器，请先检查，不会覆盖。')
     if old['Image'] == image['Id'] and downloads is None:
+        if target_version:
+            wait_ready(previous_id)
         print('已是最新镜像，未停止容器。')
         return
+    current_version = stable_version(base_labels.get('org.opencontainers.image.version') or '')
+    if target_version and current_version and stable_version(target_version) <= current_version:
+        raise RuntimeError('确认的版本已过期或与当前版本相同，取消更新。')
     data = data_directory(old)
     if base_labels.get(DATA_LAYOUT_LABEL) != 'flat':
         raise RuntimeError('当前镜像未声明使用 /data 布局，取消更新。')
-    if (image['Config'].get('Labels') or {}).get(DATA_LAYOUT_LABEL) != 'flat':
+    if image_labels.get(DATA_LAYOUT_LABEL) != 'flat':
         raise RuntimeError('新镜像未声明使用 /data 布局，取消更新。')
     existing = next((mount for mount in old['Mounts'] if mount['Destination'] == '/downloads'), None)
     mounted = downloads_directory(Path(existing['Source']), data) if existing else None
@@ -266,7 +295,7 @@ def update(downloads=None):
         docker('rename', cid, NAME)
         docker('start', cid)
         wait_ready(cid)
-    except BaseException:
+    except BaseException as exc:
         # Even if a start/rename request was interrupted, act on IDs, not on a guessed name.
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
@@ -281,11 +310,19 @@ def update(downloads=None):
                 docker('rename', previous_id, NAME)
             if not old['State']['Running']:
                 docker('start', previous_id)
+            if target_version or not old['State']['Running']:
                 wait_ready(previous_id)
             print('旧容器已恢复运行；未覆盖当前数据。')
+            if target_version:
+                raise RolledBack(str(exc)) from exc
         raise
     print('更新成功，Bot 与 WebUI 已就绪。镜像 ID：', image['Id'])
-    docker('rm', previous_id)  # Cleanup failure must not roll back a verified update.
+    try:
+        docker('rm', previous_id)
+    except (RuntimeError, KeyboardInterrupt):
+        print('旧容器清理未完成，请检查 .previous 容器。', file=sys.stderr)
+        if not target_version:
+            raise
 
 
 def interrupted(*_):
@@ -297,7 +334,13 @@ def interrupted(*_):
 try:
     parser = argparse.ArgumentParser(description='更新 Telegram 转发 Bot 和 WebUI 容器。')
     parser.add_argument('--downloads', type=Path, metavar='PATH', help='为旧部署添加独立的 /downloads 宿主机目录')
+    parser.add_argument('--target-version', help='管理员确认的稳定版本')
+    parser.add_argument('--target-digest', help='管理员确认的 GHCR 镜像摘要')
     args = parser.parse_args()
+    if args.target_version is not None or args.target_digest is not None:
+        if (args.downloads is not None or not stable_version(args.target_version or '')
+                or not re.fullmatch(r'sha256:[0-9a-f]{64}', args.target_digest or '')):
+            parser.error('--target-version 和 --target-digest 必须成对提供，且不能同时使用 --downloads。')
     if os.geteuid() != 0:
         raise RuntimeError('请在 Linux VPS 上以 root 运行。')
     os.umask(0o077)
@@ -305,7 +348,10 @@ try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, interrupted)
-        update(args.downloads)
+        update(args.downloads, target_version=args.target_version, target_digest=args.target_digest)
+except RolledBack as exc:
+    print(f'更新脚本：{exc}', file=sys.stderr)
+    sys.exit(3)
 except BlockingIOError:
     sys.exit('另一个更新正在进行，请勿重复运行。')
 except KeyboardInterrupt:

@@ -1,0 +1,11 @@
+[Unit]
+Description=Update Telegram Forwarder BotUI using the host updater
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/telegram-forwarder-botui/update_bridge.py
+UMask=0077
+TimeoutStartSec=infinity
+TimeoutStopSec=300

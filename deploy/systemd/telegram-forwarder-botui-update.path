@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Telegram Forwarder BotUI update requests
+
+[Path]
+PathExists=/var/lib/telegram-forwarder-botui-update/requests/request.json
+PathExists=/var/lib/telegram-forwarder-botui-update/active.json
+
+[Install]
+WantedBy=multi-user.target

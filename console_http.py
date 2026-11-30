@@ -12,10 +12,10 @@ import accounts
 from channel_input import numeric_channel, parse_reference
 from file_staging import PREVIEW_PAGE_SIZE, PREVIEW_TYPES
 from forward_records import post_channel_url, post_url
+from versions import VERSION
 import web_sessions
 
 ROOT = Path(__file__).resolve().parent
-VERSION = (ROOT / "VERSION").read_text("ascii").strip()
 SESSIONS = web_sessions.SESSIONS
 
 

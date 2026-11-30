@@ -4,7 +4,7 @@
 
 ## 一键启动
 
-从私有 GHCR 镜像部署时，请先使用具有包读取权限的账号执行 `docker login ghcr.io`。将命令中的示例值替换为自己的信息。开放 VPS 的 TCP **8765** 端口，建议只允许自己的 IP 访问。
+将命令中的示例值替换为自己的信息。开放 VPS 的 TCP **8765** 端口，建议只允许自己的 IP 访问。
 
 ```bash
 docker run -d --init --restart unless-stopped \
@@ -67,7 +67,11 @@ docker logs telegram-forwarder-bot 2>&1 | grep -E '\[启动/WebUI\]|HTTPS SHA256
 
 ## 在 VPS 上更新
 
-镜像发布后不会自动替换运行中的容器。先在 Bot 中用 `/queue` 确认没有正在转发或等待的任务，再以 **root** 在 VPS 上执行（需要 Python 3、curl 和 GNU tar，无需克隆仓库或重填 Token）：
+镜像发布后不会自动替换运行中的容器。可以手动更新，也可以配置宿主机服务后在 Bot 中确认更新。
+
+### 手动更新
+
+先在 Bot 中用 `/queue` 确认没有正在转发或等待的任务，再以 **root** 在 VPS 上执行（需要 Python 3、curl 和 GNU tar，无需克隆仓库或重填 Token）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Homomimo/telegram-forwarder-botui/main/update.sh -o /root/telegram-forwarder/update.sh && sh /root/telegram-forwarder/update.sh
@@ -86,6 +90,46 @@ sh /root/telegram-forwarder/update.sh --downloads /root/telegram-forwarder/downl
 脚本拉取 `latest`。镜像与挂载都没变时无需停机。有更新时先停机备份 `/data` 到 `/root/telegram-forwarder/backups/`，再沿用原容器配置启动。已有的 `RELAY_VPS_IP` 会继续作为手动配置。健康检查使用容器实际启用的 WebUI 地址。看到「更新成功」后，在 Bot 私聊发送 `/start`，点击「🌐 打开 WebUI」并打开新发来的一次性链接，验证外部访问。
 
 若更新失败，脚本会尝试恢复旧容器。若 VPS 断电或回退失败，先用 `docker ps -a` 检查 `.previous`、`.next` 和正式容器，确认数据目录完整后再手动启动。备份含账号会话和 HTTPS 私钥，请妥善保管，按需清理。
+
+### 在 Bot 中确认更新
+
+Linux VPS 使用 systemd 和上述 `docker run` 部署时，可以启用 Bot 的更新按钮。先将这个仓库对应版本的源码复制到 VPS。在仓库目录以 root 执行一次：
+
+```bash
+install -d -o root -g root -m 0755 /usr/local/lib/telegram-forwarder-botui
+install -o root -g root -m 0644 update.sh update_bridge.py /usr/local/lib/telegram-forwarder-botui/
+install -d -o root -g root -m 0755 /var/lib/telegram-forwarder-botui-update
+install -d -o root -g 10001 -m 0770 /var/lib/telegram-forwarder-botui-update/requests
+install -o root -g root -m 0644 \
+  deploy/systemd/telegram-forwarder-botui-update.path \
+  deploy/systemd/telegram-forwarder-botui-update.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now telegram-forwarder-botui-update.path
+```
+
+首次启用时，在一键启动命令中加入以下参数。已有部署需要在队列和文件任务清空后，停止旧容器并改名留存，再以原容器名、凭据、端口和数据目录重新创建支持 Bot 更新的容器。确认新容器正常后可删除留存的旧容器。后续由更新脚本保留此挂载。
+
+```bash
+--mount type=bind,source=/var/lib/telegram-forwarder-botui-update,target=/update-control
+```
+
+#### 在 Bot 中操作
+
+1. 管理员在 Bot 私聊发送 `/start`，打开「⚙️ 系统管理」，查看「当前版本」和「最新版本」。GHCR 上有较新的稳定版本且更新挂载已配置时，会显示更新按钮，例如「⬆️ 更新到 1.1.0」。如果显示「最新版本：暂时无法获取」，请稍后重新打开系统管理。如果显示「宿主机更新服务未配置。」，请检查上面的 systemd 安装和容器挂载步骤。
+2. 点击更新按钮。在「⚠️ 待确认 · 尚未执行」页面核对当前和目标版本，5 分钟内选择「确认执行」或「⬅️ 取消并返回」。如果转发队列或文件任务未清空，Bot 会提示处理完再更新。
+3. 请求受理后，更新期间的「系统管理」会显示「更新已受理，宿主机正在处理。」宿主机服务调用本地 `update.sh`，按确认页对应的镜像摘要拉取。脚本会在停机前后检查队列，备份 `/data`，并在新容器启动检查失败时尝试恢复旧容器。
+4. Bot 可用后会通知发起更新的管理员。也可以重新打开「⚙️ 系统管理」查看最近一次更新结果。
+
+以下以更新到 `1.1.0` 为例。
+
+| 更新结果 | Bot 提示 |
+| --- | --- |
+| 成功 | ✅ 已更新至 1.1.0，Bot 与 WebUI 已就绪。 |
+| 失败并回滚 | ❌ 更新到 1.1.0 失败，旧容器已恢复运行。 |
+| 失败 | ❌ 更新到 1.1.0 失败，请查看宿主机更新日志。 |
+| 中断 | ⚠️ 更新到 1.1.0 中断，请检查宿主机容器状态。 |
+
+宿主机更新日志用 `journalctl -u telegram-forwarder-botui-update.service` 查看。若管理服务需要升级，用对应版本的源码重新执行上述安装命令。
 
 ## 注意事项
 
