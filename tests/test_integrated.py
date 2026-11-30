@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from email.message import Message
 from io import BytesIO
@@ -350,6 +351,11 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(status, 400)
             self.assertEqual(staging.job(72, other).state, 'pending')
             self.assertEqual(queue.journal.reviews()[0], 1)
+            with closing(staging.connect()) as db, db:
+                staging.finish(db, own, 'done', '已完成')
+            status, payload = await asyncio.to_thread(request, '/api/state')
+            self.assertEqual(status, 200)
+            self.assertEqual({(row['type'], row['id']) for row in payload['tasks']['items']}, {('forward', own)})
 
     async def test_web_mappings_list_only_confirmed_pairs_and_requires_session(self):
         from console_http import Console, Handler

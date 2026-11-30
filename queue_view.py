@@ -107,7 +107,7 @@ def unified_queue(bot, owner, *, snapshot=None, reviews=None):
     downloads = staging.queue_jobs(owner, 100) if staging is not None and owner is not None else ()
     tasks = [*forward_rows(snapshot), *(download_row(record, paused) for record in downloads),
              *(review_row(bot, item) for item in review_items)]
-    order = {'active': 0, 'waiting': 1, 'paused': 2, 'review': 3, 'failed': 4, 'done': 5}
+    order = {'active': 0, 'waiting': 1, 'paused': 2, 'review': 3, 'failed': 4}
     tasks.sort(key=lambda task: order.get(task['bucket'], 6))
     counts = snapshot['counts']
     pending = ('queued', 'retry', 'albums', 'peer', 'store')

@@ -186,6 +186,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 for mid in (controls, prompt):
                     old = await self.text(f'https://t.me/c/{SOURCE}/42', reply=mid)
                     self.assertIn('已失效', old.respond.await_args.args[0])
+                    self.assertEqual(old.respond.await_args.kwargs['buttons'][0][0].text, '⬅️ 返回面板')
         self.assertEqual(self.bot.target_chat_id, TARGET)
         self.assertEqual(self.bot.monitor_chat_ids, [SOURCE])
         self.assertEqual(self.bot.channel_pairs, {SOURCE: (TARGET, True, 0)})
@@ -467,7 +468,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)
         await self.click('📥 下载暂存')
-        self.assertTrue(self.button('下载文件任务'))
+        self.assertTrue(self.button('下载记录'))
         await self.click('按原帖链接下载')
         self.assertIsInstance(self.session.prompt.buttons, types.ReplyKeyboardForceReply)
         self.assertIn('请回复要下载的 Telegram 帖子链接', self.session.prompt.raw_text)
@@ -481,9 +482,9 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('下载整组（2 项）')
         job = staging.recent(UID)[0].id
         current = self.page.id
-        jobs_button = self.button('下载文件任务')
+        jobs_button = self.button('查看任务队列')
         self.assertTrue(await self.bot.admin_panel.file_download_progress(UID, job, '已完成 1/2 项 · 当前第 2 项\n4 B / 8 B · 50%'))
-        self.assertEqual(self.button('下载文件任务'), jobs_button)
+        self.assertEqual(self.button('查看任务队列'), jobs_button)
         self.assertIn('50%', self.page.raw_text)
         with closing(staging.connect()) as db, db:
             staging.finish(db, job, 'done', '下载完成，已暂存 2 项。')
@@ -491,8 +492,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.page.id, current)
         self.assertTrue(self.button('暂存文件列表'))
         self.assertFalse(await self.bot.admin_panel.file_download_ready(UID, job, '重复回执'))
-        await self.click('返回下载暂存')
-        await self.click('下载文件任务')
+        await self.click('下载记录')
         self.assertIn(f'下载 #{job} · 原帖下载 · 已完成', self.page.raw_text)
         await self.click(f'下载 #{job} 详情')
         record = staging.recent(UID)[0]
@@ -501,6 +501,16 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         for label, timestamp in (('提交时间', record.created_at), ('结束时间', record.finished_at)):
             shown = datetime.fromtimestamp(timestamp).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
             self.assertIn(f'{label}：{shown}', self.page.raw_text)
+        await self.click('查看原帖链接')
+        self.assertIn(source_link, self.page.raw_text)
+        await self.click('返回任务详情')
+        await self.click('🔄 重新下载…')
+        await self.click('确认重新下载')
+        new_job = staging.recent(UID)[0].id
+        self.assertNotEqual(new_job, job)
+        await self.click('⬅️ 返回队列')
+        self.assertTrue(self.button(f'下载 #{new_job} 详情'))
+        self.assertNotIn(f'下载 #{job} 详情', [btn.text for row in self.page.buttons for btn in row])
 
     async def test_download_jobs_show_link_for_records_created_before_timestamps(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -513,11 +523,32 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                        (UID, json.dumps({'link': source_link, 'album': False})))
         self.bot.file_staging = FileStaging(self.bot, root, root)
         await self.click('📥 下载暂存')
-        await self.click('下载文件任务')
+        await self.click('下载记录')
         await self.click('下载 #1 详情')
         self.assertIn(f'原帖链接：{source_link}', self.page.raw_text)
         self.assertIn('提交时间：未记录', self.page.raw_text)
         self.assertIn('结束时间：未记录', self.page.raw_text)
+
+    async def test_completed_download_disappears_from_open_queue_and_history_is_owner_scoped(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        own = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/98')
+        other = staging.enqueue_download(UID + 1, f'https://t.me/c/{SOURCE}/99')
+        failed = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/100')
+        await self.text('/download tasks')
+        self.assertTrue(self.button(f'下载 #{own} 详情'))
+        with closing(staging.connect()) as db, db:
+            for job in (own, other):
+                staging.finish(db, job, 'done', '已完成')
+            staging.finish(db, failed, 'failed', '下载失败')
+        self.assertTrue(await self.bot.admin_panel.file_download_ready(UID, own, '已完成'))
+        labels = {btn.text for row in self.page.buttons for btn in row}
+        self.assertNotIn(f'下载 #{own} 详情', labels)
+        self.assertIn(f'下载 #{failed} 详情', labels)
+        await self.click('下载记录')
+        self.assertTrue(self.button(f'下载 #{own} 详情'))
+        self.assertNotIn(f'下载 #{other}', self.page.raw_text)
+        self.assertNotIn(f'下载 #{failed}', self.page.raw_text)
 
     async def test_range_download_matches_name_and_id_and_confirms_album_boundary(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -991,7 +1022,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             send = self.send
 
             def fail_panel(chat, text, **options):
-                if options.get('buttons'):
+                if text.startswith(app.START_MESSAGE_ADMIN):
                     raise ConnectionError('new panel unavailable')
                 return send(chat, text, **options)
 
@@ -1004,6 +1035,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             self.client.delete_messages.assert_not_awaited()
             self.assertEqual(event.respond.await_count, 2)
             self.assertEqual(event.respond.await_args.args[0], '暂时无法打开管理面板，请稍后发送 /start 重试。')
+            self.assertEqual(event.respond.await_args.kwargs['buttons'][0][0].text, '⬅️ 返回面板')
         await self.click('⬅️ 取消并返回')
         self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
 
@@ -1109,6 +1141,39 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.bot.do_forward.assert_awaited_once_with(submission)
         await self.text(link)
         self.assertEqual(self.bot.do_forward.await_count, 2)
+
+    async def test_private_command_receipts_reopen_home_and_group_replies_stay_plain(self):
+        current = self.page
+        for command in ('/showto', '/forwardto', '/monitor', '/channelname',
+                        '/placeholder 99 on', '/resync', '/queue done', '/mappings x',
+                        '/flog x', '/export_range', '/tdlstop extra'):
+            with self.subTest(command=command):
+                event = await self.text(command)
+                event.respond.assert_awaited_once()
+                button = event.respond.await_args.kwargs['buttons'][0][0]
+                self.assertEqual(button.text, '⬅️ 返回面板')
+                self.assertIs(self.page, current)
+        receipt_id = max(self.messages)
+        # The response is a separate message and its button is usable without the old session.
+        self.bot.admin_panel.sessions.clear()
+        denied = await self.hit(button.type.data, uid=71, chat=71, mid=receipt_id)
+        self.assertTrue(denied.answer.await_args.kwargs['alert'])
+        allowed = await self.hit(button.type.data, mid=receipt_id)
+        allowed.answer.assert_awaited_once()
+        self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
+        self.assertNotEqual(self.page.id, current.id)
+        for command, kwargs in (('/showto', {'chat': -90}), ('/start', {'uid': 71, 'chat': 71})):
+            event = await self.text(command, **kwargs)
+            self.assertNotIn('buttons', event.respond.await_args.kwargs)
+
+    async def test_range_status_and_failed_private_query_have_return_buttons(self):
+        event = await self.text(f'/export_range {SOURCE} 42 44')
+        self.assertEqual(event.respond.await_args.kwargs['buttons'][0][0].text, '⬅️ 返回面板')
+        with patch.object(self.bot, 'list_monitor_mappings', side_effect=OSError('offline')):
+            with self.assertLogs(app.logger, 'ERROR'):
+                failed = await self.text('/mappings')
+        self.assertIn('暂时无法确认操作结果', failed.respond.await_args.args[0])
+        self.assertEqual(failed.respond.await_args.kwargs['buttons'][0][0].text, '⬅️ 返回面板')
 
     async def test_sync_is_reply_only_and_mapped_edit_only(self):
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {7: 91})

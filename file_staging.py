@@ -189,10 +189,16 @@ class FileStaging:
 
     def queue_jobs(self, owner, limit):
         return self._jobs(
-            "WHERE owner=? AND kind='download' ORDER BY "
+            "WHERE owner=? AND kind='download' AND state!='done' ORDER BY "
             "CASE state WHEN 'working' THEN 0 WHEN 'pausing' THEN 0 WHEN 'pending' THEN 1 "
             "WHEN 'paused' THEN 2 ELSE 3 END, CASE WHEN state='pending' THEN id ELSE -id END LIMIT ?",
             (owner, limit),
+        )
+
+    def completed_jobs(self, owner, limit, offset):
+        return self._jobs(
+            "WHERE owner=? AND kind='download' AND state='done' "
+            "ORDER BY finished_at DESC,id DESC LIMIT ? OFFSET ?", (owner, limit, offset),
         )
 
     def job(self, owner, job):

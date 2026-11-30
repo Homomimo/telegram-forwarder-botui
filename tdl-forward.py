@@ -32,7 +32,7 @@ import manual_forward
 import relay_delivery
 from review_placeholder import REJECTED as DEFINITELY_REJECTED, ReviewPlaceholders, init_db as init_review_markers
 import accounts
-from admin_panel import AdminPanel, Session as PanelSession
+from admin_panel import AdminPanel, Session as PanelSession, return_panel_buttons
 from file_staging import size_label, tdl_transfer_bytes
 from queue_view import queue_excerpt, render_queue_status
 from task_journal import TaskJournal
@@ -253,9 +253,9 @@ async def edit_status(message, text: str) -> bool:
     return True
 
 
-async def send_status(event, text: str):
+async def send_status(event, text: str, **kwargs):
     try:
-        return await asyncio.wait_for(event.respond(text), STATUS_RPC_TIMEOUT)
+        return await asyncio.wait_for(event.respond(text, **kwargs), STATUS_RPC_TIMEOUT)
     except Exception as exc:
         logger.warning("无法发送状态提示（%s），不影响任务执行", type(exc).__name__)
         return None
@@ -3267,14 +3267,12 @@ class TelegramBot:
 
     async def show_admin_page(self, event, *, guide=False):
         if event.chat_id == event.sender_id and event.sender_id in ADMIN_IDS:
-            if guide:
-                await self.admin_panel.open(event.sender_id, event.respond, guide=True)
-                return
             try:
-                await self.admin_panel.open(event.sender_id, event.respond, fresh_home=True)
+                await self.admin_panel.open(event.sender_id, event.respond, guide=guide, fresh_home=not guide)
             except Exception:
-                logger.exception('无法发送 /start 管理面板')
-                await event.respond('暂时无法打开管理面板，请稍后发送 /start 重试。', link_preview=False)
+                logger.exception('无法打开管理员面板')
+                await event.respond('暂时无法打开管理面板，请稍后发送 /start 重试。',
+                                    buttons=return_panel_buttons(), link_preview=False)
         else:  # /start and /help in groups retain plain text; never attach management buttons.
             await event.respond(HELP_MESSAGE_ADMIN if guide else START_MESSAGE_ADMIN, link_preview=False)
 
@@ -3288,26 +3286,36 @@ class TelegramBot:
             return False
         parts[0] = command or parts[0].lower()
 
-        if parts[0] == '/help':
-            await self.show_admin_page(event, guide=True)
-            return True
-        if parts[0] == '/download':
-            if not self._stopping:
-                await self.admin_panel.download_command(event, parts[1:])
-            return True
-        if parts == ['/queue'] and event.chat_id == event.sender_id:
-            if not self._stopping:
-                await self.admin_panel.open(event.sender_id, event.respond, queue=True)
-            return True
+        private = getattr(event, 'chat_id', None) == event.sender_id
 
         async def respond(text, **kwargs):
             if parts[0] in ('/channelname', '/showto', '/forwardto', '/monitor', '/resync'):
                 kwargs.update(parse_mode=None, link_preview=False)
+            if private:
+                kwargs['buttons'] = return_panel_buttons()
             message = await event.respond(text, **kwargs)
             self.schedule_command_delete(message)
             return message
 
-        return await self.run_admin_action(event, parts, respond)
+        try:
+            if parts[0] == '/help':
+                await self.show_admin_page(event, guide=True)
+                return True
+            if parts[0] == '/download':
+                if not self._stopping:
+                    await self.admin_panel.download_command(event, parts[1:])
+                return True
+            if parts == ['/queue'] and private:
+                if not self._stopping:
+                    await self.admin_panel.open(event.sender_id, event.respond, queue=True)
+                return True
+            return await self.run_admin_action(event, parts, respond)
+        except Exception:
+            if not private:
+                raise
+            logger.exception('管理员指令未能完成')
+            await respond('⚠️ 暂时无法确认操作结果，请返回面板核对当前状态。')
+            return True
 
     async def run_admin_action(self, event, parts, respond, *, panel_feedback=False, review_panel=None) -> bool:
         """Shared authorization and execution for typed commands and private panel actions."""
@@ -3731,7 +3739,10 @@ class TelegramBot:
                 await respond("❌ 未配置目标频道ID，请先使用 /forwardto 设置")
                 return True
             epoch = self.task_queue.admission_epoch
-            status_msg = await send_status(event, "⏳ 正在加入范围导出队列...")
+            status_options = {}
+            if not panel_feedback and getattr(event, 'chat_id', None) == event.sender_id:
+                status_options['buttons'] = return_panel_buttons()
+            status_msg = await send_status(event, "⏳ 正在加入范围导出队列...", **status_options)
             if status_msg is not None:
                 self.remember_forward_status(status_msg.chat_id, status_msg.id)
             gid = None
@@ -3747,7 +3758,7 @@ class TelegramBot:
                 reason = self.task_queue.admission_error(admission_epoch=epoch)
                 await edit_status(status_msg, '未入队。原因见批量转发确认卡。' if panel_feedback else reason)
                 self.schedule_status_delete(status_msg, failed=True)
-                if panel_feedback:
+                if panel_feedback or status_msg is None:
                     await respond(reason)
                 return True
             text = (
@@ -3759,6 +3770,8 @@ class TelegramBot:
             updated = await edit_status(status_msg, text)
             if panel_feedback:
                 await respond('转发进度见状态消息，也可在任务队列查看。' if updated else text)
+            elif status_msg is None:
+                await respond(text)
             return True
 
         return False

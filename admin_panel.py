@@ -1,4 +1,4 @@
-"""Private admin UI. Callback payloads are opaque; only the current screen owns its actions."""
+"""Private admin UI. Only the current screen owns its actions; receipts can reopen the home."""
 import asyncio
 import logging
 import re
@@ -27,11 +27,12 @@ from web_sessions import LINK_TTL, SESSIONS
 logger = logging.getLogger(__name__)
 
 PREFIX = b'ap1:'
+RETURN_HOME = PREFIX + b'return-home'
 PROMPT = '⌨️ 管理面板输入｜'
 TTL = 300
 VERSION_CACHE_TTL = 300
 VERSION_RETRY_TTL = 60
-FILE_JOBS_LABEL = '下载文件任务'
+DOWNLOAD_HISTORY = ('下载记录', 'files:history:1')
 DOWNLOAD_RANGE_INPUT = re.compile(r'(.+?)\s+([1-9][0-9]{0,9})\s*[-–]\s*([1-9][0-9]{0,9})')
 DOWNLOAD_USAGE = ('用法：/download · /download <一条或多条原帖链接> · /download <频道名称或 ID> <起始ID-结束ID>'
                   '\n/download range <起始原帖链接> <结束原帖链接>'
@@ -74,6 +75,10 @@ DANGERS = {
     'stop': (('/tdlstop',), '停止当前手动转发，清空等待任务和定时重试；已开始的自动同步不会被强停。'),
     'restart': (('/restart',), '重启机器人进程。运行中的任务可能中断，临时配置和面板输入不会保留。'),
 }
+
+
+def return_panel_buttons():
+    return [[Button.inline(BACK[0][0], RETURN_HOME)]]
 
 
 @dataclass
@@ -339,6 +344,10 @@ class AdminPanel:
         uid = event.sender_id
         if uid != event.chat_id or getattr(event, 'via_inline', False) or not self.allowed(uid):
             await event.answer('仅限管理员在与机器人的私聊中操作。', alert=True)
+            return
+        if event.data == RETURN_HOME:
+            await event.answer()
+            await self.bot.show_admin_page(event)
             return
         async with self._lock(uid):
             s = self.sessions.get(uid)
@@ -695,7 +704,7 @@ class AdminPanel:
             s.file_plan = None
             await self._screen(s, '📥 下载暂存', [
                 [('按原帖链接下载', 'files:link'), ('按消息 ID 范围下载', 'files:range')],
-                [(FILE_JOBS_LABEL, 'files:jobs'), ('暂存文件列表', 'files:list:0')], BACK,
+                [DOWNLOAD_HISTORY, ('暂存文件列表', 'files:list:0')], BACK,
             ])
         elif action == 'link':
             await self._prompt(s, 'file-download')
@@ -720,22 +729,21 @@ class AdminPanel:
             paused = '下载队列当前暂停，恢复后将开始处理。' if staging.queue_paused() else '完成后 Bot 会通知。'
             s.stage = f'file-wait:{job}'
             await self._screen(s, f'📥 下载任务 #{job} 已入队。{paused}', [
-                [(FILE_JOBS_LABEL, 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
-        elif action == 'jobs':
-            await self._file_jobs(s)
+                [('查看任务队列', 'queue:download:1'), ('返回下载暂存', 'files:downloads')], BACK])
+        elif action == 'history':
+            await self._file_history(s, int(args[0]))
         elif action == 'job':
-            s.queue_return = 'queue:download:1'
             await self._file_job(s, int(args[0]))
         elif action == 'links':
             job = int(args[0])
             try:
                 links = download_row(staging.job(s.owner, job), staging.queue_paused(), detail=True)['links']
             except ValueError as exc:
-                await self._file_jobs(s, f'❌ {exc}')
+                await self._file_job_list(s, f'❌ {exc}')
                 return
             await self._screen(s, f'下载 #{job} · 原帖链接\n\n' + ('\n'.join(links) or '暂无原帖链接。'), [
-                [('返回任务详情', f'queue-job:{s.queue_return.split(":", 1)[1]}:download:{job}')],
-                [('⬅️ 返回队列', s.queue_return)],
+                [('返回任务详情', f'files:job:{job}')],
+                [self._file_job_back(s)],
             ])
         elif action in ('pause-all', 'resume-all'):
             paused = action == 'pause-all'
@@ -751,7 +759,7 @@ class AdminPanel:
             if args:
                 await self._queue_panel(s, args[0], int(args[1]), notice=notice)
             else:
-                await self._file_jobs(s, notice)
+                await self._queue_panel(s, 'download', 1, notice=notice)
         elif action in ('pause', 'resume', 'restart', 'restart-yes'):
             await self._file_control(s, int(args[0]), action)
         elif action in ('list', 'toggle'):
@@ -799,13 +807,15 @@ class AdminPanel:
                 self._end_wait(current)
             s.command, s.stage, s.expires = (), '', 0
             s.file_plan = s.file_range = None
+            s.queue_return = 'queue:download:1'
+            s.in_channels = False
             if getattr(self.bot, 'file_staging', None) is None:
                 await self._result(s, '文件暂存区尚未配置。请为容器挂载 /downloads。')
                 return
             if not args:
                 await self._files_action(s, ['downloads'])
             elif args == ['tasks']:
-                await self._files_action(s, ['jobs'])
+                await self._queue_panel(s, 'download', 1)
             elif args[0] in ('pause', 'resume', 'restart'):
                 if len(args) == 2 and args[1] == 'all' and args[0] != 'restart':
                     await self._files_action(s, [args[0] + '-all'])
@@ -967,8 +977,10 @@ class AdminPanel:
         visible = tasks[(page - 1) * page_size:page * page_size]
         visible_ids = tuple((item['type'], item['id']) for item in visible)
         signature = (view['download_paused'], visible_ids)
-        if update_job is not None and ('download', update_job) not in visible_ids:
-            return False
+        if update_job is not None:
+            previous_ids = s.queue_visible[1] if s.queue_visible else ()
+            if ('download', update_job) not in visible_ids and ('download', update_job) not in previous_ids:
+                return False
         counts = view['counts']
         lines = [f'📋 任务队列 · {QUEUE_FILTERS[selected]}', '',
                  ('队列总计 · ' if selected != 'all' else '') +
@@ -1025,7 +1037,9 @@ class AdminPanel:
             rows.append([(action[0], f'files:{action[1]}:{selected}:{page}')])
         bottom = [('刷新' if selected == 'download' else '🔄 刷新', f'queue:{selected}:{page}')]
         if selected == 'download':
-            bottom.append(('返回下载暂存', 'files:downloads'))
+            bottom.append(DOWNLOAD_HISTORY)
+            rows.append(bottom)
+            bottom = [('返回下载暂存', 'files:downloads')]
         rows.append([*bottom, *BACK])
         text = '\n'.join(lines)
         if update_job is not None and signature == s.queue_visible:
@@ -1126,14 +1140,52 @@ class AdminPanel:
         await self._confirm(s, ('review-repair', verb, str(job)), detail,
                             ok_label=ok, cancel_action=s.queue_return)
 
-    async def _file_jobs(self, s, notice=''):
-        await self._queue_panel(s, 'download', 1, notice=notice)
+    async def _file_history(self, s, page, notice=''):
+        page_size = 5
+        records = self.bot.file_staging.completed_jobs(s.owner, page_size + 1, (page - 1) * page_size)
+        lines = ['📥 下载记录', '']
+        if notice:
+            lines.append(notice)
+        rows = []
+        for record in records[:page_size]:
+            task = download_row(record, False)
+            label = f'下载 #{record.id}'
+            lines.append(f'{label} · {task["label"]} · {task["status"]}')
+            if task['source']:
+                lines.append(queue_excerpt(task['source'], 180))
+            if record.link:
+                lines.append(f'原帖链接：{record.link}')
+            lines.append(f'结束时间：{self._download_time(record.finished_at)}')
+            rows.append([(label + ' 详情', f'files:job:{record.id}')])
+        if not records:
+            lines.append('暂无已完成的下载。')
+        nav = []
+        if page > 1:
+            nav.append(('上一页', f'files:history:{page - 1}'))
+        if len(records) > page_size:
+            nav.append(('下一页', f'files:history:{page + 1}'))
+        if nav:
+            rows.append(nav)
+        s.queue_return = f'files:history:{page}'
+        rows.extend([[('查看任务队列', 'queue:download:1'), ('返回下载暂存', 'files:downloads')], BACK])
+        await self._screen(s, '\n'.join(lines), rows)
+
+    def _file_job_back(self, s):
+        label = '⬅️ 返回下载记录' if s.queue_return.startswith('files:history:') else '⬅️ 返回队列'
+        return (label, s.queue_return)
+
+    async def _file_job_list(self, s, notice):
+        if s.queue_return.startswith('files:history:'):
+            await self._file_history(s, int(s.queue_return.rsplit(':', 1)[1]), notice)
+        else:
+            _, selected, page = s.queue_return.split(':')
+            await self._queue_panel(s, selected, int(page), notice=notice)
 
     async def _file_job(self, s, job, notice=''):
         try:
             record = self.bot.file_staging.job(s.owner, job)
         except ValueError as exc:
-            await self._file_jobs(s, f'❌ {exc}')
+            await self._file_job_list(s, f'❌ {exc}')
             return
         rows = []
         if record.state in ('pending', 'working'):
@@ -1141,11 +1193,12 @@ class AdminPanel:
         if record.state in ('paused', 'failed'):
             rows.append([('▶️ 恢复下载', f'files:resume:{job}'), ('🔄 重新开始…', f'files:restart:{job}')])
         if record.state == 'done':
+            if not s.queue_return.startswith('files:history:'):
+                s.queue_return = 'files:history:1'
             rows.append([('🔄 重新下载…', f'files:restart:{job}')])
         if record.link or record.plan.get('links') or record.plan.get('range'):
             rows.append([('查看原帖链接', f'files:links:{job}')])
-        rows.append([('刷新', f'queue-job:{s.queue_return.split(":", 1)[1]}:download:{job}'),
-                     ('⬅️ 返回队列', s.queue_return)])
+        rows.append([('刷新', f'files:job:{job}'), self._file_job_back(s)])
         await self._screen(s, self._file_job_text(record, notice), rows)
         s.stage = f'file-job:{job}'
 
@@ -1159,16 +1212,18 @@ class AdminPanel:
                 text = (f'将为任务 #{job} 创建新的下载任务，已暂存的文件会保留。' if record.state == 'done'
                         else f'将从第 1 项重新下载任务 #{job}。确认后会清除本次未完成任务的暂存进度。')
                 await self._screen(s, text, [[('确认重新下载', f'files:restart-yes:{job}'),
-                                             ('⬅️ 取消并返回', f'queue-job:{s.queue_return.split(":", 1)[1]}:download:{job}')]])
+                                             ('⬅️ 取消并返回', f'files:job:{job}')]])
                 self._arm_wait(s)
                 return
             if action == 'restart-yes':
                 new_job = staging.control(s.owner, job, 'restart')
+                if record.state == 'done':
+                    s.queue_return = 'queue:download:1'
                 await self._file_job(s, new_job, f'🔄 下载任务 #{new_job} 已入队，将从第 1 项开始。')
                 return
             state = staging.control(s.owner, job, action)
         except ValueError as exc:
-            await self._file_jobs(s, f'❌ {exc}')
+            await self._file_job_list(s, f'❌ {exc}')
             return
         if action == 'pause':
             notice = (f'正在暂停下载任务 #{job}，已完成的文件会保留。' if state == 'pausing'
@@ -1181,18 +1236,19 @@ class AdminPanel:
             notice = f'▶️ 下载任务 #{job} 已重新入队，将从第 {record.completed + 1} 项继续。'
         await self._file_job(s, job, notice)
 
-    def _file_job_text(self, record, notice=''):
-        def local_time(value):
-            if value is None:
-                return '未记录'
-            return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
+    @staticmethod
+    def _download_time(value):
+        if value is None:
+            return '未记录'
+        return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
 
+    def _file_job_text(self, record, notice=''):
         paused = self.bot.file_staging.queue_paused()
         task = download_row(record, paused, detail=True)
         lines = [f'📥 下载 #{record.id} · {task["status"]}', '']
         if notice:
             lines.append(notice)
-        if paused:
+        if paused and record.state != 'done':
             lines.append('⏸ 下载队列当前暂停。')
         if task['source']:
             lines.append(f'来源：{task["source"]}')
@@ -1202,9 +1258,9 @@ class AdminPanel:
             lines.append(f'原帖链接：{record.link}')
         elif not task['links']:
             lines.append('原帖链接：未记录')
-        lines.append(f'提交时间：{local_time(record.created_at)}')
+        lines.append(f'提交时间：{self._download_time(record.created_at)}')
         if record.state in ('done', 'failed'):
-            lines.append(f'结束时间：{local_time(record.finished_at)}')
+            lines.append(f'结束时间：{self._download_time(record.finished_at)}')
         if task['progress']:
             lines.append(f'进度：{task["progress"]}')
         if record.state == 'paused' and record.completed < task['count']:
@@ -1248,13 +1304,15 @@ class AdminPanel:
                 return True
             if s.stage.startswith(('queue:all:', 'queue:download:')) and s.mid:
                 _, selected, page = s.stage.split(':')
-                return await self._queue_panel(s, selected, int(page), update_job=job)
+                return await self._queue_panel(s, selected, int(page), update_job=job,
+                                               notice=f'✅ 下载 #{job} 已完成，可在「下载记录」查看。')
             if s.stage != f'file-wait:{job}':
                 return False
             old_choices = s.choices
             try:
                 await self._screen(s, f'✅ 文件任务 #{job}\n{result}', [
-                    [('暂存文件列表', 'files:list:0'), ('返回下载暂存', 'files:downloads')], BACK])
+                    [DOWNLOAD_HISTORY, ('暂存文件列表', 'files:list:0')],
+                    [('返回下载暂存', 'files:downloads')], BACK])
             except Exception:
                 s.choices = old_choices
                 logger.warning('未能刷新已完成的下载面板', exc_info=True)
@@ -1358,7 +1416,8 @@ class AdminPanel:
                     if value != '取消' or invalid_input:
                         text = ('无法识别被回复的消息，原提示可能已失效。未执行或投稿，请重新打开面板或单独发送。'
                                 if missing else '此输入提示已失效，未执行或投稿。请使用最新面板。')
-                        await self._error_notice(event.respond, text, reply_to=event.message.id)
+                        await self._error_notice(event.respond, text, reply_to=event.message.id,
+                                                 buttons=return_panel_buttons())
                 return True
             if not self.allowed(uid):
                 return True
