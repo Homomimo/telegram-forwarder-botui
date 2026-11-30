@@ -27,6 +27,7 @@ PAGE_SIZE = 7
 PREVIEW_PAGE_SIZE = 24
 MAX_ALBUM = 10
 MAX_DOWNLOAD_RANGE = 500
+MAX_DOWNLOAD_LINKS = 20
 ALBUM_WINDOW = 19
 PREVIEW_TYPES = frozenset({
     'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif',
@@ -94,8 +95,11 @@ def fit_filename(value, limit):
     return value.encode('utf-8')[:limit].decode('utf-8', errors='ignore')
 
 
-def staged_name(channel, filename, message_id):
-    prefix = f'{fit_filename(filename_part(channel), 90)}_{message_id}_'
+def staged_name(channel, filename, message_id, *, channel_id=None):
+    prefix = f'{fit_filename(filename_part(channel), 90)}_'
+    if channel_id is not None:
+        prefix += f'{channel_id}_'
+    prefix += f'{message_id}_'
     name = filename_part(filename) or '文件'
     stem, extension = os.path.splitext(name)
     if len(extension.encode('utf-8')) > 24:
@@ -422,6 +426,41 @@ class FileStaging:
                     range=[first, last] if anchor is None else None, groups=len(group_ids),
                     expanded=sorted(expanded), incomplete=incomplete)
 
+    async def plan_links(self, links):
+        if not 1 <= len(links) <= MAX_DOWNLOAD_LINKS:
+            raise ValueError(f'每次可提交 1–{MAX_DOWNLOAD_LINKS} 条原帖链接。')
+        slots = asyncio.Semaphore(4)
+
+        async def read(link):
+            async with slots:
+                try:
+                    plan = await asyncio.wait_for(self.plan(link=link), timeout=8)
+                except ValueError as exc:
+                    return str(exc)
+                except (errors.RPCError, TimeoutError, OSError):
+                    return '暂时无法读取源帖，请核对权限或稍后重试。'
+                if plan['incomplete']:
+                    return '无法确认完整相册。可重试，或在链接末尾加 ?single 下载单项。'
+                return plan
+
+        unique_links = dict.fromkeys(links)
+        plans = dict(zip(unique_links, await asyncio.gather(*(read(link) for link in unique_links))))
+        errors_by_link = [(index, link, plans[link]) for index, link in enumerate(links, 1)
+                          if isinstance(plans[link], str)]
+        if errors_by_link:
+            return None, errors_by_link
+
+        items, albums, channels = {}, set(), set()
+        for plan in plans.values():
+            channel = plan['channel']
+            channels.add(channel)
+            for item in plan['items']:
+                if plan['groups'] and item['group']:
+                    albums.add((channel, item['group']))
+                items.setdefault((channel, item['mid']), {**item, 'channel': channel, 'title': plan['title']})
+        return dict(links=links, channels=len(channels), groups=len(albums),
+                    items=list(items.values())), []
+
     async def download(self, job, payload):
         if 'items' not in payload:
             payload = await self.plan(link=payload['link'], single=not payload.get('album', True))
@@ -444,20 +483,23 @@ class FileStaging:
             finished = {mid: json.loads(item) for mid, item in db.execute(
                 'SELECT mid,payload FROM download_parts WHERE job=?', (job,))}
         items = payload['items']
+        batch = bool(payload.get('links'))
         saved = []
         for index, item in enumerate(items):
-            mid = item['mid']
-            checkpoint = finished.get(mid)
+            # Part IDs of earlier jobs are message IDs. For a multi-link job the
+            # fixed manifest order gives each file a unique slot across channels.
+            part_id = index + 1 if batch else item['mid']
+            checkpoint = finished.get(part_id)
             if checkpoint:
                 path = working / checkpoint['storage_name']
                 if path.is_file() and not path.is_symlink() and path.stat().st_size == checkpoint['size']:
                     saved.append(checkpoint)
                     continue
                 with closing(self.connect()) as db, db:
-                    db.execute('DELETE FROM download_parts WHERE job=? AND mid=?', (job, mid))
-            record = await self._download_item(job, payload, item, working, index, len(items))
+                    db.execute('DELETE FROM download_parts WHERE job=? AND mid=?', (job, part_id))
+            record = await self._download_item(job, payload, item, working, index, part_id)
             with closing(self.connect()) as db, db:
-                db.execute('INSERT OR REPLACE INTO download_parts VALUES(?,?,?)', (job, mid, json.dumps(record)))
+                db.execute('INSERT OR REPLACE INTO download_parts VALUES(?,?,?)', (job, part_id, json.dumps(record)))
             saved.append(record)
 
         result = f'下载完成，已暂存 {len(saved)} 项。'
@@ -470,13 +512,17 @@ class FileStaging:
             self.finish(db, job, 'done', result)
         return result
 
-    async def _download_item(self, job, payload, item, working, index, count):
+    async def _download_item(self, job, payload, item, working, index, part_id):
         mid = item['mid']
-        name = staged_name(payload['title'], item['name'], mid)
-        temporary = working / f'.{mid}.part'
+        channel = item.get('channel', payload.get('channel'))
+        title = item.get('title', payload.get('title'))
+        channel_id = channel if payload.get('channels', 1) > 1 else None
+        name = staged_name(title, item['name'], mid, channel_id=channel_id)
+        temporary = working / f'.{part_id}.part'
         temporary.unlink(missing_ok=True)
-        source = f"https://t.me/c/{payload['channel']}/{mid}"
+        source = f'https://t.me/c/{channel}/{mid}'
         total = item['expected']
+        count = len(payload['items'])
         status = f'已完成 {index}/{count} 项 · 当前第 {index + 1} 项\n{name}'
         self.progress[job] = status + '\n正在等待 TDL 下载…'
         while not accounts.runtime_lock.acquire(False):
@@ -506,7 +552,7 @@ class FileStaging:
         if not stat.S_ISREG(info.st_mode) or not info.st_size or (total and info.st_size != total):
             raise ValueError('下载文件不完整。')
         temporary.replace(working / name)
-        return dict(id=f'{job}-{mid}', name=name, storage_name=name, mime=item['mime'], size=info.st_size,
+        return dict(id=f'{job}-{part_id}', name=name, storage_name=name, mime=item['mime'], size=info.st_size,
                     link=source + ('?single' if item['group'] else ''))
 
     @staticmethod

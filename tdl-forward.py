@@ -1103,8 +1103,9 @@ https://t.me/channel_name/42
 📁 文件暂存
 「📥 下载暂存」可按原帖链接或消息 ID 范围下载，自动识别相册。
 /download — 打开下载暂存菜单
-/download <原帖链接> — 预览单帖或相册
+/download <一条或多条原帖链接> — 预览单帖或相册，最多 20 条
 /download <频道名称或 ID> <起始ID-结束ID> — 预览范围内的媒体
+/download range <起始原帖链接> <结束原帖链接> — 按同一频道的起止链接预览范围
 /download tasks — 查看下载任务
 /download pause <任务ID 或 all> — 暂停下载
 /download resume <任务ID 或 all> — 恢复下载

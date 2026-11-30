@@ -547,6 +547,92 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('确认重新下载')
         self.assertEqual(staging.job(UID, own).state, 'pending')
 
+    async def test_multi_link_download_deduplicates_albums_and_resumes_across_channels(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        second = SOURCE + 1
+        self.bot.channel_names = {SOURCE: '同名频道', second: '同名频道'}
+        posts = {SOURCE: [photo(99, group=7), photo(100, group=7)],
+                 second: [photo(99, group=7), photo(101, group=7)]}
+
+        def get_messages(peer, *, ids):
+            candidates = posts[peer.channel_id]
+            if isinstance(ids, int):
+                return next((post for post in candidates if post.id == ids), None)
+            return [post for post in candidates if post.id in ids]
+
+        self.client.get_messages.side_effect = get_messages
+        first = f'https://t.me/c/{SOURCE}/99'
+        other_member = f'https://t.me/c/{SOURCE}/100'
+        single = f'https://t.me/c/{second}/99?single'
+        await self.click('📥 下载暂存')
+        await self.click('按原帖链接下载')
+        self.assertIn('最多 20 条', self.session.prompt.raw_text)
+        await self.reply(f'{first}\n{other_member} {single}\n{single}')
+        self.assertIn('已识别 4 条链接，来自 2 个频道。', self.page.raw_text)
+        self.assertIn('去重后共 3 个文件，包含 1 组相册。', self.page.raw_text)
+        self.assertFalse(staging.recent(UID))
+        await self.click('确认下载（3 项）')
+        task, = staging.recent(UID)
+        self.assertEqual(task.plan['links'], [first, other_member, single, single])
+        self.assertEqual([(item['channel'], item['mid']) for item in task.plan['items']],
+                         [(SOURCE, 99), (SOURCE, 100), (second, 99)])
+
+        interrupted = asyncio.Event()
+        attempts = []
+
+        async def download(url, path, *, on_progress):
+            attempts.append(url)
+            if url == single.removesuffix('?single') and not interrupted.is_set():
+                interrupted.set()
+                await asyncio.Future()
+            Path(path).write_bytes(b'12345678')
+
+        async def wait_state(state):
+            async def poll():
+                while staging.job(UID, task.id).state != state:
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(poll(), 5)
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=download)
+        staging.start()
+        await asyncio.wait_for(interrupted.wait(), 5)
+        staging.control(UID, task.id, 'pause')
+        await wait_state('paused')
+        self.assertEqual(staging.job(UID, task.id).completed, 2)
+        staging.control(UID, task.id, 'resume')
+        await wait_state('done')
+        self.assertEqual(attempts, [first, other_member, single.removesuffix('?single'), single.removesuffix('?single')])
+        files, _, total = staging.files()
+        self.assertEqual(total, 3)
+        self.assertEqual(len({item['id'] for item in files}), 3)
+        self.assertEqual(len({item['storage_name'] for item in files}), 3)
+        for item in files:
+            self.assertEqual(staging.get(item['id']), item)
+            with staging.open_media(item) as media:
+                self.assertEqual(media.read(), b'12345678')
+        staging.set_queue_paused(True)
+        repeated = staging.control(UID, task.id, 'restart')
+        self.assertEqual(staging.job(UID, repeated).plan, task.plan)
+        self.assertEqual(staging.files()[2], 3)
+
+    async def test_multi_link_download_flags_invalid_links_without_submitting_valid_ones(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        good = f'https://t.me/c/{SOURCE}/99'
+        unavailable = f'https://t.me/c/{SOURCE}/102'
+        invalid = 'https://example.com/source'
+        self.client.get_messages.side_effect = lambda _, ids: photo(99) if ids == 99 else None
+        await self.text(f'/download {good} {invalid} {unavailable}')
+        self.assertIn(f'第 2 条：{invalid}', self.page.raw_text)
+        self.assertIn(f'第 3 条：{unavailable}', self.page.raw_text)
+        self.assertIn('未创建下载任务', self.page.raw_text)
+        self.assertTrue(self.button('修改链接'))
+        self.assertFalse(staging.recent(UID))
+        await self.text('/download ' + ' '.join([good] * 21))
+        self.assertIn('每次可提交 1–20 条', self.page.raw_text)
+        self.assertFalse(staging.recent(UID))
+
     async def test_download_worker_keeps_checkpoints_across_pause_and_restart(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)

@@ -16,7 +16,7 @@ from pyrogram.raw import types
 
 from telegram_client import Button
 from channel_input import parse_reference
-from file_staging import MAX_DOWNLOAD_RANGE, PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
+from file_staging import MAX_DOWNLOAD_LINKS, MAX_DOWNLOAD_RANGE, PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
 from forward_records import PAGE_SIZE, history_list, history_detail
 import update_bridge
 from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
@@ -32,7 +32,9 @@ VERSION_RETRY_TTL = 60
 FILE_JOBS_LABEL = '下载文件任务'
 FILE_STATES = {'pending': '等待执行', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
                'sending': '发送中', 'done': '已完成', 'failed': '失败', 'review': '待核对'}
-DOWNLOAD_USAGE = ('用法：/download · /download <原帖链接> · /download <频道名称或 ID> <起始ID-结束ID>'
+DOWNLOAD_RANGE_INPUT = re.compile(r'(.+?)\s+([1-9][0-9]{0,9})\s*[-–]\s*([1-9][0-9]{0,9})')
+DOWNLOAD_USAGE = ('用法：/download · /download <一条或多条原帖链接> · /download <频道名称或 ID> <起始ID-结束ID>'
+                  '\n/download range <起始原帖链接> <结束原帖链接>'
                   '\n/download tasks · /download pause <任务ID|all> · /download resume <任务ID|all>'
                   ' · /download restart <任务ID>')
 HOME = [[('📖 使用向导', 'help')],
@@ -55,7 +57,8 @@ QUESTIONS = {
     'add': '请回复监听频道的 ID、@用户名或 t.me 链接。',
     'pair-add': '请回复两个频道，用逗号分隔，顺序为「源频道,目标频道」。支持 ID、@用户名和 t.me 链接。',
     'pair-edit': '请回复新的目标频道 ID、@用户名或 t.me 链接。',
-    'file-download': '请回复要下载的 Telegram 帖子链接，例如 https://t.me/c/1234567890/42。',
+    'file-download': (f'请回复要下载的 Telegram 帖子链接。可一次粘贴最多 {MAX_DOWNLOAD_LINKS} 条，每行一条或用空格分隔。\n'
+                      '相册默认下载整组。链接末尾加 ?single 可只下载当前一项。'),
     'file-range': ('请回复「频道名称或频道 ID + 消息 ID 范围」。\n'
                    '例如：素材频道 100-120 或 -1001234567890 100-120。\n'
                    '也可以发送同一频道的起止原帖链接，用空格分隔。'),
@@ -635,7 +638,7 @@ class AdminPanel:
             if action == 'single':
                 plan = {**plan, 'items': [item for item in plan['items'] if item['mid'] == plan['anchor']],
                         'groups': 0, 'expanded': [], 'incomplete': False}
-            if plan['incomplete']:
+            if plan.get('incomplete'):
                 await self._result(s, '无法确认相册的全部文件。请重试，或只下载当前这一项。')
                 return
             job = staging.enqueue_download(s.owner, plan.get('link'), plan=plan)
@@ -720,10 +723,15 @@ class AdminPanel:
                     await self._files_action(s, args)
                 else:
                     await self._result(s, DOWNLOAD_USAGE)
-            elif len(args) == 1 and args[0].lower().startswith('https://t.me/'):
-                await self._file_preview(s, link=args[0])
-            else:
+            elif args[0] == 'range':
+                if len(args) == 1:
+                    await self._files_action(s, ['range'])
+                else:
+                    await self._file_range_input(s, ' '.join(args[1:]))
+            elif DOWNLOAD_RANGE_INPUT.fullmatch(' '.join(args)):
                 await self._file_range_input(s, ' '.join(args))
+            else:
+                await self._file_links_preview(s, args)
 
     async def _file_range_input(self, s, value):
         parts = value.split()
@@ -737,7 +745,7 @@ class AdminPanel:
                     if source != other:
                         raise ValueError('起止链接必须来自同一频道。')
             else:
-                matched = re.fullmatch(r'(.+?)\s+([1-9][0-9]{0,9})\s*[-–]\s*([1-9][0-9]{0,9})', value)
+                matched = DOWNLOAD_RANGE_INPUT.fullmatch(value)
                 if not matched:
                     raise ValueError(QUESTIONS['file-range'])
                 name, first, last = matched.groups()
@@ -765,14 +773,55 @@ class AdminPanel:
         except ValueError as exc:
             await self._result(s, f'❌ {exc}')
 
+    async def _file_links_preview(self, s, links):
+        s.file_plan = None
+        if len(links) == 1:
+            await self._file_preview(s, link=links[0])
+            return
+        try:
+            plan, invalid = await self.bot.file_staging.plan_links(links)
+        except ValueError as exc:
+            await self._file_link_errors(s, str(exc))
+            return
+        if invalid:
+            await self._file_link_errors(s, '以下链接未能识别：', invalid)
+            return
+        s.file_plan = plan
+        count = len(plan['items'])
+        text = (f'📥 多链接下载确认\n已识别 {len(links)} 条链接，来自 {plan["channels"]} 个频道。\n'
+                f'去重后共 {count} 个文件，包含 {plan["groups"]} 组相册。')
+        await self._screen(s, text, [
+            [(f'确认下载（{count} 项）', 'files:submit'), ('修改链接', 'files:link')],
+            [('⬅️ 取消并返回', 'files:downloads')],
+        ], replace=True)
+        self._arm_wait(s)
+
+    async def _file_link_errors(self, s, message, invalid=()):
+        lines = [f'❌ {message}']
+        for index, link, reason in invalid:
+            link = link if len(link) <= 90 else link[:89] + '…'
+            lines.append(f'第 {index} 条：{link}\n{reason[:80]}')
+        lines.append('请修改链接后重新提交。未创建下载任务。')
+        await self._screen(s, '\n\n'.join(lines), [
+            [('修改链接', 'files:link'), ('⬅️ 取消并返回', 'files:downloads')],
+        ], replace=True)
+
     async def _file_preview(self, s, **source):
+        link = source.get('link')
         try:
             plan = await asyncio.wait_for(self.bot.file_staging.plan(**source), timeout=30)
         except ValueError as exc:
-            await self._result(s, f'❌ {exc}')
+            if link:
+                await self._file_link_errors(s, '此链接未能识别：', [(1, link, str(exc))])
+            else:
+                await self._result(s, f'❌ {exc}')
             return
         except (errors.RPCError, TimeoutError, OSError):
-            await self._result(s, '暂时无法读取源频道，请稍后重试。')
+            message = '暂时无法读取源频道，请稍后重试。'
+            if link:
+                await self._file_link_errors(s, message, [(1, link, '请核对源频道权限。')])
+            else:
+                await self._result(s, message)
             return
         s.file_plan = plan
         count = len(plan['items'])
@@ -784,7 +833,7 @@ class AdminPanel:
                 text += '\n一并下载范围外的相册成员：' + '、'.join(map(str, plan['expanded']))
             rows = [[(f'确认下载（{count} 项）', 'files:submit'), ('修改范围', 'files:range')]]
         else:
-            text = f'📥 下载确认\n原帖链接：{plan["link"]}'
+            text = f'📥 下载确认\n原帖链接：{plan["link"]}\n已识别 1 条链接，包含 {plan["groups"]} 组相册。'
             if plan['incomplete']:
                 text += '\n无法确认相册的全部文件。你可以重试，或只下载当前这一项。'
                 rows = [[('只下载此项', 'files:single')]]
@@ -844,7 +893,7 @@ class AdminPanel:
         if record.state == 'done':
             rows.append([('🔄 重新下载…', f'files:restart:{job}')])
         rows.append([('刷新', f'files:job:{job}'), ('⬅️ 返回任务列表', 'files:jobs')])
-        await self._screen(s, self._file_jobs_text(s.owner, records=[record], notice=notice), rows)
+        await self._screen(s, self._file_jobs_text(s.owner, records=[record], notice=notice, detail=True), rows)
         s.stage = f'file-job:{job}'
 
     async def _file_control(self, s, job, action):
@@ -879,7 +928,7 @@ class AdminPanel:
             notice = f'▶️ 下载任务 #{job} 已重新入队，将从第 {record.completed + 1} 项继续。'
         await self._file_job(s, job, notice)
 
-    def _file_jobs_text(self, owner, *, records=None, notice=''):
+    def _file_jobs_text(self, owner, *, records=None, notice='', detail=False):
         def local_time(value):
             if value is None:
                 return '未记录'
@@ -906,7 +955,12 @@ class AdminPanel:
                 lines.append(f'提交时间：{local_time(job.created_at)}')
                 if job.state in ('done', 'failed'):
                     lines.append(f'结束时间：{local_time(job.finished_at)}')
-                if job.plan.get('range'):
+                links = job.plan.get('links')
+                if links:
+                    lines.append(f'来源：{len(links)} 条原帖链接 · {job.plan["channels"]} 个频道 · {job.plan["groups"]} 组相册')
+                    shown = '\n'.join(links) if detail else links[0] + ' 等，打开详情查看'
+                    lines.append(f'原帖链接：{shown}')
+                elif job.plan.get('range'):
                     first, last = job.plan['range']
                     channel = job.plan['channel']
                     lines.append(f'来源：{job.plan["title"]}（{channel}）\n消息 ID：{first}–{last}（含起止）')
@@ -931,7 +985,7 @@ class AdminPanel:
                 if self.bot.file_staging.job(owner, job).state != 'working':
                     await self._file_job(s, job, progress)
                     return True
-                text = self._file_jobs_text(owner, records=[self.bot.file_staging.job(owner, job)])
+                text = self._file_jobs_text(owner, records=[self.bot.file_staging.job(owner, job)], detail=True)
             else:
                 text = self._file_jobs_text(owner) if s.stage == 'file-jobs' else f'📥 下载任务 #{job}\n\n{progress}'
             try:
@@ -1093,7 +1147,7 @@ class AdminPanel:
             return
         if stage == 'file-download':
             s.stage, s.expires = '', 0
-            await self._file_preview(s, link=value)
+            await self._file_links_preview(s, value.split())
             return
         if stage == 'file-range':
             s.stage, s.expires = '', 0
