@@ -12,6 +12,7 @@ import accounts
 from channel_input import numeric_channel, parse_reference
 from file_staging import PREVIEW_PAGE_SIZE, PREVIEW_TYPES
 from forward_records import display_route, post_channel_url, post_url
+from queue_view import download_row, forward_task, unified_queue
 from versions import VERSION
 import web_sessions
 
@@ -48,13 +49,15 @@ class Console:
         self.bot, self.core, self.data = bot, core, data
         self.loop = asyncio.get_running_loop()
 
-    def dispatch(self, op, payload=None):
+    def dispatch(self, op, payload=None, *, owner=None):
         return asyncio.run_coroutine_threadsafe(
-            self.command(op, payload or {}), self.loop
+            self.command(op, payload or {}, owner=owner), self.loop
         ).result(15)
 
-    async def command(self, op, p):
+    async def command(self, op, p, *, owner=None):
         bot, queue = self.bot, self.bot.task_queue
+        if owner is not None:
+            check(bot.admin_panel.allowed(owner), '请重新登录工作台')
         if op == "mappings":
             page = p.get("page", "1")
             check(isinstance(page, str) and re.fullmatch(r"[1-9][0-9]{0,8}", page), "页码必须是正整数")
@@ -93,6 +96,7 @@ class Console:
                 for row in reversed(history)
             ]
             total, reviews = queue.journal.reviews(limit=100)
+            snapshot = queue.snapshot(limit=60)
             return dict(
                 mode="live",
                 version=VERSION,
@@ -105,7 +109,8 @@ class Console:
                         name := bot.channel_names.get(bot.normalize_source_chat_id(cid))
                     )
                 },
-                queue=queue.snapshot(limit=60),
+                queue=snapshot,
+                tasks=unified_queue(bot, owner, snapshot=snapshot, reviews=(total, reviews)),
                 reviews=[
                     dict(id=r["job_id"], link=r["link"],
                          source_label=bot.source_channel_label(r["link"], r.get("source_chat_id")),
@@ -121,6 +126,30 @@ class Console:
                 if bot.is_user_monitor_active()
                 else "仅 Bot / 用户会话未连接",
             )
+        if op in ('queue-task', 'download-control'):
+            identifier = str(p.get('id', ''))
+            valid_id = re.fullmatch(r'[1-9][0-9]{0,18}', identifier) and int(identifier) < 2**63
+            if op == 'queue-task' and p.get('type') == 'forward':
+                check(valid_id, '无效的任务 ID')
+                item = forward_task(bot, int(identifier))
+                check(item, '任务已离开当前队列，请刷新。')
+                return item
+            staging = getattr(bot, 'file_staging', None)
+            check(staging is not None and owner is not None, '文件暂存区未配置或会话已失效')
+            if op == 'queue-task':
+                check(valid_id and p.get('type') == 'download', '无效的下载任务 ID')
+                return download_row(staging.job(owner, int(identifier)), staging.queue_paused(), detail=True)
+            check(not bot._stopping, 'Bot 正在停止')
+            action = p.get('action')
+            if action in ('pause-all', 'resume-all'):
+                staging.set_queue_paused(action == 'pause-all')
+                return {'paused': staging.queue_paused()}
+            check(action in ('pause', 'resume', 'restart') and valid_id, '无效的下载操作')
+            if action == 'restart':
+                check(p.get('confirmed') is True, '请确认重新下载')
+            result = staging.control(owner, int(identifier), action)
+            return {'id': int(identifier) if action == 'pause' else result,
+                    'state': result if action == 'pause' else 'pending'}
         check(queue.running and not bot._stopping, "Bot 队列尚未就绪")
         if op == "channel-pair":
             action = p.get("action")
@@ -287,6 +316,9 @@ class Handler(BaseHTTPRequestHandler):
     def session(self):
         return SESSIONS.csrf(self.token(), self.server.console.bot.admin_panel.allowed)
 
+    def identity(self):
+        return SESSIONS.identity(self.token(), self.server.console.bot.admin_panel.allowed)
+
     def make_cookie(self, token, age=None):
         value = f"{web_sessions.COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Secure"
         return value if age is None else value + f"; Max-Age={age}"
@@ -353,7 +385,12 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {"authenticated": bool(csrf), "csrf": csrf},
             )
-        if (path.startswith("/api/") or path == "/health") and not self.session():
+        identity = None
+        if path in ("/api/state", "/api/queue-task"):
+            identity = self.identity()
+            if not identity:
+                return self.reply(401, {"error": "请先登录工作台"})
+        elif (path.startswith("/api/") or path == "/health") and not self.session():
             return self.reply(401, {"error": "请先登录工作台"})
         if path == "/api/staged-files":
             values = parse_qs(url.query, keep_blank_values=True).get("page", ["1"])
@@ -373,9 +410,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.staged_media(path.removeprefix("/api/staged-media/"), download=url.query == "download=1")
         if path == "/api/state":
             try:
-                return self.reply(200, self.server.console.dispatch("state"))
+                return self.reply(200, self.server.console.dispatch("state", owner=identity[0]))
             except (TimeoutError, sqlite3.Error, OSError):
                 return self.reply(503, {"error": "队列暂不可用"})
+            except ValueError as exc:
+                return self.reply(401, {"error": str(exc)})
+        if path == "/api/queue-task":
+            query = parse_qs(url.query)
+            params = {key: query[key][0] for key in ('type', 'id') if len(query.get(key, ())) == 1}
+            try:
+                return self.reply(200, self.server.console.dispatch("queue-task", params, owner=identity[0]))
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
+            except (TimeoutError, sqlite3.Error, OSError):
+                return self.reply(503, {"error": "任务详情暂不可用"})
         if path == "/api/mappings":
             pages = parse_qs(url.query, keep_blank_values=True).get("page", ["1"])
             if len(pages) != 1:
@@ -428,7 +476,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not token:
                     return self.reply(401, {"error": "登录链接已失效，请回 Bot 获取新链接。"})
                 return self.reply(200, {"csrf": csrf}, cookie=self.make_cookie(token))
-            csrf = self.session()
+            owner = None
+            if self.path == "/api/download-control":
+                identity = self.identity()
+                owner, csrf = identity if identity else (None, None)
+            else:
+                csrf = self.session()
             if csrf is None:
                 return self.reply(401, {"error": "请重新登录工作台"})
             if not hmac.compare_digest(
@@ -448,8 +501,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.server.console.bot.tdl.tdl_path,
                     ),
                 )
-            result = self.server.console.dispatch(self.path[5:], p)
-            self.reply(200, result if self.path in ("/api/preview-channel", "/api/clear-mappings", "/api/channel-pair")
+            result = (self.server.console.dispatch(self.path[5:], p, owner=owner) if owner is not None
+                      else self.server.console.dispatch(self.path[5:], p))
+            self.reply(200, result if self.path in ("/api/preview-channel", "/api/clear-mappings", "/api/channel-pair",
+                                                    "/api/download-control")
                        else {"id": result})
         except (TimeoutError, sqlite3.Error, OSError):
             self.reply(503, {"error": "服务忙或存储不可用，请刷新核对状态"})

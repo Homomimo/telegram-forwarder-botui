@@ -298,6 +298,10 @@ class RelayClient:
     async def get_me(self):
         return self._client.me or await self._client.get_me()
 
+    @property
+    def account_id(self):
+        return getattr(self._client.me, 'id', None)
+
     async def __call__(self, request):
         # The queue owns retry policy. Kurigram treats retries=0 as its default.
         return await self._client.invoke(request, retries=1, sleep_threshold=0, retry_delay=0)

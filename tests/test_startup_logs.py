@@ -5,9 +5,11 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
+from telegram_client import RelayClient
 
 
 class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
@@ -49,9 +51,12 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIn('启动面板发送失败（ValueError）', out)
         self.assertIn('管理员面板成功 1/2', out)
         self.assertNotIn(app.BOT_TOKEN, out)
+        self.assertEqual([call.kwargs for call in self.bot.admin_panel.open.await_args_list],
+                         [{'fresh_home': True}, {'fresh_home': True}])
 
     async def test_stalled_admin_panel_does_not_block_readiness_or_next_admin(self):
-        async def open_panel(uid, send):
+        async def open_panel(uid, send, *, fresh_home):
+            self.assertTrue(fresh_home)
             if uid == 10:
                 await asyncio.Future()
 
@@ -61,6 +66,34 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.admin_panel.open.await_count, 2)
         self.assertIn('管理员面板成功 1/2', '\n'.join(logs.output))
         self.bot.client.run_until_disconnected.assert_awaited_once()
+
+    async def test_network_reconnect_does_not_resend_startup_panel(self):
+        started = asyncio.Event()
+        started.set()
+        transport = SimpleNamespace(_client=SimpleNamespace(
+            is_connected=True, session=SimpleNamespace(is_started=started)))
+        polls = 0
+
+        async def poll_interval(_):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                started.clear()
+                asyncio.get_running_loop().call_soon(started.set)
+            else:
+                transport._client.is_connected = False
+
+        async def wait_for_transport():
+            with patch('telegram_client.asyncio.sleep', side_effect=poll_interval):
+                await RelayClient.run_until_disconnected(transport)
+
+        self.bot.client.run_until_disconnected.side_effect = wait_for_transport
+        self.bot.admin_panel.open = AsyncMock()
+        with patch.object(app, 'ADMIN_IDS', [10]):
+            await self.bot.start()
+        self.assertEqual(polls, 2)
+        self.assertTrue(started.is_set())
+        self.bot.admin_panel.open.assert_awaited_once()
 
     async def test_stalled_notification_cannot_block_user_monitor_fallback(self):
         async def send(uid, text):

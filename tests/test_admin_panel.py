@@ -435,7 +435,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         guide = self.page.raw_text
         self.assertEqual(guide, app.HELP_MESSAGE_ADMIN)
         for cmd in ('/showto', '/forwardto', '/channelname', '/monitor', '/resync',
-                    '/export_range', '/queue', '/tdlstop', '/flog', '/mappings', '/restart'):
+                    '/export_range', '/queue', '/tdlstop', '/flog', '/mappings', '/placeholder', '/restart'):
             self.assertNotIn(cmd, home)
             self.assertIn(cmd, guide)
         await self.click('⬅️ 返回面板')
@@ -445,7 +445,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('⚙️ 系统管理')
         markup = reply_markup(self.page.buttons)
         self.assertFalse(any(isinstance(b.type, types.InlineButtonTypeUrl) for row in markup.rows for b in row.buttons))
-        self.assertEqual(set(self.session.choices.values()), {'ask:restart', 'home'})
+        self.assertEqual(set(self.session.choices.values()), {'ask:restart', 'placeholder-settings', 'home'})
         await self.click('⬅️ 返回面板')
         self.assertEqual(self.page.buttons[0][0].text, label)
         self.assertEqual(self.page.buttons[0][1].text, '📖 使用向导')
@@ -485,8 +485,10 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.bot.admin_panel.file_download_ready(UID, job, '重复回执'))
         await self.click('返回下载暂存')
         await self.click('下载文件任务')
+        self.assertIn(f'下载 #{job} · 原帖下载 · 已完成', self.page.raw_text)
+        await self.click(f'下载 #{job} 详情')
         record = staging.recent(UID)[0]
-        self.assertIn(f'#{job} 下载 · 已完成', self.page.raw_text)
+        self.assertIn(f'下载 #{job} · 已完成', self.page.raw_text)
         self.assertIn(f'原帖链接：{source_link}', self.page.raw_text)
         for label, timestamp in (('提交时间', record.created_at), ('结束时间', record.finished_at)):
             shown = datetime.fromtimestamp(timestamp).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
@@ -504,6 +506,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.bot.file_staging = FileStaging(self.bot, root, root)
         await self.click('📥 下载暂存')
         await self.click('下载文件任务')
+        await self.click('下载 #1 详情')
         self.assertIn(f'原帖链接：{source_link}', self.page.raw_text)
         self.assertIn('提交时间：未记录', self.page.raw_text)
         self.assertIn('结束时间：未记录', self.page.raw_text)
@@ -820,7 +823,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('buttons', user.respond.await_args.kwargs)
         await self.text('/help')
         self.assertEqual(self.page.raw_text, app.HELP_MESSAGE_ADMIN)
-        self.assertIn('TDL 转发账号：手动无引用转发或批量转发前，需要扫码登录', self.page.raw_text)
+        self.assertIn('TDL 账号：下载文件或转发遇到明确禁转时使用', self.page.raw_text)
         self.assertIn('Kurigram 用户会话：想用个人 Telegram 账号监听源频道时', self.page.raw_text)
         await self.click('⬅️ 返回面板')
 
@@ -998,31 +1001,49 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.messages[other].raw_text, app.HELP_MESSAGE_ADMIN)
             cleanup.assert_not_called()
 
-    async def test_restart_reuses_page_and_recovers_interrupted_prompt_cleanup(self):
-        async def restart():
-            await self.bot.stop()
-            with patch.object(app, 'RelayClient', return_value=self.client):
-                self.bot = app.TelegramBot()
-            self.bot.target_chat_id = TARGET
-            self.bot.task_queue.start = AsyncMock()
-            self.addAsyncCleanup(self.bot.stop)
-            await self.bot.start()
-            self.new, self.cb = (self.client.handlers[k] for k in (EventKind.NEW_MESSAGE, EventKind.CALLBACK))
+    async def restart_panel_bot(self):
+        await self.bot.stop()
+        with patch.object(app, 'RelayClient', return_value=self.client):
+            self.bot = app.TelegramBot()
+        self.bot.target_chat_id = TARGET
+        self.bot.task_queue.start = AsyncMock()
+        self.addAsyncCleanup(self.bot.stop)
+        await self.bot.start()
+        self.new, self.cb = (self.client.handlers[k] for k in (EventKind.NEW_MESSAGE, EventKind.CALLBACK))
 
+    async def test_restart_sends_fresh_home_and_recovers_interrupted_prompt_cleanup(self):
         original = self.page.id
         key = self.button('🎯 目标频道')
-        await restart()
-        self.assertEqual(list(self.messages), [original])
-        self.assertTrue((await self.hit(key)).answer.await_args.kwargs['alert'])
+        await self.restart_panel_bot()
+        self.assertGreater(self.page.id, original)
+        self.assertEqual(list(self.messages), [self.page.id])
+        self.assertTrue((await self.hit(key, mid=original)).answer.await_args.kwargs['alert'])
+        previous = self.page.id
         with patch.object(self.client, 'delete_messages', side_effect=ConnectionError('offline')), self.assertLogs('admin_panel', 'WARNING'):
             await self.click('🔄 手动同步')
         prompt = self.session.prompt_id
         controls = self.session.sync_controls_mid
-        self.assertEqual(set(self.messages), {original, controls, prompt})
-        await restart()
+        self.assertEqual(set(self.messages), {previous, controls, prompt})
+        await self.restart_panel_bot()
         self.assertEqual(list(self.messages), [self.page.id])
-        self.assertNotIn(self.page.id, (original, controls, prompt))
+        self.assertNotIn(self.page.id, (original, previous, controls, prompt))
         self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
+
+    async def test_restart_preserves_old_message_on_send_failure_then_disables_its_buttons(self):
+        old = self.page
+        self.client.delete_messages.reset_mock()
+        with patch.object(self.client, 'send_message', side_effect=ConnectionError('offline')):
+            with self.assertLogs(app.logger, 'WARNING'):
+                await self.restart_panel_bot()
+        self.assertEqual(list(self.messages), [old.id])
+        self.assertIsNotNone(old.buttons)
+        self.client.delete_messages.assert_not_awaited()
+        with patch.object(self.client, 'delete_messages', side_effect=app.errors.MessageDeleteForbidden(None)):
+            with self.assertLogs('admin_panel', 'WARNING'):
+                await self.restart_panel_bot()
+        self.assertGreater(self.page.id, old.id)
+        self.assertIsNone(old.buttons)
+        self.assertEqual(old.raw_text, '此面板已关闭，请使用最新的管理面板。')
 
     async def test_button_owner_generation_and_message_binding(self):
         key = self.button('🎯 目标频道')
@@ -1298,7 +1319,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await q.add_task(None, f'https://t.me/c/{SOURCE}/9', None, UID, target_chat_id=TARGET)
         await self.text('/start'); await self.click('📋 任务队列')
         self.assertIn('排队中', self.page.raw_text)
-        self.assertIn(f'#{task.job_id} clone', self.page.raw_text)
+        self.assertIn(f'转发 #{task.job_id} · 手动转发 · 待核对', self.page.raw_text)
         await self.click('✅ 清空待核对…')
         old = self.button('确认执行')
         self.session.expires = 1
@@ -1311,6 +1332,94 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('已移除 1 项待核对记录', self.page.raw_text)
         self.assertEqual(q.journal.reviews()[0], 0)
         self.assertEqual(q.queue.qsize(), 1)
+
+    async def test_unified_queue_filters_and_review_details_keep_download_ids_separate(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/42'
+        download_id = staging.enqueue_download(UID, link)
+        hidden = staging.enqueue_download(90, f'https://t.me/c/{SOURCE}/99')
+        staging.control(UID, download_id, 'pause')
+        q = self.bot.task_queue
+        await q.add_task(None, link, None, UID, target_chat_id=TARGET)
+        task = q.queue.get_nowait()
+        q.queue.task_done()
+        q.journal.save(task, 'review')
+        self.assertEqual(task.job_id, download_id)
+        self.bot.forward_log.get_recent.return_value = [
+            {'job_id': task.job_id, 'to': TARGET, 'members': [[42, 612], [43, 613], [44, 0]], 'album': True},
+        ]
+        await self.text('/queue')
+        self.assertIn('任务队列 · 全部', self.page.raw_text)
+        self.assertIn(f'下载 #{download_id}', self.page.raw_text)
+        self.assertIn(f'转发 #{task.job_id}', self.page.raw_text)
+        self.assertNotIn(f'下载 #{hidden}', self.page.raw_text)
+        await self.click('下载')
+        self.assertNotIn('手动转发', self.page.raw_text)
+        await self.click(f'下载 #{download_id} 详情')
+        self.assertIn('已暂停', self.page.raw_text)
+        await self.click('查看原帖链接')
+        self.assertIn(link, self.page.raw_text)
+        await self.click('⬅️ 返回队列')
+        self.assertIn('任务队列 · 下载', self.page.raw_text)
+        await self.click('待核对')
+        self.assertNotIn(f'下载 #{download_id}', self.page.raw_text)
+        await self.click(f'转发 #{task.job_id} 详情')
+        self.assertIn('已确认送达 2/3 条', self.page.raw_text)
+        await self.click('标记已核对…')
+        await self.click('确认执行')
+        self.assertEqual(q.journal.reviews()[0], 0)
+        self.assertEqual(staging.job(UID, download_id).state, 'paused')
+
+    async def test_resync_opens_review_and_confirms_in_place_repair(self):
+        link = f'https://t.me/c/{SOURCE}/42'
+        self.bot.forward_log.get_recent.return_value = []
+        self.client.get_me = AsyncMock(return_value=NS(id=31337))
+        await self.text(f'/placeholder {TARGET} on')
+        self.assertTrue(self.bot.review_placeholders.enabled(TARGET))
+        q = self.bot.task_queue
+        await q.add_task(None, link, None, UID, target_chat_id=TARGET, mode='monitor_copy',
+                         source_chat_id=SOURCE, message_ids=[42])
+        task = q.queue.get_nowait()
+        q.queue.task_done()
+        q.journal.save(task, 'review')
+        marker = NS(id=581, raw_text='', media=None, entities=[], grouped_id=None, out=True)
+        source = NS(id=42, raw_text='源帖正文', media=None, entities=[], grouped_id=None)
+
+        def read(peer, *, ids):
+            return [source] if peer.channel_id == SOURCE else marker
+
+        def send_marker(request):
+            marker.raw_text = request.message
+            return NS(updates=[types.UpdateMessageID(id=marker.id, random_id=request.random_id)])
+
+        def edit(chat, mid, body, **kwargs):
+            if isinstance(chat, types.InputPeerChannel):
+                self.assertEqual((chat.channel_id, mid), (TARGET, marker.id))
+                marker.raw_text = body
+                return marker
+            return self.edit(chat, mid, body, **kwargs)
+
+        self.client.get_messages.side_effect = read
+        self.client.forward.side_effect = send_marker
+        self.client.edit_message.side_effect = edit
+        await self.text('/queue')
+        await self.click('待核对')
+        await self.click(f'转发 #{task.job_id} 详情')
+        await self.click('确认缺失…')
+        await self.click('⬅️ 取消并返回')
+        self.client.forward.assert_not_awaited()
+        await self.text(f'/resync {link}')
+        await self.click('确认缺失…')
+        await self.click('确认创建占位帖')
+        self.assertIn('待核对转发任务', marker.raw_text)
+        await self.text(f'/resync {link}')
+        await self.click('补齐占位帖…')
+        await self.click('确认补齐')
+        self.assertIn('正式映射已保存', self.page.raw_text)
+        self.assertEqual(marker.raw_text, source.raw_text)
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 42, TARGET), marker.id)
+        self.assertIsNone(q.journal.review(task.job_id))
 
     async def test_input_is_not_a_command_and_cancel_never_submits(self):
         self.bot._restart = AsyncMock()

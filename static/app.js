@@ -88,7 +88,7 @@ function accountCards() {
         i ? "kurigramLogin" : "tdlLogin",
         saved ? "重新扫码登录" : "扫码登录",
       );
-      return `<div class="authcard"><div class="cardhead"><span class="authmark">${i ? "KG" : "TD"}</span>${tag(saved ? "on" : "off", saved ? "会话已保存" : "未配置")}</div><h3>${i ? "Kurigram 用户会话" : "TDL 转发账号"}</h3><p class="hint">${i ? "保存用户会话后自动连接，仅监听已启用的源频道。无用户会话时仍可用 Bot 监听；遇到禁转需要已授权的 TDL。" : "手动转发必需 · 容器已内置 TDL，无需在宿主机安装或执行登录命令。"}</p>${i ? `<p class="note">监听状态：${esc(s.listener_status)}</p>` : ""}${saved ? "<small>会话已保存不代表授权有效；失效后可重新扫码。</small>" : ""}<div class="card-actions">${action}</div></div>`;
+      return `<div class="authcard"><div class="cardhead"><span class="authmark">${i ? "KG" : "TD"}</span>${tag(saved ? "on" : "off", saved ? "会话已保存" : "未配置")}</div><h3>${i ? "Kurigram 用户会话" : "TDL 转发账号"}</h3><p class="hint">${i ? "可用于频道监听、转发和编辑。Bot 具备相应频道权限时，可直接使用 Bot 会话。" : "用于文件下载、禁转回退和编辑由 TDL Clone 发布的目标帖。容器已内置 TDL。"}</p>${i ? `<p class="note">监听状态：${esc(s.listener_status)}</p>` : ""}${saved ? "<small>会话已保存不代表授权有效；失效后可重新扫码。</small>" : ""}<div class="card-actions">${action}</div></div>`;
     })
     .join("")}</div></section>`;
 }
@@ -105,6 +105,9 @@ let staged = null,
   stagedError = "",
   stagedRequest = 0;
 let stagedLayout = "grid";
+let queueFilter = "all", queuePage = 1, queueDetailRequest = 0;
+const queueFilters = { all: "全部", forward: "转发", download: "下载", review: "待核对" };
+const queuePageSize = 20;
 try {
   if (localStorage.getItem("relay-staged-layout") === "list") stagedLayout = "list";
 } catch {}
@@ -135,6 +138,89 @@ const btn = (a, t, style = "", id = "") =>
 const head = (t, extra = "") =>
   `<div class="cardhead"><h2>${t}</h2>${extra}</div>`;
 const tag = (k, t) => `<span class="tag ${k}">${esc(t)}</span>`;
+const queueState = {
+  active: "on", waiting: "off", paused: "off", review: "review", done: "done", failed: "failed",
+};
+const queueName = (job) => queueFilters[job.type] + (job.id == null ? "" : " #" + job.id);
+
+function renderQueue(view, table) {
+  const { counts } = view;
+  const tasks = view.items.filter((item) => queueFilter === "all" ||
+    (queueFilter === "review" ? item.bucket === "review" : item.type === queueFilter));
+  const totalPages = Math.max(1, Math.ceil(tasks.length / queuePageSize));
+  queuePage = Math.min(Math.max(1, queuePage), totalPages);
+  const visible = tasks.slice((queuePage - 1) * queuePageSize, queuePage * queuePageSize);
+  const rows = visible.map((item) => {
+    const source = item.source || item.link || "—";
+    const detail = item.id == null ? "" : btn("queueDetail", "详情", "", item.type + ":" + item.id);
+    const review = item.bucket === "review" ? btn("resolve", "标记已核对…", "", item.id) : "";
+    return `<tr><td>${esc(queueName(item))}<small class="cellSub">${esc(item.label)}</small></td><td>${tag(queueState[item.bucket] || "off", item.status)}${item.progress ? '<small class="cellSub">' + esc(item.progress) + "</small>" : ""}</td><td>${esc(source)}</td><td>${esc(item.target || "—")}</td><td><div class="actions">${detail}${review}</div></td></tr>`;
+  });
+  const tabs = Object.entries(queueFilters).map(([key, label]) =>
+    `<button type="button" class="btn ${queueFilter === key ? "primary" : ""}" aria-pressed="${queueFilter === key}" data-act="queueFilter" data-id="${key}">${label}</button>`,
+  ).join("");
+  const downloadControls = view.downloads_configured && (queueFilter === "all" || queueFilter === "download");
+  const pause = downloadControls ? (view.download_paused
+    ? btn("queueDownloadAll", "恢复全部下载", "", "resume-all")
+    : btn("queueDownloadAll", "暂停全部下载", "", "pause-all")) : "";
+  const indicators = [];
+  if (view.forward_stopping && (queueFilter === "all" || queueFilter === "forward")) indicators.push("转发队列正在停止。");
+  if (view.download_paused && downloadControls) indicators.push("下载队列当前暂停。");
+  if (view.held_edits && (queueFilter === "all" || queueFilter === "forward")) indicators.push(`待映射编辑 ${view.held_edits} 项。`);
+  if (view.followups && (queueFilter === "all" || queueFilter === "forward")) indicators.push(`已合并后续编辑 ${view.followups} 项。`);
+  const pager = totalPages > 1 ? `<div class="actions">${queuePage > 1 ? btn("queuePage", "上一页", "", queuePage - 1) : ""}<span>第 ${queuePage}/${totalPages} 页</span>${queuePage < totalPages ? btn("queuePage", "下一页", "", queuePage + 1) : ""}</div>` : "";
+  const empty = queueFilter === "download" && !view.downloads_configured ? "文件暂存区尚未配置。" : "当前筛选下队列为空。";
+  const summary = `执行中 ${counts.active} 项 · 排队 ${counts.waiting} 项 · 已暂停 ${counts.paused} 项 · 待核对 ${counts.review} 项`;
+  return `<div class="actions" role="group" aria-label="任务筛选">${tabs}</div><p class="hint">${queueFilter === "all" ? "" : "队列总计 · "}${summary}</p>${indicators.length ? '<p class="note">' + indicators.map(esc).join(" ") + "</p>" : ""}${table(["任务", "状态", "来源", "目标", "操作"], rows, empty)}${pager}<div class="actions">${btn("queueRefresh", "刷新")}${pause}</div>`;
+}
+
+function telegramTaskLink(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.host === "t.me" && !url.username && !url.password ? url.href : "";
+  } catch { return ""; }
+}
+
+async function queueDetail(key) {
+  const [type, id] = key.split(":");
+  const epoch = authEpoch, request = ++queueDetailRequest;
+  try {
+    const response = await fetch("/api/queue-task?" + new URLSearchParams({ type, id }), { cache: "no-store" });
+    if (epoch !== authEpoch || request !== queueDetailRequest || page !== "jobs") return;
+    if (response.status === 401) return loginScreen("会话已过期，请重新登录");
+    const item = await response.json();
+    if (epoch !== authEpoch || request !== queueDetailRequest || page !== "jobs") return;
+    if (!response.ok) throw Error(item.error || "任务详情暂不可用");
+    let content = pair("类型", item.label) + pair("来源", item.source || "—");
+    if (type === "forward") {
+      content += pair("目标", item.target, telegramTaskLink(item.target_url));
+      if (item.link) content += pair("原帖链接", item.link, telegramTaskLink(item.link));
+      if (item.bucket === "review") {
+        if (item.confirmed != null) content += pair("已确认送达", `${item.confirmed}/${item.count} 条`);
+        if (item.target_url) content += pair("核对位置", "打开目标频道", telegramTaskLink(item.target_url));
+        content += "<p>请到目标频道核对投递结果。</p>";
+        content += (item.target_posts || []).map((url) => pair("已确认目标帖", url, telegramTaskLink(url))).join("");
+        content += btn("resolve", "标记已核对…", "", id);
+      } else if (item.status === "等待相册补齐") {
+        content += `<p>核对相册后可在 Bot 使用 /queue album ${esc(id)} &lt;实际项数&gt;。</p>`;
+      }
+    } else {
+      if (item.created_at) content += pair("提交时间", new Date(item.created_at * 1000).toLocaleString());
+      if (item.finished_at) content += pair("结束时间", new Date(item.finished_at * 1000).toLocaleString());
+      content += (item.links || []).map((url) => pair("原帖链接", url, telegramTaskLink(url))).join("");
+      if (item.result && item.result !== item.progress) content += `<p>${esc(item.result)}</p>`;
+      const controls = [];
+      if (["pending", "working"].includes(item.state)) controls.push(btn("queueDownload", "暂停下载", "", "pause:" + id));
+      if (["paused", "failed"].includes(item.state)) controls.push(btn("queueDownload", "恢复下载", "", "resume:" + id));
+      if (["paused", "failed", "done"].includes(item.state)) controls.push(btn("queueDownload", "重新下载…", "", "restart:" + id));
+      if (controls.length) content += `<div class="actions">${controls.join("")}</div>`;
+    }
+    if (item.progress) content += pair("进度", item.progress);
+    modal(queueName(item) + " · " + item.status, content, null, null);
+  } catch (error) {
+    if (epoch === authEpoch && request === queueDetailRequest) notify(error.message || "任务详情暂不可用");
+  }
+}
 function draw() {
   if (!s) return;
   $("#version").textContent = s.version;
@@ -146,24 +232,10 @@ function draw() {
         `<button type="button" class="navitem ${k === page ? "active" : ""}" ${k === page ? 'aria-current="page"' : ""} data-act="${k}">${ico(k)}${t}</button>`,
     )
     .join("");
-  const { queue: q, config, history } = s;
+  const { tasks, config, history } = s;
   const card = (title, body, extra = "") =>
     `<section class="card">${head(title, extra)}${body}</section>`;
-  const queueRows = [];
   const sourceCell = (label, link) => `${esc(label)}<small class="cellSub">${esc(link)}</small>`;
-  function taskRow(status, job) {
-    return `<tr><td>#${esc(job.job_id)}</td><td>${esc(status)}</td><td>${sourceCell(job.source_label, job.link)}</td><td>${esc(job.target_label)}</td></tr>`;
-  }
-  if (q.current_task) queueRows.push(taskRow("执行中", q.current_task));
-  for (const [key, label] of [
-    ["queued", "等待执行"],
-    ["retry", "定时重试"],
-    ["albums", "收集相册"],
-    ["peer", "等待频道"],
-    ["store", "等待数据库"],
-  ]) {
-    for (const job of q[key]) queueRows.push(taskRow(label, job));
-  }
   function table(names, rows, empty) {
     return rows.length
       ? `<div class="tablebox"><table><thead><tr>${names.map((n) => `<th>${n}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`
@@ -178,21 +250,13 @@ function draw() {
       ),
       "尚无转发记录。",
     );
-  const review = table(
-    ["任务", "源频道", "目标频道", ""],
-    s.reviews.map(
-      (r) =>
-        `<tr><td>#${esc(r.id)}</td><td>${sourceCell(r.source_label, r.link)}</td><td>${esc(r.target_label)}</td><td>${btn("resolve", "标为已核对", "", r.id)}</td></tr>`,
-    ),
-    "没有待核对的任务。",
-  );
   let body = "";
   if (page === "home") {
     const metrics = [
       ["settings", "默认目标频道", channelLabel(config.target)],
-      ["jobs", "排队任务", q.counts.queued],
-      ["jobs", "待人工核对", s.review_total],
-      ["jobs", "当前任务", q.current_task ? "#" + q.current_task.job_id : "空闲"],
+      ["jobs", "排队任务", tasks.counts.waiting],
+      ["jobs", "待人工核对", tasks.counts.review],
+      ["jobs", "执行中任务", tasks.counts.active],
     ];
     body += `<div class="metrics">${metrics.map(([route, label, value]) =>
       `<a class="metric" href="#${route}"><span class="metric-label">${label}<span class="metric-icon">${ico(route)}</span></span><strong>${esc(value)}</strong></a>`).join("")}</div>`;
@@ -200,11 +264,7 @@ function draw() {
     const channels = card("频道配置", pair("监听源", s.sources.length) + pair("自动复制", s.pairing?.strict ? "严格一对一" : "默认目标频道"), btn("pairs", "频道配对"));
     body += `<div class="dashboard-columns">${recent}${channels}</div>`;
   } else if (page === "jobs") {
-    body +=
-      card(
-        "活动任务",
-        table(["任务", "状态", "源频道", "目标频道"], queueRows, "当前队列为空。"),
-      ) + card(`待人工核对（${s.review_total}）`, review);
+    body += card(`任务队列 · ${queueFilters[queueFilter]}`, renderQueue(tasks, table));
   } else if (page === "history") {
     body += card("最近 100 条转发记录", records(history));
   } else if (page === "mappings") {
@@ -671,6 +731,32 @@ function confirmPair(id, action) {
     `确认${label}`, () => savePair(action, revision, { source: id }));
 }
 const handlers = {
+  queueFilter: (filter) => {
+    if (!Object.hasOwn(queueFilters, filter)) return;
+    queueFilter = filter;
+    queuePage = 1;
+    draw();
+  },
+  queuePage: (number) => { queuePage = Number(number); draw(); },
+  queueRefresh: () => refresh(true),
+  queueDetail,
+  queueDownloadAll: (action) => {
+    act("download-control", { action }).then(() => notify(action === "pause-all" ? "下载队列已暂停" : "下载队列已恢复"))
+      .catch((error) => notify(error.message));
+  },
+  queueDownload: (key) => {
+    const [action, id] = key.split(":");
+    if (action === "restart") {
+      const finished = s.tasks.items.find((item) => item.type === "download" && String(item.id) === id)?.state === "done";
+      return modal(
+        "重新下载 #" + id,
+        finished ? "<p>将创建新的下载任务，已暂存的文件会保留。</p>" : "<p>将清除这个未完成任务的进度，从第 1 项开始下载。</p>",
+        "确认重新下载", () => act("download-control", { action, id, confirmed: true }),
+      );
+    }
+    act("download-control", { action, id }).then(() => queueDetail("download:" + id))
+      .catch((error) => notify(error.message));
+  },
   stagedLayout: setStagedLayout,
   stagedPage: loadStaged,
   previewMedia: (id) => {

@@ -17,7 +17,6 @@ from pyrogram.raw import types
 
 from telegram_client import FLOOD_WAIT
 
-import accounts
 from channel_input import parse_reference
 from monitor_clone import expected_size, media_key
 
@@ -188,6 +187,14 @@ class FileStaging:
     def recent(self, owner):
         return self._jobs('WHERE owner=? ORDER BY id DESC LIMIT 5', (owner,))
 
+    def queue_jobs(self, owner, limit):
+        return self._jobs(
+            "WHERE owner=? AND kind='download' ORDER BY "
+            "CASE state WHEN 'working' THEN 0 WHEN 'pausing' THEN 0 WHEN 'pending' THEN 1 "
+            "WHEN 'paused' THEN 2 ELSE 3 END, CASE WHEN state='pending' THEN id ELSE -id END LIMIT ?",
+            (owner, limit),
+        )
+
     def job(self, owner, job):
         rows = self._jobs("WHERE owner=? AND id=? AND kind='download'", (owner, job))
         if not rows:
@@ -225,10 +232,12 @@ class FileStaging:
             self.active.cancel()
         self.wake.set()
 
-    def queue_counts(self):
+    def queue_counts(self, owner=None):
+        scope, parameters = ('', ()) if owner is None else (' AND owner=?', (owner,))
         with closing(self.connect()) as db:
             return dict(db.execute("SELECT state,count(*) FROM jobs WHERE kind='download' "
-                                   "AND state IN ('pending','working','pausing','paused') GROUP BY state"))
+                                   "AND state IN ('pending','working','pausing','paused')" + scope +
+                                   ' GROUP BY state', parameters))
 
     def control(self, owner, job, action):
         row = self.job(owner, job)
@@ -525,10 +534,7 @@ class FileStaging:
         count = len(payload['items'])
         status = f'已完成 {index}/{count} 项 · 当前第 {index + 1} 项\n{name}'
         self.progress[job] = status + '\n正在等待 TDL 下载…'
-        while not accounts.runtime_lock.acquire(False):
-            await asyncio.sleep(0.05)
         downloaded = 0
-        self.progress[job] = status + '\n正在下载…'
 
         def on_progress(record):
             nonlocal downloaded
@@ -543,11 +549,11 @@ class FileStaging:
                 self.progress[job] = f'{status}\n已下载 {size_label(downloaded)}'
 
         try:
-            await self.bot.tdl.download_media(source, str(temporary), on_progress=on_progress)
+            async with self.bot.tdl_queue.slot():
+                self.progress[job] = status + '\n正在下载…'
+                await self.bot.tdl.download_media(source, str(temporary), on_progress=on_progress)
         except ValueError:
             raise ValueError('TDL 无法下载媒体。请核对 TDL 登录、源频道访问权限和暂存空间。') from None
-        finally:
-            accounts.runtime_lock.release()
         info = temporary.lstat()
         if not stat.S_ISREG(info.st_mode) or not info.st_size or (total and info.st_size != total):
             raise ValueError('下载文件不完整。')

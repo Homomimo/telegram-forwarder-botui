@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import segno
@@ -18,6 +19,22 @@ from pyrogram.qrlogin import QRLogin
 
 # A running send must finish before credentials change or its client disconnects.
 runtime_lock = threading.Lock()
+
+
+class TDLQueue:
+    """Order TDL steps on the Bot loop and exclude a concurrent QR session commit."""
+    def __init__(self):
+        self.waiters = asyncio.Lock()
+
+    @asynccontextmanager
+    async def slot(self):
+        async with self.waiters:
+            while not runtime_lock.acquire(False):
+                await asyncio.sleep(0.05)
+            try:
+                yield
+            finally:
+                runtime_lock.release()
 
 
 def tdl_home(data):

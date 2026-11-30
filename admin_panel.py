@@ -18,6 +18,8 @@ from telegram_client import Button
 from channel_input import parse_reference
 from file_staging import MAX_DOWNLOAD_LINKS, MAX_DOWNLOAD_RANGE, PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
 from forward_records import PAGE_SIZE, history_list, history_detail
+from forward_records import post_url
+from queue_view import QUEUE_FILTERS, QUEUE_ICONS, download_row, filtered_tasks, forward_task, queue_excerpt, unified_queue
 import update_bridge
 from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
 from web_sessions import LINK_TTL, SESSIONS
@@ -30,8 +32,6 @@ TTL = 300
 VERSION_CACHE_TTL = 300
 VERSION_RETRY_TTL = 60
 FILE_JOBS_LABEL = '下载文件任务'
-FILE_STATES = {'pending': '等待执行', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
-               'sending': '发送中', 'done': '已完成', 'failed': '失败', 'review': '待核对'}
 DOWNLOAD_RANGE_INPUT = re.compile(r'(.+?)\s+([1-9][0-9]{0,9})\s*[-–]\s*([1-9][0-9]{0,9})')
 DOWNLOAD_USAGE = ('用法：/download · /download <一条或多条原帖链接> · /download <频道名称或 ID> <起始ID-结束ID>'
                   '\n/download range <起始原帖链接> <结束原帖链接>'
@@ -47,7 +47,6 @@ BACK = [('⬅️ 返回面板', 'home')]
 PAGES = {
     'target': ('/showto', [[('✏️ 更换目标', 'input:target')]]),
     'monitor': ('/monitor', [[('🔀 频道配对', 'pairs:1')], [('➕ 添加', 'input:add'), ('➖ 点选移除', 'remove:0')]]),
-    'queue': ('/queue', [[('⏹ 停止任务…', 'ask:stop'), ('✅ 清空待核对…', 'ask:reviewclear')]]),
 }
 QUESTIONS = {
     'sync': '请粘贴源频道原帖链接（如 https://t.me/c/1234567890/42）。机器人会回复是否已入队。',
@@ -62,6 +61,7 @@ QUESTIONS = {
     'file-range': ('请回复「频道名称或频道 ID + 消息 ID 范围」。\n'
                    '例如：素材频道 100-120 或 -1001234567890 100-120。\n'
                    '也可以发送同一频道的起止原帖链接，用空格分隔。'),
+    'review-bind': '请回复目标频道中的帖子链接。若是相册，提供整组中任意一项的链接。',
 }
 CHANNEL_INPUT_TITLES = {
     'target': '🎯 更换目标频道',
@@ -101,6 +101,9 @@ class Session:
     file_range: tuple[int, int] | None = None
     file_selection: set[str] = field(default_factory=set)
     file_cleanup: frozenset[str] = frozenset()
+    queue_return: str = 'queue:download:1'
+    queue_visible: tuple = ()
+    review_job: int | None = None
 
     @property
     def prompt_id(self):
@@ -155,13 +158,25 @@ class AdminPanel:
         first_row = [('🌐 打开 WebUI', 'webui'), *HOME[0]]
         return self.home + hint + guide_hint, [first_row, *HOME[1:]]
 
-    async def open(self, uid, send, *, guide=False, history=None, mappings=None, fresh_home=False):
+    async def open(self, uid, send, *, guide=False, history=None, mappings=None, queue=False, review=None,
+                   placeholders=False, fresh_home=False):
         if not self.allowed(uid):
             return
         async with self._lock(uid):
             if not self.allowed(uid):
                 return
             session = Session(uid)
+            if review is not None:
+                session.queue_return = 'queue:review:1'
+                await self._forward_job(session, review)
+                return
+            if placeholders:
+                await self._placeholder_settings(session)
+                return
+            if queue:
+                session.mid = self.journal.reusable_panel(self.bot_id, uid)
+                await self._queue_panel(session, 'all', 1, send=send)
+                return
             if mappings is not None:
                 text, rows = await self.mappings_view(mappings)
                 if not self.allowed(uid):
@@ -448,6 +463,30 @@ class AdminPanel:
             await self._system_view(s)
         elif action.startswith('update:'):
             await self._confirm_update(s, action.partition(':')[2])
+        elif action == 'placeholder-settings':
+            await self._placeholder_settings(s)
+        elif action.startswith('placeholder-toggle:'):
+            target = int(action.partition(':')[2])
+            enabled = not self.bot.review_placeholders.enabled(target)
+            await self._confirm(s, ('placeholder-config', str(target), str(int(enabled))),
+                                f'{"启用" if enabled else "关闭"} {self.bot.channel_label(target)} 的转发占位。')
+        elif action == 'queue' or action.startswith('queue:'):
+            _, selected, page = ('queue:all:1' if action == 'queue' else action).split(':')
+            await self._queue_panel(s, selected, int(page))
+        elif action.startswith('queue-job:'):
+            _, selected, page, kind, job = action.split(':')
+            s.queue_return = f'queue:{selected}:{page}'
+            if kind == 'download':
+                await self._file_job(s, int(job))
+            else:
+                await self._forward_job(s, int(job))
+        elif action.startswith('queue-review:'):
+            job = action.partition(':')[2]
+            await self._confirm(s, ('/queue', 'done', job),
+                                f'标记转发 #{job} 已核对。请先检查目标频道。')
+        elif action.startswith('repair:'):
+            _, verb, job = action.split(':')
+            await self._review_action(s, verb, int(job))
         elif action.startswith('files:'):
             await self._files_action(s, action.split(':')[1:])
         elif action == 'history' or action.startswith(('hpage:', 'hdetail:')):
@@ -518,7 +557,19 @@ class AdminPanel:
                     rows.append([(f'⬆️ 更新到 {latest}', f'update:{latest}')])
         elif self._update_available(latest):
             text += '\n\n宿主机更新服务未配置。'
-        await self._screen(s, text, [*rows, [('🔄 重启机器人…', 'ask:restart')], BACK])
+        await self._screen(s, text, [*rows, [('转发占位设置', 'placeholder-settings')],
+                                    [('🔄 重启机器人…', 'ask:restart')], BACK])
+
+    async def _placeholder_settings(self, s):
+        service = self.bot.review_placeholders
+        rows = []
+        for target in self.bot.placeholder_targets():
+            state = '已启用' if service.enabled(target) else '未启用'
+            rows.append([(f'{self.bot.channel_label(target, name_limit=28)} · {state}', f'placeholder-toggle:{target}')])
+        text = '转发占位设置\n\n为目标频道启用后，已确认未送达的自动转发可创建静默占位帖。'
+        if not rows:
+            text += '\n暂无已配置的目标频道。'
+        await self._screen(s, text, [*rows, [('⬅️ 返回系统管理', 'system')], BACK])
 
     @staticmethod
     def _update_available(version):
@@ -653,7 +704,19 @@ class AdminPanel:
         elif action == 'jobs':
             await self._file_jobs(s)
         elif action == 'job':
+            s.queue_return = 'queue:download:1'
             await self._file_job(s, int(args[0]))
+        elif action == 'links':
+            job = int(args[0])
+            try:
+                links = download_row(staging.job(s.owner, job), staging.queue_paused(), detail=True)['links']
+            except ValueError as exc:
+                await self._file_jobs(s, f'❌ {exc}')
+                return
+            await self._screen(s, f'下载 #{job} · 原帖链接\n\n' + ('\n'.join(links) or '暂无原帖链接。'), [
+                [('返回任务详情', f'queue-job:{s.queue_return.split(":", 1)[1]}:download:{job}')],
+                [('⬅️ 返回队列', s.queue_return)],
+            ])
         elif action in ('pause-all', 'resume-all'):
             paused = action == 'pause-all'
             staging.set_queue_paused(paused)
@@ -665,7 +728,10 @@ class AdminPanel:
                     notice += '\n正在暂停当前下载，已完成的文件会保留。'
             else:
                 notice = '▶️ 下载队列已恢复，将按队列顺序继续下载。'
-            await self._file_jobs(s, notice)
+            if args:
+                await self._queue_panel(s, args[0], int(args[1]), notice=notice)
+            else:
+                await self._file_jobs(s, notice)
         elif action in ('pause', 'resume', 'restart', 'restart-yes'):
             await self._file_control(s, int(args[0]), action)
         elif action in ('list', 'toggle'):
@@ -872,16 +938,176 @@ class AdminPanel:
         rows.append([('返回下载暂存', 'files:downloads'), *BACK])
         await self._screen(s, '\n'.join(lines), rows)
 
+    async def _queue_panel(self, s, selected, page, *, notice='', send=None, update_job=None):
+        view = unified_queue(self.bot, s.owner)
+        tasks = filtered_tasks(view, selected)
+        page_size = 5
+        pages = max(1, (len(tasks) + page_size - 1) // page_size)
+        page = min(max(1, page), pages)
+        visible = tasks[(page - 1) * page_size:page * page_size]
+        visible_ids = tuple((item['type'], item['id']) for item in visible)
+        signature = (view['download_paused'], visible_ids)
+        if update_job is not None and ('download', update_job) not in visible_ids:
+            return False
+        counts = view['counts']
+        lines = [f'📋 任务队列 · {QUEUE_FILTERS[selected]}', '',
+                 ('队列总计 · ' if selected != 'all' else '') +
+                 f'执行中 {counts["active"]} 项 · 排队 {counts["waiting"]} 项 · '
+                 f'已暂停 {counts["paused"]} 项 · 待核对 {counts["review"]} 项']
+        if notice:
+            lines.append(notice)
+        if view['forward_stopping'] and selected in ('all', 'forward'):
+            lines.append('转发队列正在停止。')
+        if view['downloads_configured'] and view['download_paused'] and selected in ('all', 'download'):
+            lines.append('⏸ 下载队列当前暂停。')
+        if view['held_edits'] and selected in ('all', 'forward'):
+            lines.append(f'待映射编辑 {view["held_edits"]} 项。')
+        if view['followups'] and selected in ('all', 'forward'):
+            lines.append(f'已合并后续编辑 {view["followups"]} 项。')
+        rows = [[(label, f'queue:{key}:1') for key, label in QUEUE_FILTERS.items()]]
+        for task in visible:
+            label = f'{QUEUE_FILTERS[task["type"]]} #{task["id"]}' if task['id'] is not None else QUEUE_FILTERS[task['type']]
+            lines.append(f'\n{QUEUE_ICONS.get(task["bucket"], "•")} {label} · {task["label"]} · {task["status"]}')
+            source = task['source'] or task['link'] or ''
+            if task.get('target'):
+                source = f'{source} → {task["target"]}'
+            if source:
+                lines.append(queue_excerpt(source, 180))
+            if task['type'] == 'download' and task.get('link') and task['link'] != source:
+                lines.append(f'原帖链接：{task["link"]}')
+            if task['progress']:
+                lines.append(queue_excerpt(task['progress'], 180))
+            if task['id'] is not None:
+                rows.append([(label + ' 详情', f'queue-job:{selected}:{page}:{task["type"]}:{task["id"]}')])
+        if not visible:
+            lines.append('文件暂存区尚未配置。' if selected == 'download' and not view['downloads_configured']
+                         else '当前筛选下队列为空。')
+        nav = []
+        if page > 1:
+            nav.append(('上一页', f'queue:{selected}:{page - 1}'))
+        if page < pages:
+            nav.append(('下一页', f'queue:{selected}:{page + 1}'))
+        if nav:
+            rows.append(nav)
+        if pages > 1:
+            lines.append(f'\n第 {page}/{pages} 页')
+        if selected == 'review' and counts['review'] > len(tasks):
+            lines.append('更早记录可用 /queue <任务ID> 查看。')
+        actions = []
+        if selected in ('all', 'forward'):
+            actions.append(('⏹ 停止任务…', 'ask:stop'))
+        if selected in ('all', 'forward', 'review'):
+            actions.append(('✅ 清空待核对…', 'ask:reviewclear'))
+        if actions:
+            rows.append(actions)
+        if selected in ('all', 'download') and view['downloads_configured']:
+            action = ('▶️ 恢复全部下载', 'resume-all') if view['download_paused'] else ('⏸ 暂停全部下载', 'pause-all')
+            rows.append([(action[0], f'files:{action[1]}:{selected}:{page}')])
+        bottom = [('刷新' if selected == 'download' else '🔄 刷新', f'queue:{selected}:{page}')]
+        if selected == 'download':
+            bottom.append(('返回下载暂存', 'files:downloads'))
+        rows.append([*bottom, *BACK])
+        text = '\n'.join(lines)
+        if update_job is not None and signature == s.queue_visible:
+            try:
+                await self.bot.client.edit_message(s.owner, s.mid, self._fit(text), parse_mode=None, link_preview=False)
+            except errors.MessageNotModified:
+                pass
+        else:
+            await self._screen(s, text, rows, send=send)
+        s.queue_visible = signature
+        s.stage = f'queue:{selected}:{page}'
+        return True
+
+    async def _forward_job(self, s, job, *, replace_panel=False):
+        task = forward_task(self.bot, job)
+        back = [('⬅️ 返回队列', s.queue_return)]
+        if not task:
+            await self._screen(s, '任务已离开当前队列，请返回刷新。', [back], replace=replace_panel)
+            return
+        lines = [f'{QUEUE_ICONS[task["bucket"]]} 转发 #{job} · {task["status"]}', '',
+                 f'类型：{task["label"]}', f'来源：{task["source"]}', f'目标：{task["target"]}',
+                 f'原帖链接：{task["link"]}']
+        controls = []
+        if task['bucket'] == 'review':
+            review = self.journal.review(job)
+            marker = (self.bot.review_placeholders.get(job)
+                      if review and review['mode'] == 'monitor_copy' else None)
+            if marker and marker.get('confirmed'):
+                confirmed = marker['confirmed']
+                task['confirmed'] = len(confirmed)
+                task['count'] = len(marker['members'])
+                task['target_posts'] = [post_url(marker['target'], mid) for mid in confirmed.values()]
+            if task['count'] is not None:
+                lines.append(f'已确认送达 {task["confirmed"]}/{task["count"]} 条。')
+            lines.append('请到目标频道核对投递结果。')
+            if task['target_url']:
+                controls.append(Button.url('打开目标频道', task['target_url']))
+            if task['target_posts']:
+                controls.append(Button.url('打开已确认目标帖', task['target_posts'][0]))
+            if review and review['mode'] == 'monitor_copy':
+                if marker and marker['mid']:
+                    lines.append(f'占位帖：消息 #{marker["mid"]}')
+                    controls.append(Button.url('打开占位帖', post_url(marker['target'], marker['mid'])))
+                if marker and marker['phase'] in ('ready', 'editing', 'link_pending'):
+                    label = {'ready': '补齐占位帖…', 'editing': '核对原地编辑…',
+                             'link_pending': '更新占位帖链接…'}[marker['phase']]
+                    controls.append((label, f'repair:apply:{job}'))
+                    if marker['phase'] == 'ready':
+                        controls.append(('绑定已有目标帖…', f'repair:bind:{job}'))
+                    elif marker['phase'] == 'link_pending':
+                        lines.append('正式映射已保存，只需更新占位帖链接。')
+                elif marker and marker['phase'] == 'creating':
+                    lines.append('占位帖发送结果待核对。请在目标频道核实是否已发出。')
+                    controls.append(('绑定已有占位帖…', f'repair:bind:{job}'))
+                elif not marker or marker['phase'] in ('new', 'publishing', 'binding'):
+                    controls.append(('绑定已有目标帖…', f'repair:bind:{job}'))
+                    if (not marker or marker['phase'] == 'new') and not task['confirmed'] and (
+                            self.bot.review_placeholders.enabled(review['target_chat_id'])):
+                        controls.append(('确认缺失…' if not marker else '重试创建占位帖…', f'repair:missing:{job}'))
+            if not self.journal.review_held(job):
+                controls.append(('标记已核对…', f'queue-review:{job}'))
+        elif task['progress']:
+            lines.append(task['progress'])
+        if task['status'] == '等待相册补齐':
+            lines.append(f'核对相册后，使用 /queue album {job} <实际项数>。')
+        rows = [controls[i:i+2] for i in range(0, len(controls), 2)]
+        await self._screen(s, '\n'.join(lines), [*rows, back], replace=replace_panel)
+
+    async def _review_action(self, s, verb, job):
+        try:
+            task = self.bot.review_copy_task(job)
+        except ValueError as exc:
+            await self._result(s, f'❌ {exc}')
+            return
+        if verb == 'bind':
+            s.review_job = job
+            await self._prompt(s, 'review-bind')
+            return
+        marker = self.bot.review_placeholders.get(job)
+        label = self.bot.channel_label(task.target_chat_id)
+        if verb == 'missing':
+            detail = (f'请先核对「{label}」，确认任务 #{job} 的全部原内容均未送达。'
+                      '\n确认后会发送一条静默占位帖。')
+            ok = '确认创建占位帖'
+        elif marker and marker['phase'] == 'ready' and marker['album']:
+            detail = (f'相册共 {len(marker["members"])} 项。确认后将整组发布到「{label}」，'
+                      f'并在占位帖 #{marker["mid"]} 写回相册链接。')
+            ok = '确认发布整组'
+        elif marker and marker['phase'] == 'ready':
+            detail = f'将原地补齐「{label}」的消息 #{marker["mid"]}。完成后保留原消息 ID。'
+            ok = '确认补齐'
+        elif marker and marker['phase'] in ('editing', 'link_pending'):
+            detail = f'将核对「{label}」中占位帖 #{marker["mid"]} 的状态并保存结果。'
+            ok = '确认核对'
+        else:
+            await self._result(s, '占位状态已变化，请从任务队列重新打开。')
+            return
+        await self._confirm(s, ('review-repair', verb, str(job)), detail,
+                            ok_label=ok, cancel_action=s.queue_return)
+
     async def _file_jobs(self, s, notice=''):
-        staging = self.bot.file_staging
-        records = staging.recent(s.owner)
-        paused = staging.queue_paused()
-        rows = [[(f'#{record.id} 详情', f'files:job:{record.id}')] for record in records if record.kind == 'download']
-        rows.append([('▶️ 恢复全部下载', 'files:resume-all')] if paused else
-                    [('⏸ 暂停全部下载', 'files:pause-all')])
-        rows.extend([[('刷新', 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
-        await self._screen(s, self._file_jobs_text(s.owner, records=records, notice=notice), rows)
-        s.stage = 'file-jobs'
+        await self._queue_panel(s, 'download', 1, notice=notice)
 
     async def _file_job(self, s, job, notice=''):
         try:
@@ -896,8 +1122,11 @@ class AdminPanel:
             rows.append([('▶️ 恢复下载', f'files:resume:{job}'), ('🔄 重新开始…', f'files:restart:{job}')])
         if record.state == 'done':
             rows.append([('🔄 重新下载…', f'files:restart:{job}')])
-        rows.append([('刷新', f'files:job:{job}'), ('⬅️ 返回任务列表', 'files:jobs')])
-        await self._screen(s, self._file_jobs_text(s.owner, records=[record], notice=notice, detail=True), rows)
+        if record.link or record.plan.get('links') or record.plan.get('range'):
+            rows.append([('查看原帖链接', f'files:links:{job}')])
+        rows.append([('刷新', f'queue-job:{s.queue_return.split(":", 1)[1]}:download:{job}'),
+                     ('⬅️ 返回队列', s.queue_return)])
+        await self._screen(s, self._file_job_text(record, notice), rows)
         s.stage = f'file-job:{job}'
 
     async def _file_control(self, s, job, action):
@@ -910,7 +1139,7 @@ class AdminPanel:
                 text = (f'将为任务 #{job} 创建新的下载任务，已暂存的文件会保留。' if record.state == 'done'
                         else f'将从第 1 项重新下载任务 #{job}。确认后会清除本次未完成任务的暂存进度。')
                 await self._screen(s, text, [[('确认重新下载', f'files:restart-yes:{job}'),
-                                             ('⬅️ 取消并返回', f'files:job:{job}')]])
+                                             ('⬅️ 取消并返回', f'queue-job:{s.queue_return.split(":", 1)[1]}:download:{job}')]])
                 self._arm_wait(s)
                 return
             if action == 'restart-yes':
@@ -932,66 +1161,56 @@ class AdminPanel:
             notice = f'▶️ 下载任务 #{job} 已重新入队，将从第 {record.completed + 1} 项继续。'
         await self._file_job(s, job, notice)
 
-    def _file_jobs_text(self, owner, *, records=None, notice='', detail=False):
+    def _file_job_text(self, record, notice=''):
         def local_time(value):
             if value is None:
                 return '未记录'
             return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
 
-        staging = self.bot.file_staging
-        if records is None:
-            records = staging.recent(owner)
-        paused = staging.queue_paused()
-        lines = [FILE_JOBS_LABEL]
+        paused = self.bot.file_staging.queue_paused()
+        task = download_row(record, paused, detail=True)
+        lines = [f'📥 下载 #{record.id} · {task["status"]}', '']
         if notice:
             lines.append(notice)
         if paused:
             lines.append('⏸ 下载队列当前暂停。')
-        for job in records:
-            label = '下载' if job.kind == 'download' else '历史发布'
-            state = FILE_STATES[job.state]
-            if paused and job.state == 'pending':
-                state = '全局暂停，排队等待'
-            elif paused and job.state == 'working':
-                state = '正在暂停'
-            lines.append(f'\n#{job.id} {label} · {state}')
-            if job.kind == 'download':
-                lines.append(f'提交时间：{local_time(job.created_at)}')
-                if job.state in ('done', 'failed'):
-                    lines.append(f'结束时间：{local_time(job.finished_at)}')
-                links = job.plan.get('links')
-                if links:
-                    lines.append(f'来源：{len(links)} 条原帖链接 · {job.plan["channels"]} 个频道 · {job.plan["groups"]} 组相册')
-                    shown = '\n'.join(links) if detail else links[0] + ' 等，打开详情查看'
-                    lines.append(f'原帖链接：{shown}')
-                elif job.plan.get('range'):
-                    first, last = job.plan['range']
-                    channel = job.plan['channel']
-                    lines.append(f'来源：{job.plan["title"]}（{channel}）\n消息 ID：{first}–{last}（含起止）')
-                    lines.append(f'原帖范围：https://t.me/c/{channel}/{first} → https://t.me/c/{channel}/{last}')
-                else:
-                    lines.append(f'原帖链接：{job.link or "未记录"}')
-                if job.plan.get('items') and job.state != 'working':
-                    lines.append(f'已完成 {job.completed}/{len(job.plan["items"])} 项。')
-            if job.result:
-                lines.append(job.result)
-        if not records:
-            lines.append('暂无下载文件任务。')
+        if task['source']:
+            lines.append(f'来源：{task["source"]}')
+        if record.plan.get('range') and task['links']:
+            lines.append('原帖范围：' + ' → '.join(task['links']))
+        elif record.link:
+            lines.append(f'原帖链接：{record.link}')
+        elif not task['links']:
+            lines.append('原帖链接：未记录')
+        lines.append(f'提交时间：{local_time(record.created_at)}')
+        if record.state in ('done', 'failed'):
+            lines.append(f'结束时间：{local_time(record.finished_at)}')
+        if task['progress']:
+            lines.append(f'进度：{task["progress"]}')
+        if record.state == 'paused' and record.completed < task['count']:
+            lines.append(f'恢复后将从第 {record.completed + 1} 项继续。')
+        if record.result and record.result not in (task['progress'], notice):
+            lines.append(record.result)
         return '\n'.join(lines)
 
     async def file_download_progress(self, owner, job, progress):
         async with self._lock(owner):
             s = self.sessions.get(owner)
-            if not self.allowed(owner) or not s or not s.mid or s.stage not in (
-                    'file-jobs', f'file-wait:{job}', f'file-job:{job}'):
+            if not self.allowed(owner) or not s or not s.mid:
+                return False
+            if s.stage.startswith(('queue:all:', 'queue:download:')):
+                _, selected, page = s.stage.split(':')
+                return await self._queue_panel(s, selected, int(page), update_job=job)
+            if s.stage not in (f'file-wait:{job}', f'file-job:{job}'):
                 return False
             if s.stage == f'file-job:{job}':
-                if self.bot.file_staging.job(owner, job).state != 'working':
+                record = self.bot.file_staging.job(owner, job)
+                if record.state != 'working':
                     await self._file_job(s, job, progress)
                     return True
-                text = self._file_jobs_text(owner, records=[self.bot.file_staging.job(owner, job)], detail=True)
+                text = self._file_job_text(record)
             else:
-                text = self._file_jobs_text(owner) if s.stage == 'file-jobs' else f'📥 下载任务 #{job}\n\n{progress}'
+                text = f'📥 下载任务 #{job}\n\n{progress}'
             try:
                 # Omit reply markup so existing callback buttons keep their original tokens.
                 await self.bot.client.edit_message(owner, s.mid, self._fit(text), parse_mode=None, link_preview=False)
@@ -1007,13 +1226,9 @@ class AdminPanel:
             if s.stage == f'file-job:{job}' and s.mid:
                 await self._file_job(s, job, result)
                 return True
-            if s.stage == 'file-jobs' and s.mid:
-                try:
-                    await self.bot.client.edit_message(owner, s.mid, self._fit(self._file_jobs_text(owner)),
-                                                       parse_mode=None, link_preview=False)
-                except errors.MessageNotModified:
-                    pass
-                return True
+            if s.stage.startswith(('queue:all:', 'queue:download:')) and s.mid:
+                _, selected, page = s.stage.split(':')
+                return await self._queue_panel(s, selected, int(page), update_job=job)
             if s.stage != f'file-wait:{job}':
                 return False
             old_choices = s.choices
@@ -1042,7 +1257,10 @@ class AdminPanel:
         if stage == 'sync':
             target = ('目标按源频道配对自动选择。' if self.bot.strict_pairs
                       else f'当前目标：{self.bot.channel_label(s.guard)}')
-            await self._prompt_with_cancel(s, text, f'🔄 手动同步\n\n只更新已映射的目标帖，不另发。输入 5 分钟内有效。\n{target}')
+            await self._prompt_with_cancel(s, text, f'🔄 手动同步\n\n可更新已映射的目标帖，或打开待核对任务。输入 5 分钟内有效。\n{target}')
+            return
+        if stage == 'review-bind':
+            await self._prompt_with_cancel(s, text, '绑定已有目标帖。请先在频道里核对内容。', cancel_action=s.queue_return)
             return
         if stage in ('file-download', 'file-range'):
             await self._prompt_with_cancel(
@@ -1149,6 +1367,20 @@ class AdminPanel:
         if value == '取消':
             await result('已取消。', receipt_kind='command')
             return
+        if stage == 'review-bind':
+            try:
+                task = self.bot.review_copy_task(s.review_job)
+                ref = parse_reference(value)
+                target, _ = await self.bot.resolve_channel(value)
+                if target != task.target_chat_id or ref.post is None:
+                    raise ValueError('请提供本任务目标频道内的帖子链接。')
+            except ValueError as exc:
+                await result(f'❌ {exc}')
+                return
+            await self._confirm(s, ('review-repair', 'bind', str(task.job_id), str(ref.post)),
+                                f'将核对目标消息 #{ref.post} 和源内容，再保存映射或占位记录。',
+                                event=event, ok_label='确认绑定', cancel_action=s.queue_return)
+            return
         if stage == 'file-download':
             s.stage, s.expires = '', 0
             await self._file_links_preview(s, value.split())
@@ -1222,11 +1454,11 @@ class AdminPanel:
         else:
             await result('❌ 输入无效，未执行或投稿。请从面板重新开始。')
 
-    async def _confirm(self, s, cmd, detail, *, event=None):
+    async def _confirm(self, s, cmd, detail, *, event=None, ok_label='确认执行', cancel_action='cancel'):
         s.command, s.guard = cmd, self._snapshot(cmd)
-        cancel_label = '⬅️ 取消并返回' if cmd[0] in ('/export_range', 'update') else '取消'
-        text = f'⚠️ 待确认 · 尚未执行\n\n{detail}\n\n请在 5 分钟内选择「确认执行」或「{cancel_label}」。'
-        rows = [[('确认执行', 'confirm'), (cancel_label, 'cancel')]]
+        cancel_label = '⬅️ 取消并返回' if cmd[0] in ('/export_range', 'update', 'review-repair') else '取消'
+        text = f'⚠️ 待确认 · 尚未执行\n\n{detail}\n\n请在 5 分钟内选择「{ok_label}」或「{cancel_label}」。'
+        rows = [[(ok_label, 'confirm'), (cancel_label, cancel_action)]]
         if event is not None:
             # Put the actionable card next to the input, not above the ForceReply prompt.
             try:
@@ -1270,6 +1502,39 @@ class AdminPanel:
             await result('配置已改变或操作已失效。未执行，请重新开始。')
             return
         s.command, s.expires = (), 0
+        if cmd[0] == 'placeholder-config':
+            target, enabled = map(int, cmd[1:])
+            if target not in self.bot.placeholder_targets():
+                await result('目标频道配置已改变，请重新选择。')
+            else:
+                self.bot.review_placeholders.set_enabled(target, bool(enabled))
+                await self._placeholder_settings(s)
+            return
+        if cmd[0] == 'review-repair':
+            verb, job, *args = cmd[1:]
+            service = self.bot.review_placeholders
+            try:
+                task = self.bot.review_copy_task(int(job))
+                if verb == 'missing':
+                    await service.confirm_missing(task)
+                    await self._forward_job(s, task.job_id)
+                    return
+                if verb == 'bind':
+                    notice = await service.bind(task, int(args[0]))
+                    if self.journal.review(task.job_id):
+                        await self._forward_job(s, task.job_id)
+                        return
+                else:
+                    url = await service.repair(task)
+                    notice = f'转发任务 #{job} 已补齐，正式映射已保存。\n目标帖：{url}'
+            except ValueError as exc:
+                await result(f'⚠️ {exc}')
+            except (errors.RPCError, OSError, TimeoutError, sqlite3.Error):
+                logger.warning('补齐任务 #%s 未完成', job, exc_info=True)
+                await result('⚠️ 暂未确认操作结果，请回到待核对任务查看。')
+            else:
+                await result(f'✅ {notice}')
+            return
         if cmd[0] == 'update':
             version, digest = cmd[1:]
             try:
@@ -1307,4 +1572,11 @@ class AdminPanel:
             return
         if cmd[:2] == ('/monitor', 'add'):
             result = partial(result, receipt_kind='command')
-        await self.bot.run_admin_action(event, list(cmd), result, panel_feedback=True)
+        async def open_review(job):
+            s.queue_return = 'queue:review:1'
+            await self._forward_job(s, job, replace_panel=True)
+
+        if cmd[0] == '/resync':
+            await self.bot.run_admin_action(event, list(cmd), result, panel_feedback=True, review_panel=open_review)
+        else:
+            await self.bot.run_admin_action(event, list(cmd), result, panel_feedback=True)

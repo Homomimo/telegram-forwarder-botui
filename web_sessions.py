@@ -56,13 +56,17 @@ class WebSessions:
             return token, csrf
 
     def csrf(self, token, allowed):
+        identity = self.identity(token, allowed)
+        return identity[1] if identity else None
+
+    def identity(self, token, allowed):
         digest = self.digest(token)
         with self.lock:
             expires, owner, csrf = self.sessions.get(digest, (0, None, None))
             if expires <= self.clock() or owner is None or not allowed(owner):
                 self.sessions.pop(digest, None)
                 return None
-            return csrf
+            return owner, csrf
 
     def revoke(self, token):
         with self.lock:

@@ -1,4 +1,5 @@
 """Regressions unique to the shared frontend and the receipted TDL clone route."""
+import asyncio
 
 import json
 import tempfile
@@ -17,6 +18,7 @@ import bot_fixture as fixtures
 from clone_receipts import Delivered
 from launch import prepare_data
 from relay_delivery import album_batches
+from telegram_client import RelayMessage
 from test_monitor_tdl_fallback import photo
 
 app, SOURCE, TARGET = fixtures.app, fixtures.SOURCE, fixtures.TARGET
@@ -285,6 +287,70 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(post('/api/auth/logout', {}, token=token, csrf=csrf).args[0], 200)
             self.assertEqual(post('/api/login/start', {'kind': 'tdl'}, token=token, csrf=csrf).args[0], 401)
 
+    async def test_web_unified_queue_scopes_downloads_to_the_session_owner(self):
+        from console_http import Console, Handler
+        from file_staging import FileStaging
+        from web_sessions import COOKIE, WebSessions
+
+        bot = self.bot
+        staging = bot.file_staging = FileStaging(bot, bot.console_data, bot.console_data)
+        own = staging.enqueue_download(61, f'https://t.me/c/{SOURCE}/42')
+        other = staging.enqueue_download(72, f'https://t.me/c/{SOURCE}/99')
+        queue = bot.task_queue
+        await queue.add_task(None, f'https://t.me/c/{SOURCE}/42', None, 61, target_chat_id=TARGET)
+        task = queue.queue.get_nowait()
+        queue.queue.task_done()
+        queue.journal.save(task, 'review')
+        self.assertEqual(own, task.job_id)
+        bot.forward_log.get_recent.return_value = []
+        sessions = WebSessions()
+        handler = object.__new__(Handler)
+        handler.allowed = Mock(return_value=True)
+        handler.reply = Mock()
+        handler.server = SimpleNamespace(console=Console(bot, app, bot.console_data))
+
+        def request(path, payload=None, *, session=True):
+            handler.path = path
+            handler.headers = Message()
+            handler.headers['Host'] = '203.0.113.10'
+            if session:
+                handler.headers['Cookie'] = f'{COOKIE}={token}'
+            if payload is None:
+                handler.do_GET()
+            else:
+                body = json.dumps(payload).encode()
+                handler.rfile = BytesIO(body)
+                handler.headers['Content-Type'] = 'application/json'
+                handler.headers['Content-Length'] = str(len(body))
+                handler.headers['X-Relay-Request'] = '1'
+                handler.headers['X-CSRF-Token'] = csrf
+                handler.do_POST()
+            return handler.reply.call_args.args
+
+        with patch('console_http.SESSIONS', sessions), patch.object(app, 'ADMIN_IDS', [61, 72]):
+            token, csrf = sessions.redeem(sessions.issue_link(61), bot.admin_panel.allowed)
+            status, payload = await asyncio.to_thread(request, '/api/state')
+            self.assertEqual(status, 200)
+            rows = payload['tasks']['items']
+            self.assertEqual({(row['type'], row['id']) for row in rows}, {('download', own), ('forward', own)})
+            self.assertEqual(payload['tasks']['counts'], {'active': 0, 'waiting': 1, 'paused': 0, 'review': 1})
+            status, payload = await asyncio.to_thread(request, f'/api/queue-task?type=forward&id={own}')
+            self.assertEqual((status, payload['bucket']), (200, 'review'))
+            status, payload = await asyncio.to_thread(request, f'/api/queue-task?type=download&id={own}')
+            self.assertEqual((status, payload['links']), (200, [f'https://t.me/c/{SOURCE}/42']))
+            status, _ = await asyncio.to_thread(request, f'/api/queue-task?type=download&id={other}&owner=72')
+            self.assertEqual(status, 400)
+            status, _ = await asyncio.to_thread(request, '/api/download-control', {'action': 'pause', 'id': other, 'owner': 72})
+            self.assertEqual(status, 400)
+            status, _ = await asyncio.to_thread(request, '/api/download-control', {'action': 'pause', 'id': own}, session=False)
+            self.assertEqual(status, 401)
+            status, payload = await asyncio.to_thread(request, '/api/download-control', {'action': 'pause', 'id': own})
+            self.assertEqual((status, payload['state']), (200, 'paused'))
+            status, _ = await asyncio.to_thread(request, '/api/download-control', {'action': 'restart', 'id': own})
+            self.assertEqual(status, 400)
+            self.assertEqual(staging.job(72, other).state, 'pending')
+            self.assertEqual(queue.journal.reviews()[0], 1)
+
     async def test_web_mappings_list_only_confirmed_pairs_and_requires_session(self):
         from console_http import Console, Handler
 
@@ -547,10 +613,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(self.bot.client.get_entity.await_count, 1)
 
     def test_range_requires_the_whole_album_and_keeps_distinct_groups(self):
-        rows = [
-            {"id": i, "type": "message", "raw": {"ID": i, "GroupedID": g}}
-            for i, g in [(15, 2), (14, 2), (13, 1), (11, 1), (10, 0)]
-        ]
+        rows = {15: 2, 14: 2, 13: 1, 11: 1, 10: None}
 
         def plan(lo, hi, is_range=True, single=False):
             return album_batches(
@@ -609,11 +672,11 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
 
         with (
             patch.object(app, "time", fake_clock),
-            patch.object(app, "MANUAL_FORWARD_MODE", "tdl"),
             patch.object(queue, "_get_status", AsyncMock(return_value=status)),
-            patch.object(app.relay_delivery, "plan", AsyncMock(return_value=(SOURCE, [[7], [9]]))),
             patch.object(bot.tdl, "_run_command", side_effect=run),
         ):
+            self.prepare_manual_posts({7: None, 9: None})
+            bot.client.forward.side_effect = app.errors.ChatForwardsRestricted(None)
             await queue.add_task(None, f"https://t.me/c/{SOURCE}/7", None, 61, mode="export_range",
                                  source_chat_id=SOURCE, target_chat_id=TARGET, message_ids=[7, 9])
             self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
@@ -623,6 +686,125 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertIn("当前传输：12.0 MB", messages)
         self.assertNotIn("CPU:", messages)
         self.assertNotIn("Memory:", messages)
+
+    def prepare_manual_posts(self, groups):
+        client = self.bot.client
+        client.get_entity.return_value = types.Channel(id=TARGET, title='target',
+                                                      photo=types.ChatPhotoEmpty(), date=0,
+                                                      broadcast=True, creator=True)
+        posts = {mid: RelayMessage(client, types.Message(
+            id=mid, peer_id=types.PeerChannel(channel_id=SOURCE), date=0,
+            message=f'post {mid}', grouped_id=group)) for mid, group in groups.items()}
+        client.get_messages.side_effect = lambda peer, ids: (
+            posts.get(ids) if isinstance(ids, int) else [posts[mid] for mid in ids if mid in posts])
+
+    async def test_manual_kurigram_plans_albums_without_tdl_and_stops_without_native_route(self):
+        bot = self.bot
+        self.prepare_manual_posts({7: 73, 9: 73, 8: None})
+        tdl = AsyncMock(side_effect=AssertionError('must not use the TDL process'))
+        bot.tdl._run_command = tdl
+        for suffix, expected in (('/7', [7, 9]), ('/7?single', [7])):
+            await bot.task_queue.add_task(None, f'https://t.me/c/{SOURCE}{suffix}', None, 61, target_chat_id=TARGET)
+            self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+            self.assertEqual(bot.client.forward.await_args.args[0].id, expected)
+        await bot.task_queue.add_task(None, f'chat_id:{SOURCE}', None, 61, mode='export_range',
+                                     source_chat_id=SOURCE, target_chat_id=TARGET, message_ids=[8, 9])
+        self.assertEqual((await self.process()).status, app.TaskStatus.FAILED)
+        bot.client.get_entity.return_value = None
+        await bot.task_queue.add_task(None, f'https://t.me/c/{SOURCE}/8', None, 61, target_chat_id=TARGET)
+        self.assertEqual((await self.process()).status, app.TaskStatus.FAILED)
+        self.assertEqual(bot.client.forward.await_count, 2)
+        self.prepare_manual_posts({8: None})
+        for failure, status in ((TimeoutError(), app.TaskStatus.UNCONFIRMED),
+                                (app.errors.ChatWriteForbidden(None), app.TaskStatus.FAILED),
+                                (app.errors.FloodWait(1), app.TaskStatus.FAILED),
+                                (None, app.TaskStatus.UNCONFIRMED)):
+            bot.client.forward.side_effect = failure
+            bot.client.forward.return_value = SimpleNamespace(updates=[])
+            await bot.task_queue.add_task(None, f'https://t.me/c/{SOURCE}/8', None, 61, target_chat_id=TARGET)
+            self.assertEqual((await self.process()).status, status)
+        tdl.assert_not_awaited()
+
+    async def test_waiting_clone_yields_native_lane_and_runs_between_download_files(self):
+        from file_staging import FileStaging
+
+        bot, order = self.bot, []
+        queue = bot.task_queue
+        self.enterContext(patch.object(app, 'ADMIN_IDS', [61]))
+        (bot.console_data / 'accounts' / 'tdl-home' / '.tdl').mkdir(parents=True)
+        self.prepare_manual_posts({7: None, 8: None, 9: None})
+        staging = FileStaging(bot, bot.console_data, bot.console_data)
+        download_started, release_file, clone_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        edited, native_manual, native_automatic = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original_rpc = bot.client.forward.side_effect
+
+        async def rpc(request):
+            if request.id == [7]:
+                raise app.errors.ChatForwardsRestricted(None)
+            if request.id == [9]:
+                native_manual.set()
+            if request.id == [10]:
+                native_automatic.set()
+            return original_rpc(request)
+
+        async def download(url, path, *, on_progress):
+            mid = int(url.rsplit('/', 1)[1])
+            order.append(mid)
+            if mid == 20:
+                download_started.set()
+                await release_file.wait()
+            Path(path).write_bytes(b'X')
+
+        async def clone(_, task, channel, ids, *, progress=None):
+            order.append('clone')
+            clone_started.set()
+            return Delivered({7: 107}, 777)
+
+        async def edit(*args, **kwargs):
+            edited.set()
+
+        bot.client.forward.side_effect = rpc
+        bot.client.edit_message.side_effect = edit
+        bot.tdl.download_media = AsyncMock(side_effect=download)
+        bot.monitor_message_map().remember(SOURCE, TARGET, {8: 108}, 'bot')
+        manifest = dict(channel=SOURCE, title='test', items=[
+            dict(mid=mid, group=None, expected=1, name=f'{mid}.bin', mime='application/octet-stream')
+            for mid in (20, 21)])
+        job = staging.enqueue_download(61, f'https://t.me/c/{SOURCE}/20', plan=manifest)
+        staging.start()
+        self.addAsyncCleanup(staging.stop)
+        with (patch.object(app, 'MONITOR_TDL_FALLBACK', True),
+              patch.object(app.relay_delivery, 'clone', side_effect=clone)):
+            await asyncio.wait_for(download_started.wait(), 3)
+            await self.enqueue(self.event(7))
+            await self.enqueue(self.event(7))
+            await queue.add_task(None, f'https://t.me/c/{SOURCE}/8', None, 61, mode='monitor_edit',
+                                 source_chat_id=SOURCE, target_chat_id=TARGET, message_ids=[8])
+            await queue.add_task(None, f'https://t.me/c/{SOURCE}/9', None, 61, target_chat_id=TARGET)
+            await self.enqueue(self.event(10))
+            await queue.start()
+            await asyncio.wait_for(asyncio.gather(edited.wait(), native_manual.wait(), native_automatic.wait()), 3)
+            self.assertFalse(clone_started.is_set())
+            self.assertEqual(queue.snapshot()['tdl_count'], 1)
+            release_file.set()
+            await asyncio.wait_for(queue.queue.join(), 3)
+            async def wait_download():
+                while staging.job(61, job).state != 'done':
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(wait_download(), 3)
+        self.assertEqual(order, [20, 'clone', 21])
+        self.assertEqual(bot.monitor_message_map().get(SOURCE, 7, TARGET), 107)
+        self.assertEqual(queue.journal.reviews()[0], 0)
+
+    async def test_native_edit_requires_original_account_id_when_recorded(self):
+        self.bot.client.account_id = 100
+        await self.enqueue(self.event(10))
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.bot.monitor_message_map().sender_role(SOURCE, 10, TARGET), 'bot:100')
+        self.bot.client.account_id = 101
+        await self.enqueue(self.event(10), edited=True)
+        self.assertEqual((await self.process()).status, app.TaskStatus.FAILED)
+        self.bot.client.edit_message.assert_not_awaited()
 
     async def test_monitor_restriction_uses_one_clone_and_edits_with_original_actor(
         self,

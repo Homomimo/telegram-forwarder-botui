@@ -1,8 +1,130 @@
 """Bounded, read-only rendering of the Telegram task queue."""
 
+from forward_records import post_channel_url, post_url
+
 MODE_LABELS = {'clone': '手动转发', 'export_range': '批量转发',
                'monitor_copy': '自动复制', 'monitor_edit': '自动编辑'}
+QUEUE_FILTERS = {'all': '全部', 'forward': '转发', 'download': '下载', 'review': '待核对'}
+FORWARD_STATES = {'current_task': '执行中', 'tdl_steps': '等待 TDL', 'queued': '排队中', 'retry': '定时重试',
+                  'albums': '收集相册', 'peer': '等待频道实体', 'store': '等待映射库'}
+DOWNLOAD_STATES = {'pending': '排队中', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
+                   'done': '已完成', 'failed': '失败'}
+QUEUE_ICONS = {'active': '▶️', 'waiting': '⏳', 'paused': '⏸', 'review': '⚠️', 'done': '✅', 'failed': '❌'}
 QUEUE_TEXT_LIMIT = 3800  # UTF-16 code units; leave headroom below Telegram's limit.
+
+
+def mode_label(mode):
+    return MODE_LABELS.get(mode, mode or '转发')
+
+
+def forward_rows(snapshot):
+    for category, label in FORWARD_STATES.items():
+        tasks = [snapshot[category]] if category == 'current_task' else snapshot.get(category, ())
+        for task in tasks:
+            if task is None:
+                continue
+            state = '等待相册补齐' if category == 'peer' and task['waiting_for_album'] else label
+            active = category == 'current_task' or (category == 'tdl_steps' and task['tdl_running'])
+            if category == 'tdl_steps' and active:
+                state = 'TDL 执行中'
+            progress = f"{task['ready_in']} 秒后重试" if category == 'retry' else ''
+            if category == 'albums':
+                progress = f"已收 {task['count']} 条"
+            if category == 'current_task':
+                progress = '已运行 ' + format_duration(task['elapsed'])
+            yield dict(type='forward', id=task['job_id'], label=mode_label(task['mode']),
+                       status=state, bucket='active' if active else 'waiting',
+                       source=task['source_label'], target=task['target_label'], link=task['link'],
+                       target_url=post_channel_url(task['target_chat_id']),
+                       range=task['range'], count=task['count'], progress=progress)
+
+
+def review_row(bot, row, evidence=None):
+    target = row['target_chat_id']
+    members = (evidence or {}).get('members')
+    target_posts = [url for _, mid in members or () if (url := post_url(target, mid, (evidence or {}).get('album')))]
+    if evidence and not target_posts and evidence.get('success'):
+        url = post_url(target, evidence.get('target_message_id'), evidence.get('album'))
+        if url:
+            target_posts.append(url)
+    return dict(type='forward', id=row['job_id'], label=mode_label(row.get('mode')),
+                status='待核对', bucket='review', source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
+                target=bot.channel_label(target), target_url=post_channel_url(target), link=row['link'],
+                target_posts=target_posts, confirmed=sum(mid > 0 for _, mid in members) if members else None,
+                count=len(members) if members else None, progress='')
+
+
+def forward_task(bot, job):
+    queue = bot.task_queue
+    review = queue.journal.review(job)
+    if review:
+        evidence = next((row for row in reversed(bot.forward_log.get_recent(100))
+                         if row.get('job_id') == job and row.get('to') == review['target_chat_id']), None)
+        return review_row(bot, review, evidence)
+    return next((row for row in forward_rows(queue.snapshot(limit=60)) if row['id'] == job), None)
+
+
+def download_row(record, paused, *, detail=False):
+    plan = record.plan
+    links = plan.get('links') or ([record.link] if record.link else [])
+    bounds = plan.get('range')
+    kind = ('跨频道多链接' if plan.get('channels', 0) > 1 else '多链接下载') if plan.get('links') else (
+        '范围下载' if bounds else '原帖下载')
+    channel = plan.get('channel')
+    source = ''
+    if bounds and channel:
+        first, last = bounds
+        source = f'{plan["title"]}（{channel}） · 消息 ID：{first}–{last}（含起止）'
+        links = list(dict.fromkeys(filter(None, [post_url(channel, first), post_url(channel, last)])))
+    elif plan.get('links'):
+        source = f'{len(links)} 条原帖链接 · {plan["channels"]} 个频道 · {plan["groups"]} 组相册'
+    elif channel:
+        source = f'{plan["title"]}（{channel}）'
+    state = record.state
+    status = DOWNLOAD_STATES.get(state, state)
+    if paused and state == 'pending':
+        status = '全局暂停，排队等待'
+    if paused and state == 'working':
+        status = '正在暂停'
+    bucket = 'active' if state in ('working', 'pausing') else 'waiting' if state == 'pending' else state
+    total = len(plan.get('items', ()))
+    progress = record.result if state == 'working' else f'已完成 {record.completed}/{total} 项' if total else ''
+    row = dict(type='download', id=record.id, label=kind, status=status, bucket=bucket,
+               state=state, source=source, link=links[0] if links else None, progress=progress,
+               completed=record.completed, count=total)
+    if detail:
+        row.update(links=links, result=record.result, created_at=record.created_at, finished_at=record.finished_at)
+    return row
+
+
+def unified_queue(bot, owner, *, snapshot=None, reviews=None):
+    queue = bot.task_queue
+    snapshot = snapshot if snapshot is not None else queue.snapshot(limit=60)
+    review_total, review_items = reviews if reviews is not None else queue.journal.reviews(limit=100)
+    staging = getattr(bot, 'file_staging', None)
+    paused = staging.queue_paused() if staging is not None and owner is not None else False
+    download_counts = staging.queue_counts(owner) if staging is not None and owner is not None else {}
+    downloads = staging.queue_jobs(owner, 100) if staging is not None and owner is not None else ()
+    tasks = [*forward_rows(snapshot), *(download_row(record, paused) for record in downloads),
+             *(review_row(bot, item) for item in review_items)]
+    order = {'active': 0, 'waiting': 1, 'paused': 2, 'review': 3, 'failed': 4, 'done': 5}
+    tasks.sort(key=lambda task: order.get(task['bucket'], 6))
+    counts = snapshot['counts']
+    pending = ('queued', 'retry', 'albums', 'peer', 'store')
+    return dict(items=tasks, counts=dict(
+        active=int(snapshot['current_task'] is not None) + snapshot.get('tdl_running', 0)
+               + download_counts.get('working', 0) + download_counts.get('pausing', 0),
+        waiting=sum(counts[k] for k in pending) + snapshot.get('tdl_count', 0) - snapshot.get('tdl_running', 0)
+                + download_counts.get('pending', 0),
+        paused=download_counts.get('paused', 0), review=review_total),
+        held_edits=counts.get('early_edits', 0), followups=counts.get('followup', 0),
+        forward_stopping=snapshot['stopping'], download_paused=paused, downloads_configured=staging is not None)
+
+
+def filtered_tasks(view, selected):
+    if selected == 'review':
+        return [task for task in view['items'] if task['bucket'] == 'review']
+    return [task for task in view['items'] if selected == 'all' or task['type'] == selected]
 
 
 def queue_excerpt(text, limit=80):
@@ -62,7 +184,10 @@ def render_queue_status(snapshot, review_text):
     )]
     if counts['followup']:
         breakdown.append(f"后续编辑 {counts['followup']}")
-    heading = [f"📋 转发队列状态\n运行状态：{state}\n共 {sum(counts.values())} 项：" + ' · '.join(breakdown)]
+    tdl_count = snapshot.get('tdl_count', 0)
+    if tdl_count:
+        breakdown.append(f'TDL {tdl_count}')
+    heading = [f"📋 转发队列状态\n运行状态：{state}\n共 {sum(counts.values()) + tdl_count} 项：" + ' · '.join(breakdown)]
     if current:
         count = '尚未确认' if current['count'] is None else f"{current['count']} 条"
         lines = [f"▶️ 正在处理 {_task_label(current)} · 已运行 {format_duration(current['elapsed'])}",
@@ -73,6 +198,10 @@ def render_queue_status(snapshot, review_text):
         heading.append('\n'.join(lines))
 
     sections = []
+    if tdl_count:
+        rows = [_task_row('tdl_steps', task, i) + (' · 执行中' if task['tdl_running'] else ' · 等待中')
+                for i, task in enumerate(snapshot['tdl_steps'], 1)]
+        sections.append(('tdl_steps', 'TDL 步骤', tdl_count, rows))
     for key, title in (
         ('queued', '⏳ 排队中'), ('retry', '🔁 定时重试'), ('albums', '📸 收集相册'),
         ('peer', '🕓 等待频道实体 / 相册补齐（等相关源更新，不会自行出队；可用 /tdlstop 清除）'),

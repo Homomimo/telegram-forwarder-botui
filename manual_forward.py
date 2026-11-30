@@ -37,7 +37,7 @@ def read_export(path, channel, first, last):
     return sorted(rows)
 
 
-async def select_route(bot, task, source_id, first):
+async def select_route(bot, task, source_id, first, *, read_ids=None):
     """Only this read-only preflight may fall back to a different publishing account."""
     if first is None:
         return None
@@ -60,10 +60,14 @@ async def select_route(bot, task, source_id, first):
             if not entity.creator and not entity.admin_rights and any(
                     getattr(rights, 'send_messages', False) for rights in (entity.banned_rights, entity.default_banned_rights)):
                 continue
-            post = await client.get_messages(source, ids=first)
-            if (isinstance(post, RelayMessage) and post.id == first
-                    and post.peer_id == types.PeerChannel(channel_id=source.channel_id)):
-                return client, source, target, post
+            found = await client.get_messages(source, ids=first if read_ids is None else read_ids)
+            posts = [found] if read_ids is None else found
+            allowed = {first} if read_ids is None else set(read_ids)
+            if not all(post is None or (isinstance(post, RelayMessage) and post.id in allowed
+                       and post.peer_id == types.PeerChannel(channel_id=source.channel_id)) for post in posts):
+                continue
+            if any(post is not None and (read_ids is None or first <= post.id <= task.message_ids[-1]) for post in posts):
+                return client, source, target, found
         except (errors.ChannelPrivate, errors.ChatAdminRequired, errors.PeerIdInvalid,
                 errors.ChannelInvalid, errors.BotMethodInvalid, errors.UsernameNotOccupied,
                 errors.UsernameInvalid, ValueError):
@@ -71,7 +75,7 @@ async def select_route(bot, task, source_id, first):
     return None
 
 
-async def publish(bot, route, ids, group, mark):
+async def publish(bot, route, ids, group, mark, *, tdl_step):
     client, source, target, _ = route
     # For ranges, every source ID is a separate request, never expand beyond the export.
     for batch in ([ids] if group is not None else ([mid] for mid in ids)):
@@ -98,7 +102,8 @@ async def publish(bot, route, ids, group, mark):
                                 raise ValueError('缺少可发送的源内容')
                         return posts
                     posts = await read()
-                    media = await upload_batch(bot.tdl, client, source, target, source.channel_id, posts, directory)
+                    async with tdl_step():
+                        media = await upload_batch(bot.tdl, client, source, target, source.channel_id, posts, directory)
                     latest = await read()
                     if list(map(media_key, latest)) != list(map(media_key, posts)):
                         raise ValueError('下载期间源媒体有变化，未发布')

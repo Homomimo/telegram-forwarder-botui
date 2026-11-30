@@ -29,6 +29,7 @@ class TaskJournal:
                            'kind TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(bot,owner,mid))')
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panel_replies(bot INTEGER, owner INTEGER, mid INTEGER, '
                            'PRIMARY KEY(bot,owner,mid))')
+                db.execute('CREATE TABLE IF NOT EXISTS review_holds(job INTEGER PRIMARY KEY)')
             except sqlite3.Error:
                 db.close()
                 raise
@@ -140,13 +141,16 @@ class TaskJournal:
             with self.open() as db:
                 db.executemany('DELETE FROM jobs WHERE id=?', ids)
 
-    def cancel_waiters(self, current_id, timer_ids, stop_current=False):
+    def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=()):
         with self.open() as db:
+            inactive = ' AND id IS NOT ? AND id NOT IN (SELECT value FROM json_each(?))'
+            protected = (current_id, json.dumps(protected_ids))
             # Cancel the future verification, not the evidence of an earlier in-flight edit.
-            db.execute("UPDATE jobs SET state='review' WHERE state IN ('pending','wait_peer','wait_store') AND id IS NOT ? "
+            db.execute("UPDATE jobs SET state='review' WHERE state IN ('pending','wait_peer','wait_store') " + inactive +
                        "AND json_extract(payload,'$.mode')='monitor_edit' AND json_extract(payload,'$.verify_edit')=1",
-                       (current_id,))
-            db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store') AND id IS NOT ?", (current_id,))
+                       protected)
+            db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
+                       inactive, protected)
             # Those rows are the only recovery handle if cancellation cannot release the map reservation.
             db.executemany("DELETE FROM jobs WHERE id=? AND state NOT IN ('review','retry_rejected')", [(jid,) for jid in timer_ids])
             if stop_current:
@@ -163,7 +167,8 @@ class TaskJournal:
 
     def resolve_reviews(self, ids=None, *, current_id=None, missing=None) -> int:
         """Acknowledge review rows only; never change delivery intents or mappings."""
-        delete = "DELETE FROM jobs WHERE state='review' AND id IS NOT ?"
+        delete = ("DELETE FROM jobs WHERE state='review' AND id IS NOT ? "
+                  "AND id NOT IN (SELECT job FROM review_holds)")
         skipped = []
         with self.open() as db:
             if ids is None:
@@ -185,6 +190,34 @@ class TaskJournal:
         recent = [dict(json.loads(payload), job_id=jid) for jid, payload in db.execute(
             "SELECT id,payload FROM jobs WHERE state='review'" + where + " ORDER BY id DESC LIMIT ?", (*args, limit))]
         return total, recent
+
+    def review(self, job_id):
+        row = self.open().execute("SELECT payload FROM jobs WHERE id=? AND state='review'", (job_id,)).fetchone()
+        return dict(json.loads(row[0]), job_id=job_id) if row else None
+
+    def copy_review_for(self, source, mid, target):
+        row = self.open().execute(
+            "SELECT id FROM jobs WHERE state='review' AND json_extract(payload,'$.mode')='monitor_copy' "
+            "AND json_extract(payload,'$.source_chat_id')=? AND json_extract(payload,'$.target_chat_id')=? "
+            "AND (EXISTS (SELECT 1 FROM json_each(payload,'$.message_ids') WHERE value=?) OR "
+            "EXISTS (SELECT 1 FROM json_each(payload,'$.album_event_ids') WHERE value=?)) ORDER BY id LIMIT 1",
+            (source, target, mid, mid),
+        ).fetchone()
+        return row[0] if row else None
+
+    def hold_review(self, task):
+        with self.open() as db:
+            jid = self._save(db, task, 'review')
+            db.execute('INSERT OR IGNORE INTO review_holds VALUES(?)', (jid,))
+        task.job_id = jid
+
+    def review_held(self, job_id):
+        return self.open().execute('SELECT 1 FROM review_holds WHERE job=?', (job_id,)).fetchone() is not None
+
+    def finish_held_review(self, job_id):
+        with self.open() as db:
+            db.execute("DELETE FROM jobs WHERE id=? AND state='review'", (job_id,))
+            db.execute('DELETE FROM review_holds WHERE job=?', (job_id,))
 
     def close(self):
         if self.db is not None:

@@ -9,7 +9,7 @@ import time
 import sys
 from collections import deque
 from itertools import islice
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from textwrap import wrap
 from urllib.parse import parse_qsl
@@ -30,6 +30,7 @@ from forward_records import Delivery, UNKNOWN, FAILED, MANUAL_TDL_ROUTE, counts 
 from channel_input import MAX_CHANNEL_ID, numeric_channel, parse_reference
 import manual_forward
 import relay_delivery
+from review_placeholder import REJECTED as DEFINITELY_REJECTED, ReviewPlaceholders, init_db as init_review_markers
 import accounts
 from admin_panel import AdminPanel, Session as PanelSession
 from file_staging import size_label, tdl_transfer_bytes
@@ -260,12 +261,32 @@ async def send_status(event, text: str):
         return None
 
 
+class ForwardFIFO(asyncio.Queue):
+    def __init__(self):
+        super().__init__()
+        self.available = asyncio.Event()
+
+    def _put(self, item):
+        super()._put(item)
+        self.available.set()
+
+    def _get(self):
+        item = super()._get()
+        if self.empty():
+            self.available.clear()
+        return item
+
+
 class TaskQueue:
     def __init__(self, bot_instance):
         self.bot = bot_instance
-        self.queue: asyncio.Queue[ForwardTask] = asyncio.Queue()
+        self.queue = ForwardFIFO()
         self.current_task: Optional[ForwardTask] = None
         self.worker_task: Optional[asyncio.Task] = None
+        self._native = asyncio.Lock()
+        self._running = {}
+        self._tdl_steps = {}
+        self._tdl_running = set()
         self.running = False
         self._control = asyncio.Lock()
         self._resume = asyncio.Event()
@@ -307,6 +328,11 @@ class TaskQueue:
         reviewed_members = {}
         for jid, state, fields in rows:
             task = ForwardTask(event=None, job_id=jid, **fields)
+            if state == 'review' and self.journal.review_held(jid):
+                marker = self.bot.review_placeholders.get(jid)
+                if marker and marker['phase'] == 'done':
+                    self.journal.finish_held_review(jid)
+                continue
             if state == 'wait_store':
                 task.store_retries = 0
             if state in ('sending', 'review', 'retry_rejected'):
@@ -381,9 +407,12 @@ class TaskQueue:
     async def stop(self):
         async with self._control:
             self.running = False
+            runners = list(self._running)
             if self.worker_task and not self.worker_task.done():
-                self.worker_task.cancel()
-                await asyncio.gather(self.worker_task, return_exceptions=True)
+                runners.append(self.worker_task)
+            for runner in runners:
+                runner.cancel()
+            await asyncio.gather(*runners, return_exceptions=True)
             # Service shutdown is not an operator cancellation. In particular, keep a
             # retry_rejected row and its account-bound reservation for recovery into review.
             self._take_pending()
@@ -478,17 +507,29 @@ class TaskQueue:
 
     def _held_edit_count(self) -> int:
         # Neither early edits nor a running edit's follow-up have a slot in the FIFO.
-        return len(self._early_edits) + int(bool(self.current_task and self.current_task.followup))
+        return len(self._early_edits) + sum(task.followup is not None for task in self.active_tasks())
+
+    def active_tasks(self):
+        return tuple(self._running.values()) or ((self.current_task,) if self.current_task else ())
+
+    def active_copy(self, task):
+        members = set(task.album_event_ids or task.message_ids)
+        return next((active for active in self.active_tasks()
+                     if active is not task and active.mode == 'monitor_copy'
+                     and active.source_chat_id == task.source_chat_id
+                     and active.target_chat_id == task.target_chat_id
+                     and members.intersection(active.album_event_ids or active.message_ids)), None)
 
     def _cancel_pending(self, stop_current=False):
         self.journal.cancel_waiters(self.current_task.job_id if self.current_task else None,
-                                    [t.job_id for t in self._retry_timers.values()], stop_current)
+                                    [t.job_id for t in self._retry_timers.values()], stop_current,
+                                    protected_ids=tuple(self._tdl_steps))
         self.admission_epoch += 1
         held = self._held_edit_count()
         pending = self._take_pending()
-        if self.current_task and self.current_task.followup:
-            self.current_task.followup = None
-            self.current_task.edit_dirty = False
+        for task in self.active_tasks():
+            task.followup = None
+            task.edit_dirty = False
         return pending, held
 
     async def _finish_pending(self, pending) -> int:
@@ -517,16 +558,18 @@ class TaskQueue:
         async with self._control:
             # No await until the worker, its current task and all previously queued work are fixed.
             self._restore()
-            worker, current = self.worker_task, self.current_task
-            manual = current is not None and current.mode in ("clone", "export_range") and current.status == TaskStatus.PROCESSING
-            pending, held = self._cancel_pending(stop_current=manual)
+            manual = [(runner, task) for runner, task in self._running.items()
+                      if task.mode in ("clone", "export_range") and task.status == TaskStatus.PROCESSING]
+            pending, held = self._cancel_pending()
             self._resume.clear()
-            cancel_worker = worker is not None and not worker.done() and (current is None or manual)
             try:
-                if cancel_worker:
-                    worker.cancel()
-                    await asyncio.gather(worker, return_exceptions=True)  # Includes child-process cleanup.
-                if manual:
+                for runner, _ in manual:
+                    runner.cancel()
+                await asyncio.gather(*(runner for runner, _ in manual), return_exceptions=True)
+                for _, current in manual:
+                    # A manual step still in preflight has no attempted members.
+                    if current.manual_meta is None and not current.send_started:
+                        self.journal.discard([current.job_id])
                     if current.status == TaskStatus.PROCESSING:
                         if current.send_started:
                             current.status = TaskStatus.UNCONFIRMED
@@ -538,11 +581,9 @@ class TaskQueue:
                     await edit_status(msg, '⏹️ ' + (current.error_msg or '停止前已确认送达，请查看转发记录'))
                     self.bot.schedule_status_delete(msg, failed=current.status != TaskStatus.COMPLETED)
                 cleared = await self._finish_pending(pending)
-                return manual, cleared + held
+                return bool(manual), cleared + held
             finally:
                 self._resume.set()
-                if cancel_worker and self.running:
-                    self.worker_task = asyncio.create_task(self._worker())
 
     def note_early_edit(self, task: ForwardTask) -> None:
         # Keep keys only, never the media or event. No copy RPC is triggered by an unmapped edit.
@@ -698,31 +739,58 @@ class TaskQueue:
 
     async def _worker(self):
         while self.running and not self.bot._stopping:
-            try:
-                await self._resume.wait()
-                task = await self.queue.get()
-                self.current_task = task
-                task.started_at = time.monotonic()
-                task.status = TaskStatus.PROCESSING
+            await self._resume.wait()
+            await self.queue.available.wait()
+            await self._native.acquire()
+            if self.queue.empty() or not self._resume.is_set() or self.bot._stopping:
+                self._native.release()
+                continue
+            task = self.queue.get_nowait()
+            self.current_task = task
+            task.started_at = time.monotonic()
+            task.status = TaskStatus.PROCESSING
+            runner = asyncio.create_task(self._run_task(task))
+            self._running[runner] = task
+            runner.add_done_callback(self._task_finished)
+
+    async def _run_task(self, task):
+        try:
+            await self._process_task(task)
+        except Exception as exc:
+            task.status, task.error_msg = TaskStatus.FAILED, str(exc)
+            logger.exception("队列处理异常")
+
+    def _task_finished(self, runner):
+        task = self._running.pop(runner)
+        self._tdl_steps.pop(task.job_id, None)
+        if self.current_task is task:
+            self.current_task = None
+            self._native.release()
+        self.queue.task_done()
+
+    @asynccontextmanager
+    async def tdl_step(self, task):
+        scheduled = self._running.get(asyncio.current_task()) is task
+        if scheduled:
+            self._tdl_steps[task.job_id] = task
+            self.current_task = None
+            self._native.release()
+        try:
+            async with self.bot.tdl_queue.slot():
+                if scheduled:
+                    self._tdl_running.add(task.job_id)
                 try:
-                    if self.bot.console_data is None:
-                        await self._process_task(task)
-                    else:
-                        # A QR commit must not replace the TDL home during a publication.
-                        while not accounts.runtime_lock.acquire(False):
-                            await asyncio.sleep(0.05)
-                        try:
-                            await self._process_task(task)
-                        finally:
-                            accounts.runtime_lock.release()
-                except Exception as exc:
-                    task.status, task.error_msg = TaskStatus.FAILED, str(exc)
-                    logger.exception("队列处理异常")
+                    yield
                 finally:
-                    self.queue.task_done()
-                    self.current_task = None
-            except asyncio.CancelledError:
-                break
+                    self._tdl_running.discard(task.job_id)
+        finally:
+            if scheduled:
+                try:
+                    if not asyncio.current_task().cancelling():
+                        await self._native.acquire()
+                        self.current_task = task
+                finally:
+                    self._tdl_steps.pop(task.job_id, None)
 
     def _clean_progress_line(self, line: str, max_len: int = 800) -> str:
         clean_line = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line).strip()
@@ -843,7 +911,8 @@ class TaskQueue:
                 export = os.path.join(directory, 'export.json')
                 integrated = getattr(self.bot, 'console_data', None) is not None
                 if integrated:
-                    source, batches = await relay_delivery.plan(self.bot, task, export)
+                    route, batches = await relay_delivery.plan(self.bot, task)
+                    source = route[1].channel_id
                     ids = [mid for batch in batches for mid in batch]
                     mid = ids[0]
                     d.members = dict.fromkeys(ids, FAILED)
@@ -867,8 +936,9 @@ class TaskQueue:
                     d.members = None if ids is None else dict.fromkeys(ids, FAILED)
                 d.source_channel = source
                 details[0] = self.bot.transfer_context(task.link, target, source=source, first=first)
-                route = (await manual_forward.select_route(self.bot, task, source, mid)
-                         if MANUAL_FORWARD_MODE == 'auto' else None)
+                if not integrated:
+                    route = (await manual_forward.select_route(self.bot, task, source, mid)
+                             if MANUAL_FORWARD_MODE == 'auto' else None)
                 group = None
                 if route:
                     client, peer, _, post = route
@@ -883,7 +953,7 @@ class TaskQueue:
                 else:
                     d.route = MANUAL_TDL_ROUTE
                 if integrated:
-                    d.route = '原生转发' if route else 'TDL clone'
+                    d.route = '原生转发'
                     d.album_groups = [batch for batch in batches if len(batch) > 1]
                     d.album = len(batches) == 1 and len(batches[0]) > 1
                 task.message_count = len(d.members) if d.members is not None else None
@@ -901,14 +971,16 @@ class TaskQueue:
                 if integrated:
                     await relay_delivery.publish(self.bot, task, route, source, batches, mark, d, progress=clone_progress)
                 elif route:
-                    await manual_forward.publish(self.bot, route, ids, group, mark)
+                    await manual_forward.publish(self.bot, route, ids, group, mark,
+                                                 tdl_step=partial(self.tdl_step, task))
                 else:
-                    mark(dict.fromkeys(ids or (), UNKNOWN))
-                    task.send_started = True
-                    if is_range:
-                        ok, diag = await self.bot.tdl.forward_from_export(export, target, progress, scope=(source, d.members))
-                    else:
-                        ok, diag = await self.bot.tdl.forward_clone(task.link, target, progress)
+                    async with self.bot.tdl_queue.slot():
+                        mark(dict.fromkeys(ids or (), UNKNOWN))
+                        task.send_started = True
+                        if is_range:
+                            ok, diag = await self.bot.tdl.forward_from_export(export, target, progress, scope=(source, d.members))
+                        else:
+                            ok, diag = await self.bot.tdl.forward_clone(task.link, target, progress)
                     pending = ok or isinstance(diag, UnconfirmedReceipt)
                     unknown_size_pending = d.members is None and pending
                     if not pending:
@@ -1022,8 +1094,11 @@ class TaskQueue:
         counts = dict(queued=self.queue.qsize(), retry=len(self._retry_timers), albums=len(self._albums),
                       peer=len(self._peer_wait), store=len(self._store_wait),
                       early_edits=len(self._early_edits), followup=int(followup))
+        steps = [dict(describe(task), tdl_running=task.job_id in self._tdl_running)
+                 for task in islice(self._tdl_steps.values(), limit)]
         return dict(running=self.running, stopping=not self._resume.is_set(), counts=counts,
                     current_task=current_info,
+                    tdl_steps=steps, tdl_count=len(self._tdl_steps), tdl_running=len(self._tdl_running),
                     queued=[describe(t) for t in self._queued_tasks(limit)],
                     retry=[describe(t, ready_at=timer.when()) for timer, t in timers],
                     albums=[describe(t) for t, _ in islice(self._albums.values(), limit)],
@@ -1031,14 +1106,15 @@ class TaskQueue:
                     store=[describe(t) for t in islice(self._store_wait.values(), limit)])
 
     def get_queue_status(self) -> dict:
+        current = self.current_task or next(iter(self._tdl_steps.values()), None)
         return {
             "queue_size": (self.queue.qsize() + len(self._retry_timers) + len(self._albums)
                            + len(self._peer_wait) + len(self._store_wait) + self._held_edit_count()),
             "waiting_for_store": len(self._store_wait),
             "current_task": {
-                "link": self.current_task.link[:50] if self.current_task else None,
-                "status": self.current_task.status.value if self.current_task else None
-            } if self.current_task else None,
+                "link": current.link[:50],
+                "status": current.status.value
+            } if current else None,
             "running": self.running
         }
 
@@ -1047,14 +1123,14 @@ START_MESSAGE_ADMIN = """🤖 消息转发助手 · 管理面板
 
 • 转发帖子：直接发送原消息或帖子链接。
 • 自动转发：配置监听频道和目标频道后，新帖会自动转发，原帖编辑会同步到目标帖。
-• 手动同步：点击「🔄 手动同步」后发送原帖链接，可更新已有映射的帖子。"""
+• 手动同步：点击「🔄 手动同步」后发送原帖链接，可更新已有映射的帖子，也可打开对应的待核对任务。"""
 
 HELP_MESSAGE_ADMIN = """👋 欢迎使用消息转发助手
 
 ① 打开 WebUI 并扫码授权
 在与机器人的私聊中发送 /start，点击首页的「🌐 打开 WebUI」。打开 Bot 发来的一次性登录链接，再进入「工作台设置」。链接 2 分钟内有效。
 
-• TDL 转发账号：手动无引用转发或批量转发前，需要扫码登录。自动复制遇到禁转、需要通过 TDL 重新发布时，也需要这个账号。
+• TDL 账号：下载文件或转发遇到明确禁转时使用。普通转发和编辑由 Kurigram 执行。
 • Kurigram 用户会话：想用个人 Telegram 账号监听源频道时，在这里单独扫码登录。如果 Bot 已能收到需要监听的频道更新，可以跳过。
 
 ② 选一个接收消息的频道
@@ -1077,7 +1153,7 @@ https://t.me/channel_name/42
 ⑤ 有一条已经转发，但内容没更新？
 发送：/resync https://t.me/c/9876543210/42
 也可以发：/resync 9876543210 42
-机器人只更新有对应记录的目标帖，不会另发一份。
+已有映射的帖会原地更新。有待核对任务时会打开任务详情，等你确认下一步。
 
 ⑥ 想一次转发多条历史消息？
 发送：/export_range 9876543210 100 200
@@ -1089,7 +1165,8 @@ https://t.me/channel_name/42
 /monitor del <裸ID> — 移除一个监听源
 
 🛠 任务与维护
-/queue — 查看任务明细；/queue done <任务ID> 或 /queue done all 移除待核对记录
+/queue — 在私聊查看转发、下载和待核对任务；/queue done <任务ID> 或 /queue done all 移除普通待核对记录
+/placeholder [<目标频道ID> on|off] — 查看或设置各目标频道的自动转发占位
 /queue album <任务ID> <实际项数> — 如果源相册已发完、目标未收到，先用 /queue 查看任务 ID，再数清源相册有几项（2–10）。数量核对一致才重新入队。
 /tdlstop — 停止手动任务并清空排队、重试，不强停正在执行的自动同步
 /flog [页码] — 分页查看保留期内的转发记录
@@ -1458,6 +1535,7 @@ class MonitorMessageMap:
                                          ("completed", "INTEGER NOT NULL DEFAULT 0")):
                     if name not in intent_columns:
                         self.db.execute(f"ALTER TABLE monitor_copy_intents ADD COLUMN {name} {definition}")
+                init_review_markers(self.db)
         except Exception:
             self.db.close()
             raise
@@ -1501,6 +1579,8 @@ class MonitorMessageMap:
                     AND transport='tdl' AND completed=1) THEN 'completed'
                 WHEN EXISTS (SELECT 1 FROM monitor_copy_intents WHERE source_chat_id=:src
                     AND source_message_id=:mid AND target_chat_id=:dst) THEN 'unconfirmed'
+                WHEN EXISTS (SELECT 1 FROM review_markers WHERE source=:src AND target=:dst AND phase!='done'
+                    AND EXISTS (SELECT 1 FROM json_each(payload,'$.members') WHERE value=:mid)) THEN 'unconfirmed'
                 WHEN EXISTS (SELECT 1 FROM monitor_pruned_ids WHERE source_chat_id=:src
                     AND source_message_id=:mid AND target_chat_id=:dst) THEN 'completed'
                 WHEN EXISTS (SELECT 1 FROM monitor_pruned_through WHERE source_chat_id=:src
@@ -1640,7 +1720,7 @@ class MonitorMessageMap:
             )
 
     def remember(self, source_chat_id: int, target_chat_id: int, pairs: dict[int, int], sender_role=None,
-                 cloned_media_keys=None, target_media_keys=None, *, album_member=False) -> None:
+                 cloned_media_keys=None, target_media_keys=None, *, album_member=False, repair=None) -> None:
         with self.db:
             self.db.executemany(
                 "INSERT INTO monitor_messages (source_chat_id,source_message_id,target_chat_id,target_message_id,confirmed_at,sender_role,cloned_media_key,target_media_key,album_member) "
@@ -1652,6 +1732,14 @@ class MonitorMessageMap:
                 "DELETE FROM monitor_copy_intents WHERE source_chat_id=? AND source_message_id=? AND target_chat_id=?",
                 [(source_chat_id, mid, target_chat_id) for mid in pairs],
             )
+            if repair:
+                job, expected, phase, confirmed = repair
+                changed = self.db.execute(
+                    "UPDATE review_markers SET phase=?,payload=json_set(payload,'$.pairs',json(?)) "
+                    "WHERE job=? AND phase=?", (phase, json.dumps(confirmed), job, expected),
+                ).rowcount
+                if changed != 1:
+                    raise ValueError('占位任务状态已改变，未写入正式映射。')
 
     def close(self) -> None:
         self.db.close()
@@ -1994,7 +2082,9 @@ class TelegramBot:
         self._admission_alert = None
         self._admission_failures = deque(maxlen=20)
         self._admission_failure_count = 0
+        self.tdl_queue = accounts.TDLQueue()
         self.task_queue = TaskQueue(self)
+        self.review_placeholders = ReviewPlaceholders(self, tdl_fallback=MONITOR_TDL_FALLBACK)
         self.file_staging = None
         bot_id = BOT_TOKEN.partition(':')[0]
         self.admin_panel = AdminPanel(self, bot_id=int(bot_id) if bot_id.isdecimal() else 0,
@@ -2068,6 +2158,18 @@ class TelegramBot:
         if not isinstance(entity, types.Channel) or not entity.broadcast:
             raise ValueError('这个用户名不是广播频道，未保存。')
         return entity.id, entity.title
+
+    def review_copy_task(self, job):
+        record = self.task_queue.journal.review(job)
+        if not record or record['mode'] != 'monitor_copy':
+            raise ValueError('找不到这个待核对的自动转发任务。')
+        return ForwardTask(event=None, **record)
+
+    def placeholder_targets(self):
+        targets = {dst for dst, _, _ in self.channel_pairs.values()}
+        if self.target_chat_id is not None:
+            targets.add(self.normalize_source_chat_id(self.target_chat_id))
+        return sorted(targets)
 
     def channel_label(self, chat_id: int | None, *, name_limit=None) -> str:
         if not chat_id:
@@ -2443,12 +2545,14 @@ class TelegramBot:
                         return await client.get_input_entity(types.PeerChannel(channel_id=channel_id))
             raise MonitorPeerMissing(f'频道 {channel_id} 的实体尚未缓存') from exc
 
-    async def monitor_route(self, task, preferred=None):
+    async def monitor_route(self, task, preferred=None, *, exact=False):
         """Resolve both peers on one connected account before any write; never transfer access hashes."""
         clients = [self.client]
         if self.is_user_monitor_active():
             clients = [self.client, self.user_client] if (preferred or task.observer) == 'bot' else [self.user_client, self.client]
         clients = [c for c in clients if ('bot' if c is self.client else 'user') != task.refused_role]
+        if exact and preferred:
+            clients = [c for c in clients if ('bot' if c is self.client else 'user') == preferred]
         if not clients:
             raise ValueError('没有其他在线且可用的发送账号')
         missing = None
@@ -2463,6 +2567,11 @@ class TelegramBot:
                 if client is clients[-1] and missing is None:
                     raise
         raise missing or MonitorPeerMissing('无法解析源或目标频道')
+
+    def monitor_publisher(self, client):
+        role = 'bot' if client is self.client else 'user'
+        account = getattr(client, 'account_id', None)
+        return f'{role}:{account}' if self.console_data is not None and account else role
 
     async def monitor_source_peer(self, client, event, source_id):
         if event is not None and client is event.client and event.chat_id == utils.get_peer_id(types.PeerChannel(channel_id=source_id)):
@@ -2573,18 +2682,21 @@ class TelegramBot:
                     raise ValueError('相册成员未能完整预留，未发送')
             if self.console_data is not None:
                 delivery.route = 'TDL clone'
-                if not accounts.summary(self.console_data)['tdl']:
-                    raise ValueError('尚未在网页扫码授权 TDL，未发布')
-                async with self._monitor_db_lock:
-                    self.monitor_message_map().start_tdl_upload(source_id, target_id, reserved)
-                    publishing = True
                 try:
-                    pairs = await relay_delivery.clone(self, task, source_id, ids)
+                    async with self.task_queue.tdl_step(task):
+                        if not accounts.summary(self.console_data)['tdl']:
+                            raise ValueError('尚未在网页扫码授权 TDL，未发布')
+                        async with self._monitor_db_lock:
+                            self.monitor_message_map().start_tdl_upload(source_id, target_id, reserved)
+                            publishing = True
+                        pairs = await relay_delivery.clone(self, task, source_id, ids)
                     async with self._monitor_db_lock:
                         self.monitor_message_map().remember(source_id, target_id, pairs, 'tdl:' + pairs.actor,
                                                             album_member=task.grouped_id is not None)
                     self.task_queue.record_copy_result(task, [])
                 except Exception as exc:
+                    if not publishing:
+                        raise
                     raise CopyOutcomeUnknown('TDL clone 回执待核对，不自动重发：' + str(exc)) from exc
                 await self.task_queue.reconcile_early_edits(task, pairs)
                 task.status = TaskStatus.COMPLETED
@@ -2597,7 +2709,11 @@ class TelegramBot:
             await self.report_monitor_status(f'源帖不支持直接复制，{action}。\n{self.monitor_context(task)}')
             with tempfile.TemporaryDirectory(prefix='monitor-tdl-') as directory:
                 stage = '准备媒体时'
-                media = await upload_batch(self.tdl, client, source_peer, target_peer, source_id, posts, directory)
+                if has_media:
+                    async with self.task_queue.tdl_step(task):
+                        media = await upload_batch(self.tdl, client, source_peer, target_peer, source_id, posts, directory)
+                else:
+                    media = dict.fromkeys(ids)
                 # Re-read after slow transfers: latest caption, never attach an obsolete media snapshot.
                 stage = '发布前复核源帖时'
                 latest = {p.id: p for p in await source_posts(client, source_peer, ids, task.grouped_id)}
@@ -2644,6 +2760,7 @@ class TelegramBot:
                 # Downloads and uploadMedia do not publish any channel posts.
                 async with self._monitor_db_lock:
                     self.monitor_message_map().release_rejected(source_id, target_id, reserved)
+                task.send_started = False
         if preparation_wait is not None:
             # Only now are both the rejected native send and its reservations cleared.
             # retry_later must journal a pending job with its deadline, not an in-flight send.
@@ -2691,7 +2808,8 @@ class TelegramBot:
             with tempfile.TemporaryDirectory(prefix='monitor-edit-') as directory:
                 replacement = None
                 if replace_media:
-                    media = await upload_batch(self.tdl, client, source_peer, target_peer, source_id, [current], directory)
+                    async with self.task_queue.tdl_step(task):
+                        media = await upload_batch(self.tdl, client, source_peer, target_peer, source_id, [current], directory)
                     replacement = media[source_msg_id]
                     target_key = uploaded_media_key(replacement)
                     latest = await client.get_messages(source_peer, ids=source_msg_id)
@@ -2737,18 +2855,24 @@ class TelegramBot:
                     return
                 # 出队后取源帖最新版本，避免较旧的编辑事件覆盖新的正文或媒体。
                 if sender_role and sender_role.startswith('tdl:'):
-                    self.task_queue.begin_send(task)
                     try:
-                        await relay_delivery.clone(self, task, source_id, [source_msg_id], mapped, sender_role[4:])
+                        async with self.task_queue.tdl_step(task):
+                            self.task_queue.begin_send(task)
+                            await relay_delivery.clone(self, task, source_id, [source_msg_id], mapped, sender_role[4:])
                     except Exception as exc:
                         raise CopyOutcomeUnknown('TDL 原地编辑未获确认，不另发新帖') from exc
                 else:
-                    client, source_peer, target_peer = await self.monitor_route(task, sender_role)
+                    role, _, actor = (sender_role or '').partition(':')
+                    exact = self.console_data is not None and role in ('bot', 'user')
+                    client, source_peer, target_peer = await self.monitor_route(task, role or None, exact=exact)
+                    if actor and str(getattr(client, 'account_id', None)) != actor:
+                        raise ValueError('目标帖由另一 Kurigram 账号发布，请恢复原账号后同步。')
                     try:
                         await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
                     except (errors.ChatWriteForbidden, errors.ChatAdminRequired,
                             errors.MessageAuthorRequired):
-                        if not task.send_started or task.refused_role is not None or not self.is_user_monitor_active():
+                        if (exact or not task.send_started or task.refused_role is not None
+                                or not self.is_user_monitor_active()):
                             raise
                         task.refused_role = 'bot' if client is self.client else 'user'
                         task.send_started = False
@@ -2760,6 +2884,14 @@ class TelegramBot:
                 rejected = task.rejected_copy
                 whole_album = task.grouped_id is not None
                 if rejected is None:
+                    active_copy = self.task_queue.active_copy(task)
+                    if active_copy:
+                        members = set(task.album_event_ids or message_ids)
+                        if members.issubset(active_copy.album_event_ids or active_copy.message_ids):
+                            task.status = TaskStatus.COMPLETED  # The active job owns these deliveries.
+                        else:
+                            self.task_queue.defer_until(task, time.time() + 1)
+                        return
                     async with self._monitor_db_lock:
                         mappings = self.monitor_message_map()
                         state = mappings.batch_copy_state(source_id, target_id, message_ids, whole_album=whole_album)
@@ -2854,6 +2986,9 @@ class TelegramBot:
                         self.task_queue.retry_later(task, 0)
                         return
                     raise
+                except DEFINITELY_REJECTED:
+                    await self.release_rejected_request(task, request)
+                    raise
                 except Exception as exc:
                     raise CopyOutcomeUnknown(f"发送未获确认（{type(exc).__name__}），请核对源消息 {list(reserved)}") from exc
                 # Telegram 回传 random_id 到目标消息 ID 的映射；不能按相册顺序或频道最后一帖猜测。
@@ -2864,7 +2999,7 @@ class TelegramBot:
                 try:
                     async with self._monitor_db_lock:
                         mappings = self.monitor_message_map()
-                        mappings.remember(source_id, target_id, pairs, 'bot' if client is self.client else 'user',
+                        mappings.remember(source_id, target_id, pairs, self.monitor_publisher(client),
                                           album_member=whole_album)
                         unknown = [mid for mid in message_ids
                                    if mappings.copy_state(source_id, mid, target_id) != TaskStatus.COMPLETED]
@@ -2952,7 +3087,18 @@ class TelegramBot:
             if task.mode == "monitor_copy":
                 delivery.members = dict.fromkeys(log_ids, UNKNOWN if uncertain_copy else FAILED)
                 self.forward_log.add(original_link, target_id, False, task.error_msg, delivery=delivery)
-                await self.report_monitor_status(f"⚠️ 自动复制\n{self.monitor_context(task)}\n{task.error_msg}", failed=True)
+                notice = f"⚠️ 自动复制\n{self.monitor_context(task)}\n{task.error_msg}"
+                if not uncertain_copy and (not task.send_started or isinstance(exc, DEFINITELY_REJECTED)):
+                    try:
+                        marker = await self.review_placeholders.automatic(task)
+                    except (OSError, sqlite3.Error):
+                        logger.warning('未能记录转发占位任务 #%s', task.job_id, exc_info=True)
+                    else:
+                        if marker and marker['mid']:
+                            notice += f'\n已在目标频道创建占位帖：{post_url(target_id, marker["mid"])}'
+                        elif marker:
+                            notice += '\n尚未确认占位帖消息 ID，请在「任务队列 → 待核对」查看。'
+                await self.report_monitor_status(notice, failed=True)
             else:
                 await self.report_monitor_status(f"⚠️ 频道编辑\n{self.monitor_context(task, mapped, album_member=album_member)}\n{task.error_msg}", failed=True)
 
@@ -3149,6 +3295,10 @@ class TelegramBot:
             if not self._stopping:
                 await self.admin_panel.download_command(event, parts[1:])
             return True
+        if parts == ['/queue'] and event.chat_id == event.sender_id:
+            if not self._stopping:
+                await self.admin_panel.open(event.sender_id, event.respond, queue=True)
+            return True
 
         async def respond(text, **kwargs):
             if parts[0] in ('/channelname', '/showto', '/forwardto', '/monitor', '/resync'):
@@ -3159,11 +3309,27 @@ class TelegramBot:
 
         return await self.run_admin_action(event, parts, respond)
 
-    async def run_admin_action(self, event, parts, respond, *, panel_feedback=False) -> bool:
+    async def run_admin_action(self, event, parts, respond, *, panel_feedback=False, review_panel=None) -> bool:
         """Shared authorization and execution for typed commands and private panel actions."""
         if self._stopping or event.sender_id not in ADMIN_IDS:
             return False
         command = parts[0]
+        if command == '/placeholder':
+            if getattr(event, 'chat_id', None) != event.sender_id:
+                await respond('请在 Bot 私聊中配置转发占位。')
+            elif len(parts) == 1:
+                await self.admin_panel.open(event.sender_id, event.respond, placeholders=True)
+            elif len(parts) == 3 and parts[2].lower() in ('on', 'off'):
+                target = numeric_channel(parts[1])
+                if target not in self.placeholder_targets():
+                    await respond('请填写已配置的目标频道 ID。')
+                else:
+                    enabled = parts[2].lower() == 'on'
+                    self.review_placeholders.set_enabled(target, enabled)
+                    await respond(f'转发占位{"已启用" if enabled else "已关闭"}：{self.channel_label(target)}')
+            else:
+                await respond('用法：/placeholder 或 /placeholder <目标频道ID> on|off')
+            return True
         if command == '/monitor' and len(parts) > 1 and self.strict_pairs:
             await respond('已启用严格一对一，请在「频道配对」管理监听源。')
             return True
@@ -3269,10 +3435,21 @@ class TelegramBot:
             async with self._monitor_db_lock:
                 if self._stopping:
                     mapped, album_member = None, False
+                    review = None
                 else:
                     mapped, album_member = self.monitor_message_map().mapped_post(source_id, mid, target_id)
+                    marker = self.review_placeholders.find(source_id, mid, target_id)
+                    review = (marker['job'] if marker else
+                              self.task_queue.journal.copy_review_for(source_id, mid, target_id))
             if self._stopping:
                 await respond("⏹️ 服务正在停止，未加入同步队列")
+            elif review is not None:
+                if review_panel:
+                    await review_panel(review)
+                elif getattr(event, 'chat_id', None) == event.sender_id:
+                    await self.admin_panel.open(event.sender_id, event.respond, review=review)
+                else:
+                    await respond(f'任务 #{review} 待核对。请在 Bot 私聊打开「任务队列 → 待核对」。')
             elif mapped is None:
                 await respond("ℹ️ 当前目标没有转发映射，未修改或补发任何消息")
             elif await self.task_queue.enqueue_edit(event, source_id, mid, target_id, admission_epoch=epoch) is None:
@@ -3618,8 +3795,7 @@ class TelegramBot:
         async with self._monitor_db_lock:
             if self._stopping:
                 raise ValueError('Bot 正在停止，请稍后重试。')
-            current = self.task_queue.current_task
-            if current and current.mode == 'monitor_edit':
+            if any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
                 raise ValueError('正在同步目标帖，请等本次同步结束后再清理。')
             return self.monitor_message_map().clear_mappings()
 
@@ -3683,7 +3859,8 @@ class TelegramBot:
                          if parts and not forwarded and not event.out else None)
                 command = match[1].lower() if match else None
                 # Keep recovery and download controls available while ForceReply is selected.
-                private_control = (command in ('/start', '/download') and event.chat_id == event.sender_id
+                private_control = ((command in ('/start', '/download') or command == '/queue' and len(parts) == 1)
+                                   and event.chat_id == event.sender_id
                                    and event.sender_id in ADMIN_IDS)
                 if not private_control and await self.admin_panel.reply(event):
                     return  # Other prompt replies must never fall through to commands or forwarding.
@@ -3725,7 +3902,8 @@ class TelegramBot:
                     '开启' if MONITOR_TDL_FALLBACK else '关闭',
                     (f'普通 {AUTO_DELETE_STATUS_SECONDS}s / 错误 {AUTO_DELETE_ERROR_SECONDS}s / 命令 {AUTO_DELETE_COMMAND_SECONDS}s'
                      if AUTO_DELETE_BOT_MESSAGES else '关闭'))
-        logger.info('[启动/配置] 手动转发模式=%s', MANUAL_FORWARD_MODE)
+        logger.info('[启动/配置] 手动转发模式=%s',
+                    'Kurigram，禁转时使用 TDL Clone' if self.console_data is not None else MANUAL_FORWARD_MODE)
         logger.info('[启动/存储] 编辑映射=%s；任务队列=%s；映射清理：%s',
                     MONITOR_MAP_FILE, self.task_queue.journal.path,
                     (f'每 {MONITOR_CLEANUP_INTERVAL // 86400} 天检查，保留 {MONITOR_MAP_RETENTION_DAYS} 天'
@@ -3768,8 +3946,10 @@ class TelegramBot:
             logger.info('[启动/通知] 正在向 %d 位管理员发送启动面板', len(ADMIN_IDS))
         for admin_id in ADMIN_IDS:
             try:
-                await asyncio.wait_for(self.admin_panel.open(admin_id, partial(self.client.send_message, admin_id)),
-                                       STATUS_RPC_TIMEOUT)
+                await asyncio.wait_for(
+                    self.admin_panel.open(admin_id, partial(self.client.send_message, admin_id), fresh_home=True),
+                    STATUS_RPC_TIMEOUT,
+                )
                 notified += 1
             except Exception as e:
                 logger.warning('[启动/通知] 启动面板发送失败（%s）；不影响 Bot 运行', type(e).__name__)
