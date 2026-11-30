@@ -7,6 +7,7 @@ from channel_input import numeric_channel
 UNKNOWN, FAILED = 0, -1
 PAGE_SIZE = 5
 MANUAL_TDL_ROUTE = '手动转发（TDL 账号发送） · 无逐条成功回执'
+TDL_CLONE_FALLBACK_LABEL = 'TDL Clone转发'
 # Old automatic records do not identify the publisher or whether media was downloaded.
 _LEGACY_ROUTES = {'TDL 回退上传': '重新发布（旧记录未区分媒体和发布账号）',
                   'TDL CLI（无逐条成功回执）': MANUAL_TDL_ROUTE,
@@ -32,6 +33,12 @@ class Delivery:
         if self.job_id is not None:
             result.update(job_id=self.job_id, origin="monitor")
         return result
+
+
+def display_route(route):
+    if route == '原生转发 / TDL clone（禁转回退）':
+        return TDL_CLONE_FALLBACK_LABEL
+    return route
 
 
 def post_channel_url(channel):
@@ -118,7 +125,7 @@ def history_detail(row, origin, page, *, labels=None):
         for part in _chunks(field, 500):
             line(part)
     route = row.get('route', '旧版未记录')
-    line('发送方式：' + escape(_LEGACY_ROUTES.get(route, route)))
+    line('发送方式：' + escape(display_route(_LEGACY_ROUTES.get(route, route))))
     if labels:
         channels = labels(row)
         line('源频道：' + escape(channels['source_label']))

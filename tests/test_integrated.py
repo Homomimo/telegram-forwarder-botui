@@ -452,7 +452,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         common = {'to': bot.target_chat_id, 'from': f'https://t.me/c/{SOURCE}/1'}
         bot.forward_log.get_recent.return_value = [
             dict(common, id='album', members=[[1, 101], [2, 0], [3, -1]], album=True, success=False),
-            dict(common, id='legacy', target_message_id=102, success=True),
+            dict(common, id='legacy', target_message_id=102, success=True, route='原生转发 / TDL clone（禁转回退）'),
             dict(common, id='uncertain', target_message_id=103, success=False),
             dict(common, id='invalid', to=-123, target_message_id=104, success=True),
         ]
@@ -462,6 +462,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(history['album']['album'])
         self.assertEqual(history['album']['members'], [[1, 101], [2, 0], [3, -1]])
         self.assertEqual(history['legacy']['legacy_target_url'], f'{base}/102')
+        self.assertEqual(history['legacy']['route'], 'TDL Clone转发')
         self.assertIsNone(history['uncertain']['legacy_target_url'])
         self.assertIsNone(history['invalid']['target_post_base'])
         self.assertIsNone(history['invalid']['legacy_target_url'])

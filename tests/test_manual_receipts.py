@@ -216,6 +216,14 @@ class ManualTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_history_uses_new_label_for_saved_clone_fallback(self):
+        old_route = '原生转发 / TDL clone（禁转回退）'
+        row = dict(id='22', date='date', to=TARGET, success=True, route=old_route, **{'from': 'source'})
+        text, _ = history_detail(row, 1, 1)
+        self.assertIn('发送方式：TDL Clone转发', text)
+        self.assertNotIn(old_route, text)
+        self.assertEqual(row['route'], old_route)
+
     def test_old_automatic_route_does_not_infer_downloader_or_publisher(self):
         row = dict(id='22', date='date', to=TARGET, success=True, route='TDL 回退上传', **{'from': 'source'})
         text, _ = history_detail(row, 1, 1)

@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import accounts
 from channel_input import numeric_channel, parse_reference
 from file_staging import PREVIEW_PAGE_SIZE, PREVIEW_TYPES
-from forward_records import post_channel_url, post_url
+from forward_records import display_route, post_channel_url, post_url
 from versions import VERSION
 import web_sessions
 
@@ -65,7 +65,7 @@ class Console:
             history = bot.forward_log.get_recent(100)
             recent = [
                 {
-                    k: row[k]
+                    k: display_route(row[k]) if k == "route" else row[k]
                     for k in (
                         "id",
                         "job_id",

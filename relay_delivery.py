@@ -14,7 +14,7 @@ from telegram_client import FLOOD_WAIT
 
 import accounts
 from clone_receipts import prepare_clone, read_receipts, Uncertain
-from forward_records import FAILED, UNKNOWN
+from forward_records import FAILED, TDL_CLONE_FALLBACK_LABEL, UNKNOWN
 from monitor_clone import receipt_pairs
 
 
@@ -171,7 +171,7 @@ async def publish(bot, task, route, channel, batches, mark, delivery, *, progres
                     )
                 confirmed += len(pairs)
                 continue
-        delivery.route = "原生转发 / TDL clone（禁转回退）" if route else "TDL clone"
+        delivery.route = TDL_CLONE_FALLBACK_LABEL if route else "TDL clone"
         task.manual_meta["route"] = delivery.route
         bot.task_queue.journal.save(task, "sending")
         options = {}
