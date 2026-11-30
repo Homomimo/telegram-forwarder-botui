@@ -39,15 +39,12 @@ DOWNLOAD_USAGE = ('用法：/download · /download <一条或多条原帖链接>
                   ' · /download restart <任务ID>')
 HOME = [[('📖 使用向导', 'help')],
         [('📥 下载暂存', 'files:downloads')],
-        [('🎯 目标频道', 'target'), ('📡 监听频道', 'monitor')],
+        [('📡 频道管理', 'channels')],
         [('🔄 手动同步', 'input:sync'), ('📦 批量转发', 'input:export')],
         [('📋 任务队列', 'queue'), ('📝 转发记录', 'history')],
         [('🔗 源帖映射', 'mappings:1'), ('⚙️ 系统管理', 'system')]]
 BACK = [('⬅️ 返回面板', 'home')]
-PAGES = {
-    'target': ('/showto', [[('✏️ 更换目标', 'input:target')]]),
-    'monitor': ('/monitor', [[('🔀 频道配对', 'pairs:1')], [('➕ 添加', 'input:add'), ('➖ 点选移除', 'remove:0')]]),
-}
+CHANNELS_BACK = [('⬅️ 返回频道管理', 'channels')]
 QUESTIONS = {
     'sync': '请粘贴源频道原帖链接（如 https://t.me/c/1234567890/42）。机器人会回复是否已入队。',
     'export': '第 1 步：请回复起始原帖的 t.me/c 消息链接。',
@@ -64,7 +61,7 @@ QUESTIONS = {
     'review-bind': '请回复目标频道中的帖子链接。若是相册，提供整组中任意一项的链接。',
 }
 CHANNEL_INPUT_TITLES = {
-    'target': '🎯 更换目标频道',
+    'target': '🎯 更换默认目标',
     'add': '📡 添加监听频道',
     'pair-add': '🔀 新增频道配对',
     'pair-edit': '🔀 更改配对目标',
@@ -104,10 +101,15 @@ class Session:
     queue_return: str = 'queue:download:1'
     queue_visible: tuple = ()
     review_job: int | None = None
+    in_channels: bool = False
 
     @property
     def prompt_id(self):
         return self.prompt.id if self.prompt else 0
+
+    @property
+    def back(self):
+        return CHANNELS_BACK if self.in_channels else BACK
 
 
 class AdminPanel:
@@ -365,8 +367,6 @@ class AdminPanel:
                     await event.answer('已收到确认，正在核对操作…')
                 elif action == 'cancel':
                     await event.answer('已取消，本次操作未执行。')
-                elif action in PAGES or action == 'target:refresh':
-                    await event.answer('正在读取当前状态…')
                 else:
                     await event.answer()
                 if not self.allowed(uid):
@@ -454,6 +454,10 @@ class AdminPanel:
             logger.warning('无法投递面板恢复提示，旧面板已失效', exc_info=True)
 
     async def _navigate(self, s, event, action):
+        if action == 'cancel' and s.in_channels:
+            action = 'channels'
+        s.in_channels = (action in ('channels', 'monitor', 'input:target', 'input:add')
+                         or action.startswith(('pairs:', 'pair:', 'remove:', 'del:')))
         if action in ('home', 'cancel'):
             s.start_link = ''
             await self._screen(s, *self.home_view(), replace=s.result_receipt)
@@ -495,18 +499,14 @@ class AdminPanel:
         elif action.startswith('mappings:'):
             text, rows = await self.mappings_view(int(action.partition(':')[2]))
             await self._screen(s, text, rows, parse_mode='html')
+        elif action == 'channels':
+            await self._channels_view(s)
+        elif action == 'monitor':
+            text = self.bot.format_monitor_chat_ids() + '\n\n更改备注：/channelname <频道 ID> <备注>'
+            controls = [] if self.bot.strict_pairs else [[('➕ 添加', 'input:add'), ('➖ 点选移除', 'remove:0')]]
+            await self._screen(s, text, [*controls, [('🔄 刷新', 'monitor')], CHANNELS_BACK])
         elif action.startswith(('pairs:', 'pair:')):
             await self._pairs(s, action)
-        elif action in PAGES or action == 'target:refresh':
-            page = action.removesuffix(':refresh')
-            cmd, options = PAGES[page]
-            async def display(text, **kwargs):
-                if page in ('monitor', 'target'):
-                    text += '\n\n更改备注：/channelname <频道 ID> <备注>'
-                refresh = 'target:refresh' if page == 'target' else page
-                controls = options[:1] if page == 'monitor' and self.bot.strict_pairs else options
-                await self._screen(s, text, [*controls, [('🔄 刷新', refresh), *BACK]], replace=action == 'target')
-            await self.bot.run_admin_action(event, [cmd], display)
         elif action.startswith('remove:'):
             ids = self.bot.monitor_chat_ids
             page = min(int(action.split(':')[1]), max(0, (len(ids) - 1) // 8))
@@ -517,7 +517,7 @@ class AdminPanel:
             if (page+1)*8 < len(ids):
                 nav.append(('下一页', f'remove:{page+1}'))
             await self._screen(s, '请选择要移除的源频道：' if ids else '监听列表为空。',
-                               rows + ([nav] if nav else []) + [[('⬅️ 返回监听', 'monitor')]])
+                               rows + ([nav] if nav else []) + [CHANNELS_BACK])
         elif action.startswith('del:'):
             cid = action.split(':')[1]
             await self._confirm(s, ('/monitor', 'del', cid), f'从监听列表移除 {self.bot.channel_label(int(cid))}。')
@@ -527,10 +527,30 @@ class AdminPanel:
         elif action.startswith('input:'):
             stage = action.split(':')[1]
             if (stage == 'export' or (stage == 'sync' and not self.bot.strict_pairs)) and self.bot.target_chat_id is None:
-                await self._result(s, '❌ 请先在「目标频道」设置接收频道。')
+                await self._result(s, '❌ 请先在「频道管理 → 更换默认目标」设置接收频道。')
                 return
             s.guard = self._snapshot(('/resync',)) if stage == 'sync' else self.bot.target_chat_id if stage == 'export' else None
             await self._prompt(s, stage)
+
+    async def _channels_view(self, s):
+        target = self.bot.channel_label(self.bot.target_chat_id)
+        if self.bot.strict_pairs:
+            count = len(self.bot.channel_pairs)
+            enabled = sum(pair[1] for pair in self.bot.channel_pairs.values())
+            status = f'已启用 {enabled} 组配对' if enabled else '暂无启用的配对'
+            mode = f'严格一对一 · {status}'
+            description = '手动转发和批量转发使用默认目标。自动转发按已启用的频道配对投递。'
+        else:
+            count = len(self.bot.monitor_chat_ids)
+            mode = '使用默认目标'
+            description = '手动转发、批量转发和自动转发使用默认目标。'
+        sources = f'{count} 个' if count else '未设置'
+        text = f'📡 频道管理\n\n默认目标：{target}\n监听频道：{sources}\n自动转发：{mode}\n\n{description}'
+        await self._screen(s, text, [
+            [('✏️ 更换默认目标', 'input:target'), ('📡 管理监听频道', 'monitor')],
+            [('🔀 频道配对', 'pairs:1'), ('🔄 刷新', 'channels')],
+            BACK,
+        ], replace=s.result_receipt)
 
     async def _system_view(self, s):
         async with self._version_lock:
@@ -596,7 +616,7 @@ class AdminPanel:
     async def _pairs(self, s, action):
         _, verb, *args = action.split(':')
         state = self.bot.pairing_state()
-        back = [('⬅️ 返回配对', 'pairs:1')]
+        back = CHANNELS_BACK
         if action.startswith('pairs:'):
             page = max(1, min(int(verb), (len(state['rows']) + 5) // 6))
             mode = '严格一对一已启用' if state['strict'] else '准备切换 · 自动复制仍使用默认目标频道'
@@ -624,7 +644,7 @@ class AdminPanel:
             elif not state['missing'] and any(row['enabled'] for row in state['rows']):
                 rows.append([('启用严格一对一', 'pair:activate')])
             s.pair_revision = state['revision']
-            await self._screen(s, '\n\n'.join(lines), [*rows, [('⬅️ 返回监听', 'monitor'), *BACK]])
+            await self._screen(s, '\n\n'.join(lines), [*rows, back])
             return
 
         source = int(args[0]) if args else None
@@ -1275,7 +1295,7 @@ class AdminPanel:
             return
         await self._prompt_with_cancel(
             s, text, f'{CHANNEL_INPUT_TITLES[stage]}\n\n输入 5 分钟内有效。',
-            reply_to=reply_to,
+            reply_to=reply_to, cancel_action='channels',
         )
 
     async def _prompt_with_cancel(self, s, text, description, *, reply_to=None, actions=(), cancel_action='home'):
@@ -1446,7 +1466,7 @@ class AdminPanel:
             label = f'{title}（{cid}，权限未验证）' if title else self.bot.channel_label(cid)
             if stage == 'target':
                 current = self.bot.channel_label(self.bot.target_chat_id) if self.bot.target_chat_id else '未设置'
-                await self._confirm(s, ('/forwardto', str(cid)), f'更换目标频道：{current} → {label}', event=event)
+                await self._confirm(s, ('/forwardto', str(cid)), f'更换默认目标：{current} → {label}', event=event)
             elif title:
                 await self._confirm(s, ('/monitor', 'add', str(cid)), f'添加监听：{label}', event=event)
             else:
@@ -1475,7 +1495,7 @@ class AdminPanel:
 
     async def _result(self, s, text, **kwargs):
         s.command, s.stage, s.expires = (), '', 0
-        await self._screen(s, text, [BACK])
+        await self._screen(s, text, [s.back])
 
     async def _confirmed_result(self, s, text, **kwargs):
         # Update the clicked card. If it disappeared, deliver the actual result, not a retry.
@@ -1483,12 +1503,12 @@ class AdminPanel:
             await self._result(s, text)
         except Exception:
             logger.warning('确认结果未能写入面板，改发新面板', exc_info=True)
-            await self._screen(s, text, [BACK], replace=True)
+            await self._screen(s, text, [s.back], replace=True)
 
     async def _input_result(self, s, event, text, *, link_preview=False, receipt_kind='error'):
         try:
             receipt = await event.respond(self._fit(text), reply_to=event.message.id,
-                                          buttons=self._keyboard(s, [BACK]), parse_mode=None, link_preview=link_preview)
+                                          buttons=self._keyboard(s, [s.back]), parse_mode=None, link_preview=link_preview)
         except Exception:
             logger.warning('输入回执发送失败，尝试单独发送结果', exc_info=True)
             await self._result(s, text)

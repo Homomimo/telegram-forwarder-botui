@@ -165,12 +165,12 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_channel_input_buttons_cancel_and_reject_late_replies(self):
         self.bot.channel_pairs = {SOURCE: (TARGET, True, 0)}
-        pair_menu = ('📡 监听频道', '🔀 频道配对')
+        await self.click('📡 频道管理')
         paths = [
-            ('🎯 目标频道', '✏️ 更换目标'),
-            ('📡 监听频道', '➕ 添加'),
-            (*pair_menu, '➕ 新增配对'),
-            (*pair_menu, f'{SOURCE} → {TARGET} · 启用', '✏️ 更改目标'),
+            ('✏️ 更换默认目标',),
+            ('📡 管理监听频道', '➕ 添加'),
+            ('🔀 频道配对', '➕ 新增配对'),
+            ('🔀 频道配对', f'{SOURCE} → {TARGET} · 启用', '✏️ 更改目标'),
         ]
         for path in paths:
             with self.subTest(input=path[-1]):
@@ -182,7 +182,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 await self.click('⬅️ 取消并返回')
                 self.assertNotIn(controls, self.messages)
                 self.assertNotIn(prompt, self.messages)
-                self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
+                self.assertTrue(self.page.raw_text.startswith('📡 频道管理\n'))
                 for mid in (controls, prompt):
                     old = await self.text(f'https://t.me/c/{SOURCE}/42', reply=mid)
                     self.assertIn('已失效', old.respond.await_args.args[0])
@@ -221,7 +221,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_clicking_legacy_panel_cleans_only_its_verified_message(self):
         current = self.page
-        key = self.button('🎯 目标频道')
+        key = self.button('📡 频道管理')
         legacy = self.send(UID, '旧面板', buttons=current.buttons)
         legacy.reply_markup = reply_markup(legacy.buttons)
         failed = await self.hit(key + b'forged', mid=legacy.id, message=legacy)
@@ -264,7 +264,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             self.delete_messages(chat, mids)
 
         with patch.object(self.client, 'delete_messages', side_effect=delete):
-            await self.click('🎯 目标频道')
+            await self.text('/start')
         self.assertNotIn(home.id, self.messages)
         self.assertEqual(list(self.messages), [self.page.id])
 
@@ -275,8 +275,9 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 await self.click('🔄 手动同步')
         self.assertIs(self.page, home)
         self.assertEqual([m.id for m in self.messages.values() if m.buttons], [home.id])
-        await self.click('🎯 目标频道')
-        self.assertNotIn(home.id, self.messages)
+        await self.click('📡 频道管理')
+        self.assertIs(self.page, home)
+        self.assertIn('默认目标', self.page.raw_text)
 
     async def test_flog_pages_keep_position_as_records_arrive_expire_or_clear(self):
         self.bot.channel_names.update({SOURCE: '素材<库>', TARGET: '归档频道'})
@@ -336,7 +337,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('ask:mapclear', self.session.choices.values())
 
     async def test_bot_can_add_activate_and_pause_channel_pair(self):
-        await self.click('📡 监听频道')
+        await self.click('📡 频道管理')
         await self.click('🔀 频道配对')
         self.assertIn('自动复制仍使用默认目标频道', self.page.raw_text)
         self.assertNotIn('pair:activate', self.session.choices.values())
@@ -347,24 +348,31 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bot.channel_pairs)
         await self.click('确认执行')
         self.assertEqual(self.bot.automatic_target(SOURCE), TARGET)
-        await self.click('⬅️ 返回面板')
-        await self.click('📡 监听频道')
+        await self.click('⬅️ 返回频道管理')
         await self.click('🔀 频道配对')
         await self.click('启用严格一对一')
         await self.click('确认执行')
         self.assertEqual(self.bot.automatic_target(SOURCE), destination)
-        await self.click('⬅️ 返回面板')
-        await self.click('📡 监听频道')
+        await self.click('⬅️ 返回频道管理')
+        self.assertIn('严格一对一 · 已启用 1 组配对', self.page.raw_text)
+        await self.click('📡 管理监听频道')
         self.assertNotIn('input:add', self.session.choices.values())
+        await self.click('⬅️ 返回频道管理')
         await self.click('🔀 频道配对')
         await self.click(f'{SOURCE} → {destination} · 启用')
         await self.click('暂停…')
         await self.click('确认执行')
         self.assertIsNone(self.bot.automatic_target(SOURCE))
         self.assertEqual(self.bot.target_chat_id, TARGET)
+        await self.click('⬅️ 返回频道管理')
+        self.assertIn('严格一对一 · 暂无启用的配对', self.page.raw_text)
+        await self.click('🔀 频道配对')
+        await self.click(f'{SOURCE} → {destination} · 暂停')
+        await self.click('⬅️ 返回频道管理')
+        self.assertIn('默认目标', self.page.raw_text)
 
     async def test_bot_saves_recognized_pair_names_after_confirmation(self):
-        await self.click('📡 监听频道')
+        await self.click('📡 频道管理')
         await self.click('🔀 频道配对')
         await self.click('➕ 新增配对')
         destination = TARGET + 1
@@ -374,8 +382,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('科技快讯', self.page.raw_text)
         self.assertNotIn(SOURCE, self.bot.channel_names)
         await self.click('确认执行')
-        await self.click('⬅️ 返回面板')
-        await self.click('📡 监听频道')
+        await self.click('⬅️ 返回频道管理')
         await self.click('🔀 频道配对')
         self.assertTrue(self.button(f'科技快讯（{SOURCE}） → 快讯归档（{destination}） · 启用'))
 
@@ -385,7 +392,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         bot.monitor_chat_ids = []
         bot.change_channel_pair('add', SOURCE, TARGET, expected=bot.pairing_revision)
         bot.change_channel_pair('activate', expected=bot.pairing_revision)
-        await self.click('📡 监听频道')
+        await self.click('📡 频道管理')
         await self.click('🔀 频道配对')
         await self.click('关闭严格一对一…')
         self.assertIn('旧版监听源：未设置', self.page.raw_text)
@@ -393,7 +400,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('关闭后不会自动转发', self.page.raw_text)
         await self.click('取消')
         self.assertTrue(bot.strict_pairs)
-        await self.click('📡 监听频道')
+        self.assertIn('默认目标：未设置', self.page.raw_text)
+        self.assertIn('监听频道：1 个', self.page.raw_text)
         await self.click('🔀 频道配对')
         await self.click('关闭严格一对一…')
         await self.click('确认执行')
@@ -419,7 +427,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([[b.text for b in row.buttons] for row in markup.rows], [
             [label, '📖 使用向导'],
             ['📥 下载暂存'],
-            ['🎯 目标频道', '📡 监听频道'],
+            ['📡 频道管理'],
             ['🔄 手动同步', '📦 批量转发'],
             ['📋 任务队列', '📝 转发记录'],
             ['🔗 源帖映射', '⚙️ 系统管理'],
@@ -803,7 +811,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_home_pages_refresh_back_and_context(self):
         self.assertEqual(self.page.raw_text, self.bot.admin_panel.home_view()[0])
         self.assertEqual(len(self.page.buttons), 6)
-        for label, expected in [('🎯 目标频道', str(TARGET)), ('📡 监听频道', str(SOURCE)),
+        for label, expected in [('📡 频道管理', f'默认目标：{TARGET}\n监听频道：1 个\n自动转发：使用默认目标'),
                                 ('📋 任务队列', '队列为空'), ('📝 转发记录', '暂无转发'),
                                 ('🔗 源帖映射', '暂无已确认的源帖映射。'),
                                 ('📖 使用向导', '①'), ('⚙️ 系统管理', '系统管理')]:
@@ -816,7 +824,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                     await self.click('🔄 刷新')
                     self.assertIn(expected, self.page.raw_text)
                 await self.click('⬅️ 返回面板')
-        self.assertEqual(self.client.send_message.await_count, 2)  # startup and replacement target page
+        self.client.send_message.assert_awaited_once()  # navigation edits the startup panel
         group = await self.text('/start', chat=-90)
         self.assertNotIn('buttons', group.respond.await_args.kwargs)
         user = await self.text('/start', uid=71, chat=71)
@@ -826,6 +834,18 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('TDL 账号：下载文件或转发遇到明确禁转时使用', self.page.raw_text)
         self.assertIn('Kurigram 用户会话：想用个人 Telegram 账号监听源频道时', self.page.raw_text)
         await self.click('⬅️ 返回面板')
+
+    async def test_channel_management_refreshes_when_configuration_changes(self):
+        self.bot.target_chat_id = None
+        self.bot.monitor_chat_ids = []
+        await self.click('📡 频道管理')
+        self.assertIn('默认目标：未设置\n监听频道：未设置', self.page.raw_text)
+        self.bot.target_chat_id = TARGET
+        self.bot.monitor_chat_ids = [SOURCE]
+        self.bot.channel_names[TARGET] = '归档频道'
+        await self.click('🔄 刷新')
+        self.assertIn(f'默认目标：归档频道（{TARGET}）\n监听频道：1 个', self.page.raw_text)
+        self.assertTrue(self.button('✏️ 更换默认目标'))
 
     async def test_system_management_displays_versions_and_recovers_after_lookup_failure(self):
         self.fetch_latest_version.side_effect = [OSError('offline'), '1.10.0']
@@ -950,7 +970,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_start_disables_old_buttons_when_deletion_is_rejected(self):
         old = self.page
-        old_button = self.button('🎯 目标频道')
+        old_button = self.button('📡 频道管理')
         with patch.object(self.client.delete_messages, 'side_effect', app.errors.MessageDeleteForbidden(None)):
             with self.assertLogs('admin_panel', 'WARNING'):
                 event = await self.text('/start')
@@ -960,7 +980,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old.raw_text, '此面板已关闭，请使用最新的管理面板。')
         stale = await self.hit(old_button, mid=old.id, message=old)
         self.assertIn('此面板已失效', stale.answer.await_args.args[0])
-        await self.click('🎯 目标频道')
+        await self.click('📡 频道管理')
 
     async def test_start_send_failure_preserves_panel_or_active_input(self):
         for waiting in (False, True):
@@ -1013,7 +1033,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restart_sends_fresh_home_and_recovers_interrupted_prompt_cleanup(self):
         original = self.page.id
-        key = self.button('🎯 目标频道')
+        key = self.button('📡 频道管理')
         await self.restart_panel_bot()
         self.assertGreater(self.page.id, original)
         self.assertEqual(list(self.messages), [self.page.id])
@@ -1046,7 +1066,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old.raw_text, '此面板已关闭，请使用最新的管理面板。')
 
     async def test_button_owner_generation_and_message_binding(self):
-        key = self.button('🎯 目标频道')
+        key = self.button('📡 频道管理')
         for kw in (dict(uid=71, chat=71), dict(uid=71), dict(chat=-90), dict(mid=999), dict(via_inline=True)):
             ev = await self.hit(key, **kw)
             self.assertTrue(ev.answer.await_args.kwargs['alert'])
@@ -1261,14 +1281,13 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_target_and_monitor_changes_preview_and_share_command_state(self):
         home_mid = self.session.mid
-        await self.click('🎯 目标频道')
-        mid, old = self.session.mid, self.button('✏️ 更换目标')
-        self.assertNotEqual(home_mid, mid)
-        self.assertNotIn(home_mid, self.messages)
+        await self.click('📡 频道管理')
+        mid = self.session.mid
+        self.assertEqual(home_mid, mid)
         await self.click('🔄 刷新')
         self.assertEqual(self.session.mid, mid)
-        old = self.button('✏️ 更换目标')
-        await self.click('✏️ 更换目标')
+        old = self.button('✏️ 更换默认目标')
+        await self.click('✏️ 更换默认目标')
         self.assertNotIn(mid, self.messages)
         preview = await self.reply(str(TARGET+1))
         self.assert_input_receipt(preview, f'{TARGET} → {TARGET+1}')
@@ -1279,17 +1298,19 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('已收到确认', clicked.answer.await_args.args[0])
         self.assertIn('目标频道已更新', self.page.raw_text)
         self.assertEqual(self.bot.target_chat_id, TARGET+1)
-        await self.click('⬅️ 返回面板'); await self.click('📡 监听频道'); await self.click('➕ 添加')
+        await self.click('⬅️ 返回频道管理'); await self.click('📡 管理监听频道'); await self.click('➕ 添加')
         self.assert_input_receipt(await self.reply('12345'), '已添加自动监听源频道：12345')
         self.assertIn(12345, self.bot.monitor_chat_ids)
-        await self.click('⬅️ 返回面板'); await self.click('📡 监听频道')
+        await self.click('⬅️ 返回频道管理')
+        self.assertIn('监听频道：2 个', self.page.raw_text)
+        await self.click('📡 管理监听频道')
         labels = {button.text for row in self.page.buttons for button in row}
-        self.assertEqual(labels, {'🔀 频道配对', '➕ 添加', '➖ 点选移除', '🔄 刷新', '⬅️ 返回面板'})
+        self.assertEqual(labels, {'➕ 添加', '➖ 点选移除', '🔄 刷新', '⬅️ 返回频道管理'})
         await self.click('➖ 点选移除'); await self.click('12345')
         cancelled = await self.click('取消')
         self.assertIn('已取消', cancelled.answer.await_args.args[0])
         self.assertEqual(self.bot.monitor_chat_ids, [SOURCE, 12345])
-        await self.click('📡 监听频道'); await self.click('➖ 点选移除')
+        await self.click('📡 管理监听频道'); await self.click('➖ 点选移除')
         await self.click('12345'); await self.click('确认执行')
         self.assertEqual(self.bot.monitor_chat_ids, [SOURCE])
 
@@ -1435,11 +1456,12 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assert_input_receipt(invalid, '无效')
 
     async def test_changed_monitor_list_and_authorization_in_flight(self):
-        await self.click('📡 监听频道'); await self.click('➖ 点选移除'); await self.click(str(SOURCE))
+        await self.click('📡 频道管理'); await self.click('📡 管理监听频道'); await self.click('➖ 点选移除'); await self.click(str(SOURCE))
         self.bot.monitor_chat_ids.append(123)
         await self.click('确认执行')
         self.assertIn('已改变', self.page.raw_text)
         self.assertEqual(self.bot.monitor_chat_ids, [SOURCE, 123])
+        await self.click('⬅️ 返回频道管理')
         await self.click('⬅️ 返回面板'); await self.click('📋 任务队列'); await self.click('⏹ 停止任务…')
         self.bot.task_queue.stop_tdl_tasks = AsyncMock()
         key = self.button('确认执行')
@@ -1449,7 +1471,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_remove_pagination_does_not_assume_channel_index(self):
         self.bot.monitor_chat_ids = list(range(11, 22))
-        await self.click('📡 监听频道'); await self.click('➖ 点选移除'); await self.click('下一页')
+        await self.click('📡 频道管理'); await self.click('📡 管理监听频道'); await self.click('➖ 点选移除'); await self.click('下一页')
         await self.click('20'); self.assertIn('移除 20', self.page.raw_text)
         await self.click('确认执行')
         self.assertNotIn(20, self.bot.monitor_chat_ids)
@@ -1471,7 +1493,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_monitor_input_rejections_report_the_outcome_at_the_reply(self):
         for value, expected in [('not-an-id', '输入无效'), ('取消', '已取消'), ('123', '输入已过期')]:
             with self.subTest(expected=expected):
-                await self.text('/start'); await self.click('📡 监听频道'); await self.click('➕ 添加')
+                await self.text('/start'); await self.click('📡 频道管理'); await self.click('📡 管理监听频道'); await self.click('➕ 添加')
                 prompt = self.session.prompt_id
                 if expected == '输入已过期':
                     self.session.expires = 1
@@ -1482,9 +1504,9 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 self.bot.do_forward.assert_not_awaited()
 
     async def test_confirmation_reply_failure_sends_an_actionable_confirmation_panel(self):
-        await self.click('🎯 目标频道')
+        await self.click('📡 频道管理')
         old_mid = self.session.mid
-        await self.click('✏️ 更换目标')
+        await self.click('✏️ 更换默认目标')
         with patch.object(self, 'send', side_effect=ConnectionError('receipt failed')), self.assertLogs('admin_panel', 'WARNING'):
             await self.reply(str(TARGET+1))
         self.assertNotIn(old_mid, self.messages)
@@ -1509,7 +1531,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_standalone_id_gets_guidance_without_consuming_prompt_or_rerouting_posts(self):
         (await self.text('12345')).respond.assert_not_awaited()
-        await self.click('📡 监听频道'); await self.click('➕ 添加')
+        await self.click('📡 频道管理'); await self.click('📡 管理监听频道'); await self.click('➕ 添加')
         prompt = self.session.prompt_id
         ev = await self.text('12345')
         self.assertIn('没有回复到输入提示', ev.respond.await_args.args[0])
@@ -1536,7 +1558,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmation_timeout_updates_current_card_after_old_panel_was_deleted(self):
         root = self.page
-        await self.click('🎯 目标频道'); await self.click('✏️ 更换目标')
+        await self.click('📡 频道管理'); await self.click('✏️ 更换默认目标')
         with patch('admin_panel.TTL', 0.02):
             await self.reply(str(TARGET+1))
             card, confirm = self.page, self.button('确认执行')
@@ -1548,11 +1570,11 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.hit(confirm, mid=card.id)).answer.await_args.kwargs['alert'])
         self.assertEqual(self.bot.target_chat_id, TARGET)
 
-        self.assertTrue(self.button('⬅️ 返回面板'))
+        self.assertTrue(self.button('⬅️ 返回频道管理'))
 
     async def test_used_prompt_and_retired_card_cleanup_never_targets_active_panel(self):
         with patch.object(self.bot, 'schedule_delete', wraps=self.bot.schedule_delete) as schedule:
-            await self.click('🎯 目标频道'); await self.click('✏️ 更换目标')
+            await self.click('📡 频道管理'); await self.click('✏️ 更换默认目标')
             prompt = self.session.prompt
             first_timer = self.session.timer
             await self.reply(str(TARGET+1))
@@ -1578,7 +1600,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                                                                         17 if delay == 17 else 0):
                     await self.text('/start')
                     if button == '➕ 添加':
-                        await self.click('📡 监听频道')
+                        await self.click('📡 频道管理')
+                        await self.click('📡 管理监听频道')
                     await self.click(button)
                     ev = await self.reply(text)
                     receipt, actual_delay = schedule.call_args.args
@@ -1589,7 +1612,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cleanup_switch_off_preserves_expiry_checks_without_any_timers(self):
         with patch.object(app, 'AUTO_DELETE_BOT_MESSAGES', False):
-            await self.click('🎯 目标频道'); await self.click('✏️ 更换目标')
+            await self.click('📡 频道管理'); await self.click('✏️ 更换默认目标')
             prompt = self.session.prompt
             self.assertIsNone(self.session.timer)
             await self.reply(str(TARGET+1))
