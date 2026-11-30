@@ -2,6 +2,7 @@
 import asyncio
 import itertools
 import json
+import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
@@ -461,19 +462,46 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('请回复要下载的 Telegram 帖子链接', self.session.prompt.raw_text)
         self.assertTrue(self.session.sync_controls_mid)
         self.assertTrue(self.button('⬅️ 取消并返回'))
-        self.assertTrue(self.button('查看文件任务'))
-        await self.reply(f'https://t.me/c/{SOURCE}/99')
+        self.assertTrue(self.button('下载文件任务'))
+        source_link = f'https://t.me/c/{SOURCE}/99'
+        await self.reply(source_link)
         await self.click('下载整组')
-        job = staging.recent(UID)[0][0]
+        job = staging.recent(UID)[0].id
         current = self.page.id
-        jobs_button = self.button('查看文件任务')
+        jobs_button = self.button('下载文件任务')
         self.assertTrue(await self.bot.admin_panel.file_download_progress(UID, job, '已完成 1/2 项 · 当前第 2 项\n4 B / 8 B · 50%'))
-        self.assertEqual(self.button('查看文件任务'), jobs_button)
+        self.assertEqual(self.button('下载文件任务'), jobs_button)
         self.assertIn('50%', self.page.raw_text)
+        with closing(staging.connect()) as db, db:
+            staging.finish(db, job, 'done', '下载完成，已暂存 2 项。')
         self.assertTrue(await self.bot.admin_panel.file_download_ready(UID, job, '下载完成，已暂存 2 项。'))
         self.assertEqual(self.page.id, current)
         self.assertTrue(self.button('暂存文件列表'))
         self.assertFalse(await self.bot.admin_panel.file_download_ready(UID, job, '重复回执'))
+        await self.click('返回下载暂存')
+        await self.click('下载文件任务')
+        record = staging.recent(UID)[0]
+        self.assertIn(f'#{job} 下载 · 已完成', self.page.raw_text)
+        self.assertIn(f'原帖链接：{source_link}', self.page.raw_text)
+        for label, timestamp in (('提交时间', record.created_at), ('结束时间', record.finished_at)):
+            shown = datetime.fromtimestamp(timestamp).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
+            self.assertIn(f'{label}：{shown}', self.page.raw_text)
+
+    async def test_download_jobs_show_link_for_records_created_before_timestamps(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source_link = f'https://t.me/c/{SOURCE}/88?single'
+        with closing(sqlite3.connect(root / 'file_staging.sqlite3')) as db, db:
+            db.execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, "
+                       "kind TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', "
+                       "ready REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)")
+            db.execute("INSERT INTO jobs(owner,kind,state,payload) VALUES(?,'download','done',?)",
+                       (UID, json.dumps({'link': source_link, 'album': False})))
+        self.bot.file_staging = FileStaging(self.bot, root, root)
+        await self.click('📥 下载暂存')
+        await self.click('下载文件任务')
+        self.assertIn(f'原帖链接：{source_link}', self.page.raw_text)
+        self.assertIn('提交时间：未记录', self.page.raw_text)
+        self.assertIn('结束时间：未记录', self.page.raw_text)
 
     async def test_protected_album_download_preserves_filenames_and_channel_prefix(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -511,7 +539,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         for item in items:
             with staging.open_media(staging.get(item['id'])) as media:
                 self.assertEqual(media.read(), b'12345678')
-        self.assertEqual(staging.recent(UID)[0][2], 'done')
+        self.assertEqual(staging.recent(UID)[0].state, 'done')
         self.assertIn('已完成 0/3 项', snapshots[0])
         self.assertIn('4 B / 8 B · 50%', snapshots[0])
         self.assertIn('已完成 2/3 项', snapshots[2])
@@ -549,7 +577,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                                ('publish', 'done'), ('download', 'working')]])
         staging.start()
         try:
-            jobs = [(kind, state) for _, kind, state, _ in reversed(staging.recent(UID))]
+            jobs = [(job.kind, job.state) for job in reversed(staging.recent(UID))]
             self.assertEqual(jobs, [('publish', 'failed'), ('publish', 'failed'), ('publish', 'review'),
                                     ('publish', 'done'), ('download', 'pending')])
         finally:

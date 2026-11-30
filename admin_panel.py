@@ -5,6 +5,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import partial
 from html import escape
 from http.client import HTTPException
@@ -26,6 +27,7 @@ PROMPT = '⌨️ 管理面板输入｜'
 TTL = 300
 VERSION_CACHE_TTL = 300
 VERSION_RETRY_TTL = 60
+FILE_JOBS_LABEL = '下载文件任务'
 HOME = [[('📖 使用向导', 'help')],
         [('📥 下载暂存', 'files:downloads')],
         [('🎯 目标频道', 'target'), ('📡 监听频道', 'monitor')],
@@ -610,7 +612,7 @@ class AdminPanel:
             s.file_link = ''
             s.stage = f'file-wait:{job}'
             await self._screen(s, f'📥 下载任务 #{job} 已入队。完成后 Bot 会通知。', [
-                [('查看文件任务', 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
+                [(FILE_JOBS_LABEL, 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
         elif action == 'jobs':
             await self._screen(s, self._file_jobs_text(s.owner), [
                 [('刷新', 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
@@ -669,13 +671,25 @@ class AdminPanel:
         await self._screen(s, '\n'.join(lines), rows)
 
     def _file_jobs_text(self, owner):
+        def local_time(value):
+            if value is None:
+                return '未记录'
+            return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
+
         states = {'pending': '等待执行', 'working': '执行中', 'sending': '发送中',
                   'done': '已完成', 'failed': '失败', 'review': '待核对'}
-        lines = ['文件任务']
-        for job, kind, state, result in self.bot.file_staging.recent(owner):
-            label = '下载' if kind == 'download' else '历史发布'
-            lines.append(f'\n#{job} {label} · {states[state]}' + (f'\n{result}' if result else ''))
-        return '\n'.join(lines) if len(lines) > 1 else '暂无文件任务。'
+        lines = [FILE_JOBS_LABEL]
+        for job in self.bot.file_staging.recent(owner):
+            label = '下载' if job.kind == 'download' else '历史发布'
+            lines.append(f'\n#{job.id} {label} · {states[job.state]}')
+            if job.kind == 'download':
+                lines.append(f'提交时间：{local_time(job.created_at)}')
+                if job.state in ('done', 'failed'):
+                    lines.append(f'结束时间：{local_time(job.finished_at)}')
+                lines.append(f'原帖链接：{job.link or "未记录"}')
+            if job.result:
+                lines.append(job.result)
+        return '\n'.join(lines) if len(lines) > 1 else '暂无下载文件任务。'
 
     async def file_download_progress(self, owner, job, progress):
         async with self._lock(owner):
@@ -735,7 +749,7 @@ class AdminPanel:
         if stage == 'file-download':
             await self._prompt_with_cancel(
                 s, text, '📥 下载暂存\n\n回复 Telegram 帖子链接，输入 5 分钟内有效。',
-                actions=[('查看文件任务', 'files:jobs'), ('暂存文件列表', 'files:list:0')],
+                actions=[(FILE_JOBS_LABEL, 'files:jobs'), ('暂存文件列表', 'files:list:0')],
             )
             return
         if stage in ('export', 'end'):

@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import tempfile
 import time
+from typing import NamedTuple
 
 from pyrogram import errors
 from pyrogram.raw import types
@@ -36,6 +37,16 @@ FILENAME_SEPARATORS = frozenset('/\\:*?"<>|')
 TDL_DOWNLOAD_STATS = re.compile(r'\[\s*([0-9]{1,15}(?:\.[0-9]{1,3})?) (B|KB|MB|GB|TB)(?=\s+in\s|;|\])')
 TERMINAL_ESCAPE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 PROGRESS_INTERVAL = 4
+
+
+class FileJob(NamedTuple):
+    id: int
+    kind: str
+    state: str
+    result: str
+    link: str | None
+    created_at: float | None
+    finished_at: float | None
 
 
 def mounted_downloads():
@@ -120,7 +131,13 @@ class FileStaging:
             db.execute('CREATE INDEX IF NOT EXISTS files_by_job ON files(job DESC, id)')
             db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, '
                        'kind TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL DEFAULT \'\', '
-                       'ready REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)')
+                       'ready REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, '
+                       'created_at REAL, finished_at REAL)')
+            columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
+            if 'created_at' not in columns:
+                db.execute('ALTER TABLE jobs ADD COLUMN created_at REAL')
+            if 'finished_at' not in columns:
+                db.execute('ALTER TABLE jobs ADD COLUMN finished_at REAL')
 
     def connect(self):
         return sqlite3.connect(self.db_path)
@@ -147,16 +164,21 @@ class FileStaging:
 
     def enqueue_download(self, owner, link, *, album):
         with closing(self.connect()) as db, db:
-            job = db.execute("INSERT INTO jobs(owner,kind,state,payload) VALUES(?,'download','pending',?)",
-                             (owner, json.dumps({'link': link, 'album': album}))).lastrowid
+            job = db.execute("INSERT INTO jobs(owner,kind,state,payload,created_at) VALUES(?,'download','pending',?,?)",
+                             (owner, json.dumps({'link': link, 'album': album}), time.time())).lastrowid
         self.wake.set()
         return job
 
     def recent(self, owner):
         with closing(self.connect()) as db:
-            rows = db.execute('SELECT id,kind,state,result FROM jobs WHERE owner=? ORDER BY id DESC LIMIT 5', (owner,))
-            return [(job, kind, state, self.progress.get(job, result) if state == 'working' else result)
-                    for job, kind, state, result in rows]
+            rows = db.execute(
+                "SELECT id,kind,state,result,CASE WHEN kind='download' AND json_valid(payload) "
+                "THEN json_extract(payload,'$.link') END,created_at,finished_at "
+                "FROM jobs WHERE owner=? ORDER BY id DESC LIMIT 5", (owner,),
+            )
+            return [FileJob(job, kind, state, self.progress.get(job, result) if state == 'working' else result,
+                            link if isinstance(link, str) else None, created_at, finished_at)
+                    for job, kind, state, result, link, created_at, finished_at in rows]
 
     @staticmethod
     def decode_files(rows):
@@ -331,7 +353,8 @@ class FileStaging:
 
     @staticmethod
     def finish(db, job, state, result):
-        db.execute('UPDATE jobs SET state=?,result=? WHERE id=?', (state, result, job))
+        finished_at = time.time() if state in ('done', 'failed') else None
+        db.execute('UPDATE jobs SET state=?,result=?,finished_at=? WHERE id=?', (state, result, finished_at, job))
 
     async def report_progress(self, owner, job):
         last = None
