@@ -1,6 +1,7 @@
 """Private admin UI. Callback payloads are opaque; only the current screen owns its actions."""
 import asyncio
 import logging
+import re
 import secrets
 import sqlite3
 import time
@@ -14,7 +15,8 @@ from pyrogram import errors
 from pyrogram.raw import types
 
 from telegram_client import Button
-from file_staging import PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
+from channel_input import parse_reference
+from file_staging import MAX_DOWNLOAD_RANGE, PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
 from forward_records import PAGE_SIZE, history_list, history_detail
 import update_bridge
 from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
@@ -28,6 +30,11 @@ TTL = 300
 VERSION_CACHE_TTL = 300
 VERSION_RETRY_TTL = 60
 FILE_JOBS_LABEL = '下载文件任务'
+FILE_STATES = {'pending': '等待执行', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
+               'sending': '发送中', 'done': '已完成', 'failed': '失败', 'review': '待核对'}
+DOWNLOAD_USAGE = ('用法：/download · /download <原帖链接> · /download <频道名称或 ID> <起始ID-结束ID>'
+                  '\n/download tasks · /download pause <任务ID|all> · /download resume <任务ID|all>'
+                  ' · /download restart <任务ID>')
 HOME = [[('📖 使用向导', 'help')],
         [('📥 下载暂存', 'files:downloads')],
         [('🎯 目标频道', 'target'), ('📡 监听频道', 'monitor')],
@@ -49,6 +56,9 @@ QUESTIONS = {
     'pair-add': '请回复两个频道，用逗号分隔，顺序为「源频道,目标频道」。支持 ID、@用户名和 t.me 链接。',
     'pair-edit': '请回复新的目标频道 ID、@用户名或 t.me 链接。',
     'file-download': '请回复要下载的 Telegram 帖子链接，例如 https://t.me/c/1234567890/42。',
+    'file-range': ('请回复「频道名称或频道 ID + 消息 ID 范围」。\n'
+                   '例如：素材频道 100-120 或 -1001234567890 100-120。\n'
+                   '也可以发送同一频道的起止原帖链接，用空格分隔。'),
 }
 CHANNEL_INPUT_TITLES = {
     'target': '🎯 更换目标频道',
@@ -84,7 +94,8 @@ class Session:
     pair_revision: int = 0
     pair_source: int | None = None
     pair_titles: tuple[str, str] = ('', '')
-    file_link: str = ''
+    file_plan: dict | None = None
+    file_range: tuple[int, int] | None = None
     file_selection: set[str] = field(default_factory=set)
     file_cleanup: frozenset[str] = frozenset()
 
@@ -603,20 +614,53 @@ class AdminPanel:
             return
         action, *args = parts
         if action == 'downloads':
+            s.file_plan = None
+            await self._screen(s, '📥 下载暂存', [
+                [('按原帖链接下载', 'files:link'), ('按消息 ID 范围下载', 'files:range')],
+                [(FILE_JOBS_LABEL, 'files:jobs'), ('暂存文件列表', 'files:list:0')], BACK,
+            ])
+        elif action == 'link':
             await self._prompt(s, 'file-download')
-        elif action in ('single', 'album'):
-            if not s.file_link:
+        elif action == 'range':
+            await self._prompt(s, 'file-range')
+        elif action == 'range-source' and s.file_range is not None:
+            first, last = s.file_range
+            s.file_range = None
+            await self._file_preview(s, source=int(args[0]), first=first, last=last)
+        elif action in ('single', 'submit'):
+            if not s.file_plan:
                 await self._result(s, '下载链接已失效，请重新输入。')
                 return
-            job = staging.enqueue_download(s.owner, s.file_link, album=action == 'album')
-            s.file_link = ''
+            plan, s.file_plan = s.file_plan, None
+            if action == 'single':
+                plan = {**plan, 'items': [item for item in plan['items'] if item['mid'] == plan['anchor']],
+                        'groups': 0, 'expanded': [], 'incomplete': False}
+            if plan['incomplete']:
+                await self._result(s, '无法确认相册的全部文件。请重试，或只下载当前这一项。')
+                return
+            job = staging.enqueue_download(s.owner, plan.get('link'), plan=plan)
+            paused = '下载队列当前暂停，恢复后将开始处理。' if staging.queue_paused() else '完成后 Bot 会通知。'
             s.stage = f'file-wait:{job}'
-            await self._screen(s, f'📥 下载任务 #{job} 已入队。完成后 Bot 会通知。', [
+            await self._screen(s, f'📥 下载任务 #{job} 已入队。{paused}', [
                 [(FILE_JOBS_LABEL, 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
         elif action == 'jobs':
-            await self._screen(s, self._file_jobs_text(s.owner), [
-                [('刷新', 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
-            s.stage = 'file-jobs'
+            await self._file_jobs(s)
+        elif action == 'job':
+            await self._file_job(s, int(args[0]))
+        elif action in ('pause-all', 'resume-all'):
+            paused = action == 'pause-all'
+            staging.set_queue_paused(paused)
+            if paused:
+                counts = staging.queue_counts()
+                notice = (f'⏸ 下载队列已暂停。有 {counts.get("paused", 0)} 项已单独暂停，'
+                          f'另有 {counts.get("pending", 0)} 项排队等待。')
+                if counts.get('working') or counts.get('pausing'):
+                    notice += '\n正在暂停当前下载，已完成的文件会保留。'
+            else:
+                notice = '▶️ 下载队列已恢复，将按队列顺序继续下载。'
+            await self._file_jobs(s, notice)
+        elif action in ('pause', 'resume', 'restart', 'restart-yes'):
+            await self._file_control(s, int(args[0]), action)
         elif action in ('list', 'toggle'):
             if action == 'toggle':
                 file_id, page = args
@@ -648,6 +692,111 @@ class AdminPanel:
         else:
             await self._result(s, '操作已失效，请返回面板。')
 
+    async def download_command(self, event, args):
+        uid = event.sender_id
+        if event.chat_id != uid:
+            await event.respond('请在与 Bot 的私聊中使用 /download。', link_preview=False)
+            return
+        async with self._lock(uid):
+            if not self.allowed(uid):
+                return
+            current = self.sessions.get(uid)
+            s = current if current and not current.prompt_id and not current.result_receipt else Session(uid)
+            if current:
+                self._end_wait(current)
+            s.command, s.stage, s.expires = (), '', 0
+            s.file_plan = s.file_range = None
+            if getattr(self.bot, 'file_staging', None) is None:
+                await self._result(s, '文件暂存区尚未配置。请为容器挂载 /downloads。')
+                return
+            if not args:
+                await self._files_action(s, ['downloads'])
+            elif args == ['tasks']:
+                await self._files_action(s, ['jobs'])
+            elif args[0] in ('pause', 'resume', 'restart'):
+                if len(args) == 2 and args[1] == 'all' and args[0] != 'restart':
+                    await self._files_action(s, [args[0] + '-all'])
+                elif len(args) == 2 and re.fullmatch(r'[1-9][0-9]{0,18}', args[1]) and int(args[1]) < 2**63:
+                    await self._files_action(s, args)
+                else:
+                    await self._result(s, DOWNLOAD_USAGE)
+            elif len(args) == 1 and args[0].lower().startswith('https://t.me/'):
+                await self._file_preview(s, link=args[0])
+            else:
+                await self._file_range_input(s, ' '.join(args))
+
+    async def _file_range_input(self, s, value):
+        parts = value.split()
+        try:
+            if len(parts) == 2 and all(part.lower().startswith('https://t.me/') for part in parts):
+                source, first = parse_link(parts[0])
+                other, last = parse_link(parts[1])
+                if source != other:
+                    source, _ = await self.bot.resolve_channel(parts[0])
+                    other, _ = await self.bot.resolve_channel(parts[1])
+                    if source != other:
+                        raise ValueError('起止链接必须来自同一频道。')
+            else:
+                matched = re.fullmatch(r'(.+?)\s+([1-9][0-9]{0,9})\s*[-–]\s*([1-9][0-9]{0,9})', value)
+                if not matched:
+                    raise ValueError(QUESTIONS['file-range'])
+                name, first, last = matched.groups()
+                first, last = int(first), int(last)
+                if not 0 < first <= last < 2**31 or last - first >= MAX_DOWNLOAD_RANGE:
+                    raise ValueError(f'消息 ID 范围无效，每次最多 {MAX_DOWNLOAD_RANGE} 个 ID（含起止）。')
+                try:
+                    source = parse_reference(name).peer
+                except ValueError:
+                    channels = [cid for cid, title in self.bot.channel_names.items()
+                                if ' '.join(title.split()).casefold() == ' '.join(name.split()).casefold()]
+                    if not channels:
+                        raise ValueError('找不到此频道名称，请输入数字 ID、@用户名或原帖链接。') from None
+                    if len(channels) > 1:
+                        s.file_range = first, last
+                        rows = [[(self.bot.channel_label(cid, name_limit=32), f'files:range-source:{cid}')]
+                                for cid in sorted(channels)[:20]]
+                        await self._screen(s, '找到同名频道，请按 ID 选择来源。', [
+                            *rows, [('⬅️ 取消并返回', 'files:downloads')],
+                        ], replace=True)
+                        self._arm_wait(s)
+                        return
+                    source = channels[0]
+            await self._file_preview(s, source=source, first=first, last=last)
+        except ValueError as exc:
+            await self._result(s, f'❌ {exc}')
+
+    async def _file_preview(self, s, **source):
+        try:
+            plan = await asyncio.wait_for(self.bot.file_staging.plan(**source), timeout=30)
+        except ValueError as exc:
+            await self._result(s, f'❌ {exc}')
+            return
+        except (errors.RPCError, TimeoutError, OSError):
+            await self._result(s, '暂时无法读取源频道，请稍后重试。')
+            return
+        s.file_plan = plan
+        count = len(plan['items'])
+        if plan['range']:
+            first, last = plan['range']
+            text = (f'📥 范围下载确认\n来源：{plan["title"]}（{plan["channel"]}）\n'
+                    f'消息 ID：{first}–{last}（含起止）\n共 {count} 个文件，包含 {plan["groups"]} 组相册。')
+            if plan['expanded']:
+                text += '\n一并下载范围外的相册成员：' + '、'.join(map(str, plan['expanded']))
+            rows = [[(f'确认下载（{count} 项）', 'files:submit'), ('修改范围', 'files:range')]]
+        else:
+            text = f'📥 下载确认\n原帖链接：{plan["link"]}'
+            if plan['incomplete']:
+                text += '\n无法确认相册的全部文件。你可以重试，或只下载当前这一项。'
+                rows = [[('只下载此项', 'files:single')]]
+            elif plan['groups']:
+                text += f'\n已识别为相册，共 {count} 个文件。'
+                rows = [[(f'下载整组（{count} 项）', 'files:submit'), ('只下载此项', 'files:single')]]
+            else:
+                text += f'\n共 {count} 个文件。'
+                rows = [[('确认下载', 'files:submit')]]
+        await self._screen(s, text, [*rows, [('⬅️ 取消并返回', 'files:downloads')]], replace=True)
+        self._arm_wait(s)
+
     async def _file_list(self, s, staging, page, *, notice=''):
         files, page, total = staging.files(page=page)
         rows, lines = [], [f'暂存文件列表 · {total} 项']
@@ -670,33 +819,121 @@ class AdminPanel:
         rows.append([('返回下载暂存', 'files:downloads'), *BACK])
         await self._screen(s, '\n'.join(lines), rows)
 
-    def _file_jobs_text(self, owner):
+    async def _file_jobs(self, s, notice=''):
+        staging = self.bot.file_staging
+        records = staging.recent(s.owner)
+        paused = staging.queue_paused()
+        rows = [[(f'#{record.id} 详情', f'files:job:{record.id}')] for record in records if record.kind == 'download']
+        rows.append([('▶️ 恢复全部下载', 'files:resume-all')] if paused else
+                    [('⏸ 暂停全部下载', 'files:pause-all')])
+        rows.extend([[('刷新', 'files:jobs'), ('返回下载暂存', 'files:downloads')], BACK])
+        await self._screen(s, self._file_jobs_text(s.owner, records=records, notice=notice), rows)
+        s.stage = 'file-jobs'
+
+    async def _file_job(self, s, job, notice=''):
+        try:
+            record = self.bot.file_staging.job(s.owner, job)
+        except ValueError as exc:
+            await self._file_jobs(s, f'❌ {exc}')
+            return
+        rows = []
+        if record.state in ('pending', 'working'):
+            rows.append([('⏸ 暂停下载', f'files:pause:{job}')])
+        if record.state in ('paused', 'failed'):
+            rows.append([('▶️ 恢复下载', f'files:resume:{job}'), ('🔄 重新开始…', f'files:restart:{job}')])
+        if record.state == 'done':
+            rows.append([('🔄 重新下载…', f'files:restart:{job}')])
+        rows.append([('刷新', f'files:job:{job}'), ('⬅️ 返回任务列表', 'files:jobs')])
+        await self._screen(s, self._file_jobs_text(s.owner, records=[record], notice=notice), rows)
+        s.stage = f'file-job:{job}'
+
+    async def _file_control(self, s, job, action):
+        staging = self.bot.file_staging
+        try:
+            record = staging.job(s.owner, job)
+            if action == 'restart':
+                if record.state not in ('paused', 'failed', 'done'):
+                    raise ValueError('任务当前不能重新下载。')
+                text = (f'将为任务 #{job} 创建新的下载任务，已暂存的文件会保留。' if record.state == 'done'
+                        else f'将从第 1 项重新下载任务 #{job}。确认后会清除本次未完成任务的暂存进度。')
+                await self._screen(s, text, [[('确认重新下载', f'files:restart-yes:{job}'),
+                                             ('⬅️ 取消并返回', f'files:job:{job}')]])
+                self._arm_wait(s)
+                return
+            if action == 'restart-yes':
+                new_job = staging.control(s.owner, job, 'restart')
+                await self._file_job(s, new_job, f'🔄 下载任务 #{new_job} 已入队，将从第 1 项开始。')
+                return
+            state = staging.control(s.owner, job, action)
+        except ValueError as exc:
+            await self._file_jobs(s, f'❌ {exc}')
+            return
+        if action == 'pause':
+            notice = (f'正在暂停下载任务 #{job}，已完成的文件会保留。' if state == 'pausing'
+                      else f'⏸ 下载任务 #{job} 已暂停。')
+        elif staging.queue_paused():
+            notice = f'下载任务 #{job} 已重新入队。下载队列当前暂停，恢复后将开始处理。'
+        elif record.plan.get('items') and record.completed == len(record.plan['items']):
+            notice = f'▶️ 下载任务 #{job} 已重新入队，将整理已完成的文件。'
+        else:
+            notice = f'▶️ 下载任务 #{job} 已重新入队，将从第 {record.completed + 1} 项继续。'
+        await self._file_job(s, job, notice)
+
+    def _file_jobs_text(self, owner, *, records=None, notice=''):
         def local_time(value):
             if value is None:
                 return '未记录'
             return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
 
-        states = {'pending': '等待执行', 'working': '执行中', 'sending': '发送中',
-                  'done': '已完成', 'failed': '失败', 'review': '待核对'}
+        staging = self.bot.file_staging
+        if records is None:
+            records = staging.recent(owner)
+        paused = staging.queue_paused()
         lines = [FILE_JOBS_LABEL]
-        for job in self.bot.file_staging.recent(owner):
+        if notice:
+            lines.append(notice)
+        if paused:
+            lines.append('⏸ 下载队列当前暂停。')
+        for job in records:
             label = '下载' if job.kind == 'download' else '历史发布'
-            lines.append(f'\n#{job.id} {label} · {states[job.state]}')
+            state = FILE_STATES[job.state]
+            if paused and job.state == 'pending':
+                state = '全局暂停，排队等待'
+            elif paused and job.state == 'working':
+                state = '正在暂停'
+            lines.append(f'\n#{job.id} {label} · {state}')
             if job.kind == 'download':
                 lines.append(f'提交时间：{local_time(job.created_at)}')
                 if job.state in ('done', 'failed'):
                     lines.append(f'结束时间：{local_time(job.finished_at)}')
-                lines.append(f'原帖链接：{job.link or "未记录"}')
+                if job.plan.get('range'):
+                    first, last = job.plan['range']
+                    channel = job.plan['channel']
+                    lines.append(f'来源：{job.plan["title"]}（{channel}）\n消息 ID：{first}–{last}（含起止）')
+                    lines.append(f'原帖范围：https://t.me/c/{channel}/{first} → https://t.me/c/{channel}/{last}')
+                else:
+                    lines.append(f'原帖链接：{job.link or "未记录"}')
+                if job.plan.get('items') and job.state != 'working':
+                    lines.append(f'已完成 {job.completed}/{len(job.plan["items"])} 项。')
             if job.result:
                 lines.append(job.result)
-        return '\n'.join(lines) if len(lines) > 1 else '暂无下载文件任务。'
+        if not records:
+            lines.append('暂无下载文件任务。')
+        return '\n'.join(lines)
 
     async def file_download_progress(self, owner, job, progress):
         async with self._lock(owner):
             s = self.sessions.get(owner)
-            if not self.allowed(owner) or not s or not s.mid or s.stage not in ('file-jobs', f'file-wait:{job}'):
+            if not self.allowed(owner) or not s or not s.mid or s.stage not in (
+                    'file-jobs', f'file-wait:{job}', f'file-job:{job}'):
                 return False
-            text = self._file_jobs_text(owner) if s.stage == 'file-jobs' else f'📥 下载任务 #{job}\n\n{progress}'
+            if s.stage == f'file-job:{job}':
+                if self.bot.file_staging.job(owner, job).state != 'working':
+                    await self._file_job(s, job, progress)
+                    return True
+                text = self._file_jobs_text(owner, records=[self.bot.file_staging.job(owner, job)])
+            else:
+                text = self._file_jobs_text(owner) if s.stage == 'file-jobs' else f'📥 下载任务 #{job}\n\n{progress}'
             try:
                 # Omit reply markup so existing callback buttons keep their original tokens.
                 await self.bot.client.edit_message(owner, s.mid, self._fit(text), parse_mode=None, link_preview=False)
@@ -709,6 +946,9 @@ class AdminPanel:
             s = self.sessions.get(owner)
             if not self.allowed(owner) or not s:
                 return False
+            if s.stage == f'file-job:{job}' and s.mid:
+                await self._file_job(s, job, result)
+                return True
             if s.stage == 'file-jobs' and s.mid:
                 try:
                     await self.bot.client.edit_message(owner, s.mid, self._fit(self._file_jobs_text(owner)),
@@ -746,10 +986,10 @@ class AdminPanel:
                       else f'当前目标：{self.bot.channel_label(s.guard)}')
             await self._prompt_with_cancel(s, text, f'🔄 手动同步\n\n只更新已映射的目标帖，不另发。输入 5 分钟内有效。\n{target}')
             return
-        if stage == 'file-download':
+        if stage in ('file-download', 'file-range'):
             await self._prompt_with_cancel(
-                s, text, '📥 下载暂存\n\n回复 Telegram 帖子链接，输入 5 分钟内有效。',
-                actions=[(FILE_JOBS_LABEL, 'files:jobs'), ('暂存文件列表', 'files:list:0')],
+                s, text, '📥 下载暂存\n\n输入 5 分钟内有效。',
+                cancel_action='files:downloads',
             )
             return
         if stage in ('export', 'end'):
@@ -762,9 +1002,9 @@ class AdminPanel:
             reply_to=reply_to,
         )
 
-    async def _prompt_with_cancel(self, s, text, description, *, reply_to=None, actions=()):
+    async def _prompt_with_cancel(self, s, text, description, *, reply_to=None, actions=(), cancel_action='home'):
         client = self.bot.client
-        rows = ([actions] if actions else []) + [[('⬅️ 取消并返回', 'home')]]
+        rows = ([actions] if actions else []) + [[('⬅️ 取消并返回', cancel_action)]]
         controls = await client.send_message(
             s.owner, PROMPT + description,
             buttons=self._keyboard(s, rows), parse_mode=None, link_preview=False,
@@ -853,16 +1093,11 @@ class AdminPanel:
             return
         if stage == 'file-download':
             s.stage, s.expires = '', 0
-            try:
-                parse_link(value)
-            except ValueError as exc:
-                await result(f'❌ {exc}')
-                return
-            s.file_link = value
-            await self._screen(s, f'下载来源：{value}\n\n相册链接可下载整组，也可只下载这一项。', [
-                [('下载整组', 'files:album'), ('只下载这一项', 'files:single')],
-                [('取消', 'files:downloads')]], replace=True)
-            s.expires = time.monotonic() + TTL
+            await self._file_preview(s, link=value)
+            return
+        if stage == 'file-range':
+            s.stage, s.expires = '', 0
+            await self._file_range_input(s, value)
             return
         if ((stage == 'sync' and self._snapshot(('/resync',)) != s.guard)
                 or (stage in ('export', 'end') and self.bot.target_chat_id != s.guard)):

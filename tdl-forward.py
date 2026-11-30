@@ -1101,7 +1101,14 @@ https://t.me/channel_name/42
 /help — 查看使用向导
 
 📁 文件暂存
-「📥 下载暂存」输入原帖链接，可下载整组相册或单项。
+「📥 下载暂存」可按原帖链接或消息 ID 范围下载，自动识别相册。
+/download — 打开下载暂存菜单
+/download <原帖链接> — 预览单帖或相册
+/download <频道名称或 ID> <起始ID-结束ID> — 预览范围内的媒体
+/download tasks — 查看下载任务
+/download pause <任务ID 或 all> — 暂停下载
+/download resume <任务ID 或 all> — 恢复下载
+/download restart <任务ID> — 确认后重新下载
 在 Bot 的暂存文件列表清理文件。WebUI 的「文件暂存区」可预览已下载的图片和视频。
 
 💡 频道设置支持裸 ID、标记 ID、@用户名和 t.me 链接。频道备注仅供显示。
@@ -3130,6 +3137,10 @@ class TelegramBot:
         if parts[0] == '/help':
             await self.show_admin_page(event, guide=True)
             return True
+        if parts[0] == '/download':
+            if not self._stopping:
+                await self.admin_panel.download_command(event, parts[1:])
+            return True
 
         async def respond(text, **kwargs):
             if parts[0] in ('/channelname', '/showto', '/forwardto', '/monitor', '/resync'):
@@ -3663,9 +3674,10 @@ class TelegramBot:
                 match = (re.fullmatch(r"(/[A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?", parts[0])
                          if parts and not forwarded and not event.out else None)
                 command = match[1].lower() if match else None
-                # Telegram may leave ForceReply selected when an administrator uses /start to recover.
-                private_start = command == '/start' and event.chat_id == event.sender_id and event.sender_id in ADMIN_IDS
-                if not private_start and await self.admin_panel.reply(event):
+                # Keep recovery and download controls available while ForceReply is selected.
+                private_control = (command in ('/start', '/download') and event.chat_id == event.sender_id
+                                   and event.sender_id in ADMIN_IDS)
+                if not private_control and await self.admin_panel.reply(event):
                     return  # Other prompt replies must never fall through to commands or forwarding.
                 if command:
                     if not await self.command_is_for_me(match[2]):

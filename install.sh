@@ -206,7 +206,7 @@ def check_queue(data):
     if staging.exists():
         db = sqlite3.connect(staging.as_uri() + '?mode=ro', uri=True)
         try:
-            if db.execute("SELECT 1 FROM jobs WHERE state IN ('pending','working','sending') LIMIT 1").fetchone():
+            if db.execute("SELECT 1 FROM jobs WHERE state IN ('pending','working','pausing','sending') LIMIT 1").fetchone():
                 raise RuntimeError('文件任务未完成，未切换镜像。请在 Bot 的「下载暂存 → 下载文件任务」查看。')
         finally:
             db.close()

@@ -458,14 +458,18 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)
         await self.click('📥 下载暂存')
+        self.assertTrue(self.button('下载文件任务'))
+        await self.click('按原帖链接下载')
         self.assertIsInstance(self.session.prompt.buttons, types.ReplyKeyboardForceReply)
         self.assertIn('请回复要下载的 Telegram 帖子链接', self.session.prompt.raw_text)
         self.assertTrue(self.session.sync_controls_mid)
         self.assertTrue(self.button('⬅️ 取消并返回'))
-        self.assertTrue(self.button('下载文件任务'))
         source_link = f'https://t.me/c/{SOURCE}/99'
+        members = [photo(mid, group=7) for mid in (99, 100)]
+        self.client.get_messages.side_effect = lambda _, ids: members if isinstance(ids, list) else members[0]
         await self.reply(source_link)
-        await self.click('下载整组')
+        self.assertIn('已识别为相册，共 2 个文件', self.page.raw_text)
+        await self.click('下载整组（2 项）')
         job = staging.recent(UID)[0].id
         current = self.page.id
         jobs_button = self.button('下载文件任务')
@@ -502,6 +506,107 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'原帖链接：{source_link}', self.page.raw_text)
         self.assertIn('提交时间：未记录', self.page.raw_text)
         self.assertIn('结束时间：未记录', self.page.raw_text)
+
+    async def test_range_download_matches_name_and_id_and_confirms_album_boundary(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        self.bot.channel_names = {SOURCE: '素材 频道', SOURCE + 1: '素材 频道'}
+        posts = [photo(99, group=8), photo(100, group=8), photo(102)]
+        self.client.get_messages.side_effect = lambda _, ids: [post for post in posts if post.id in ids]
+        await self.text('/download 素材 频道 100-102')
+        self.assertIn('找到同名频道', self.page.raw_text)
+        await self.click(f'素材 频道（{SOURCE}）')
+        self.assertIn('一并下载范围外的相册成员：99', self.page.raw_text)
+        self.assertFalse(staging.recent(UID))
+        await self.text(f'/download -100{SOURCE} 100-102')
+        self.assertIn(f'来源：素材 频道（{SOURCE}）', self.page.raw_text)
+        await self.click('确认下载（3 项）')
+        task = staging.recent(UID)[0]
+        self.assertEqual([item['mid'] for item in task.plan['items']], [99, 100, 102])
+        self.assertEqual(task.plan['range'], [100, 102])
+        await self.text('/download tasks')
+        self.assertIn('消息 ID：100–102（含起止）', self.page.raw_text)
+
+    async def test_download_commands_control_global_and_individual_pause(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        own = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/99')
+        other = staging.enqueue_download(90, f'https://t.me/c/{SOURCE}/100')
+        await self.text(f'/download pause {other}')
+        self.assertIn('找不到这个下载任务', self.page.raw_text)
+        await self.text(f'/download pause {own}')
+        self.assertEqual(staging.job(UID, own).state, 'paused')
+        await self.text('/download pause all')
+        self.assertTrue(staging.queue_paused())
+        self.assertIn('下载队列已暂停', self.page.raw_text)
+        await self.click('▶️ 恢复全部下载')
+        self.assertEqual(staging.job(UID, own).state, 'paused')
+        await self.text(f'/download restart {own}')
+        self.assertIn('将从第 1 项重新下载', self.page.raw_text)
+        self.assertEqual(staging.job(UID, own).state, 'paused')
+        await self.click('确认重新下载')
+        self.assertEqual(staging.job(UID, own).state, 'pending')
+
+    async def test_download_worker_keeps_checkpoints_across_pause_and_restart(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        members = [photo(mid, group=7) for mid in (99, 100)]
+        self.client.get_messages.side_effect = lambda _, ids: members if isinstance(ids, list) else members[0]
+        link = f'https://t.me/c/{SOURCE}/99'
+        plan = await staging.plan(link=link)
+        job = staging.enqueue_download(UID, link, plan=plan)
+        second_started = asyncio.Event()
+        calls = []
+
+        async def download(url, path, *, on_progress):
+            mid = int(url.rsplit('/', 1)[1])
+            calls.append(mid)
+            if mid == 100 and not second_started.is_set():
+                Path(path).write_bytes(b'partial')
+                second_started.set()
+                await asyncio.Future()
+            Path(path).write_bytes(b'12345678')
+
+        async def wait_for_state(service, state, task_id=job):
+            async def poll():
+                while service.job(UID, task_id).state != state:
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(poll(), 3)
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=download)
+        staging.start()
+        await asyncio.wait_for(second_started.wait(), 3)
+        self.assertEqual(staging.control(UID, job, 'pause'), 'pausing')
+        await wait_for_state(staging, 'paused')
+        self.assertEqual(staging.job(UID, job).completed, 1)
+        self.assertEqual(staging.files()[2], 0)
+        staging.set_queue_paused(True)
+        await staging.stop()
+        restarted = self.bot.file_staging = FileStaging(self.bot, root, root)
+        self.assertTrue(restarted.queue_paused())
+        self.assertEqual(restarted.job(UID, job).state, 'paused')
+        restarted.start()
+        restarted.control(UID, job, 'resume')
+        self.assertEqual(restarted.job(UID, job).state, 'pending')
+        restarted.set_queue_paused(False)
+        await wait_for_state(restarted, 'done')
+        self.assertEqual(calls, [99, 100, 100])
+        self.assertEqual(restarted.files()[2], 2)
+        active = asyncio.Event()
+
+        async def running_again(*args, **kwargs):
+            active.set()
+            await asyncio.Future()
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=running_again)
+        restarted.set_queue_paused(True)
+        new_job = restarted.control(UID, job, 'restart')
+        self.assertNotEqual(new_job, job)
+        restarted.set_queue_paused(False)
+        await asyncio.wait_for(active.wait(), 3)
+        restarted.set_queue_paused(True)
+        await wait_for_state(restarted, 'pending', new_job)
+        self.assertEqual(restarted.files()[2], 2)
 
     async def test_protected_album_download_preserves_filenames_and_channel_prefix(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

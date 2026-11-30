@@ -7,10 +7,8 @@ import logging
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 import stat
-import tempfile
 import time
 from typing import NamedTuple
 
@@ -28,6 +26,8 @@ DOWNLOADS = Path('/downloads')
 PAGE_SIZE = 7
 PREVIEW_PAGE_SIZE = 24
 MAX_ALBUM = 10
+MAX_DOWNLOAD_RANGE = 500
+ALBUM_WINDOW = 19
 PREVIEW_TYPES = frozenset({
     'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif',
     'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime',
@@ -47,6 +47,8 @@ class FileJob(NamedTuple):
     link: str | None
     created_at: float | None
     finished_at: float | None
+    plan: dict
+    completed: int
 
 
 def mounted_downloads():
@@ -70,7 +72,10 @@ def parse_link(link):
 
 
 def media_info(post):
-    key = media_key(post)
+    try:
+        key = media_key(post)
+    except ValueError as exc:
+        raise ValueError('该消息的媒体类型暂不支持下载。') from exc
     if key.startswith('photo:'):
         return {'name': '照片.jpg', 'mime': 'image/jpeg'}
     if not key.startswith('document:'):
@@ -123,6 +128,8 @@ class FileStaging:
         self.db_path = data / 'file_staging.sqlite3'
         self.wake = asyncio.Event()
         self.worker = None
+        self.active = None
+        self.active_job = None
         self.progress: dict[int, str] = {}
         # Keep the database on /data and the media under the independently mounted directory.
         with closing(self.connect()) as db, db:
@@ -138,13 +145,16 @@ class FileStaging:
                 db.execute('ALTER TABLE jobs ADD COLUMN created_at REAL')
             if 'finished_at' not in columns:
                 db.execute('ALTER TABLE jobs ADD COLUMN finished_at REAL')
+            db.execute('CREATE TABLE IF NOT EXISTS download_parts(job INTEGER NOT NULL, mid INTEGER NOT NULL, '
+                       'payload TEXT NOT NULL, PRIMARY KEY(job, mid))')
+            db.execute('CREATE TABLE IF NOT EXISTS file_settings(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)')
 
     def connect(self):
         return sqlite3.connect(self.db_path)
 
     def has_pending(self):
         with closing(self.connect()) as db:
-            return db.execute("SELECT 1 FROM jobs WHERE state IN ('pending','working','sending') LIMIT 1").fetchone() is not None
+            return db.execute("SELECT 1 FROM jobs WHERE state IN ('pending','working','pausing','sending') LIMIT 1").fetchone() is not None
 
     def start(self):
         with closing(self.connect()) as db, db:
@@ -154,6 +164,7 @@ class FileStaging:
             db.execute("UPDATE jobs SET state='failed', result='上传发布功能已移除，任务已取消。' "
                        "WHERE kind='publish' AND state IN ('pending','working')")
             db.execute("UPDATE jobs SET state='pending' WHERE kind='download' AND state='working'")
+            db.execute("UPDATE jobs SET state='paused' WHERE kind='download' AND state='pausing'")
         self.worker = asyncio.create_task(self.run())
 
     async def stop(self):
@@ -162,23 +173,82 @@ class FileStaging:
             await asyncio.gather(self.worker, return_exceptions=True)
             self.worker = None
 
-    def enqueue_download(self, owner, link, *, album):
+    def enqueue_download(self, owner, link, *, album=True, plan=None):
+        payload = plan if plan is not None else {'link': link, 'album': album}
         with closing(self.connect()) as db, db:
             job = db.execute("INSERT INTO jobs(owner,kind,state,payload,created_at) VALUES(?,'download','pending',?,?)",
-                             (owner, json.dumps({'link': link, 'album': album}), time.time())).lastrowid
+                             (owner, json.dumps(payload), time.time())).lastrowid
         self.wake.set()
         return job
 
     def recent(self, owner):
+        return self._jobs('WHERE owner=? ORDER BY id DESC LIMIT 5', (owner,))
+
+    def job(self, owner, job):
+        rows = self._jobs("WHERE owner=? AND id=? AND kind='download'", (owner, job))
+        if not rows:
+            raise ValueError('找不到这个下载任务。')
+        return rows[0]
+
+    def _jobs(self, clause, params):
         with closing(self.connect()) as db:
-            rows = db.execute(
-                "SELECT id,kind,state,result,CASE WHEN kind='download' AND json_valid(payload) "
-                "THEN json_extract(payload,'$.link') END,created_at,finished_at "
-                "FROM jobs WHERE owner=? ORDER BY id DESC LIMIT 5", (owner,),
-            )
-            return [FileJob(job, kind, state, self.progress.get(job, result) if state == 'working' else result,
-                            link if isinstance(link, str) else None, created_at, finished_at)
-                    for job, kind, state, result, link, created_at, finished_at in rows]
+            rows = db.execute('SELECT id,kind,state,result,created_at,finished_at,payload,'
+                              '(SELECT count(*) FROM download_parts WHERE job=jobs.id) FROM jobs ' + clause, params)
+            jobs = []
+            for job, kind, state, result, created, finished, payload, completed in rows:
+                try:
+                    plan = json.loads(payload) if kind == 'download' else {}
+                except json.JSONDecodeError:
+                    plan = {}
+                if not isinstance(plan, dict):
+                    plan = {}
+                link = plan.get('link')
+                if state == 'done':
+                    completed = len(plan.get('items', ()))
+                jobs.append(FileJob(job, kind, state, self.progress.get(job, result) if state == 'working' else result,
+                                    link if isinstance(link, str) else None, created, finished, plan, completed))
+            return jobs
+
+    def queue_paused(self):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT enabled FROM file_settings WHERE name='paused'").fetchone()
+            return bool(row and row[0])
+
+    def set_queue_paused(self, paused):
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO file_settings VALUES('paused',?)", (int(paused),))
+        if paused and self.active and not self.active.done() and not self.active.cancelling():
+            self.active.cancel()
+        self.wake.set()
+
+    def queue_counts(self):
+        with closing(self.connect()) as db:
+            return dict(db.execute("SELECT state,count(*) FROM jobs WHERE kind='download' "
+                                   "AND state IN ('pending','working','pausing','paused') GROUP BY state"))
+
+    def control(self, owner, job, action):
+        row = self.job(owner, job)
+        if action == 'restart' and row.state == 'done':
+            if not row.link and not row.plan.get('items'):
+                raise ValueError('此记录缺少下载来源，无法重新下载。')
+            return self.enqueue_download(owner, row.link, plan=row.plan)
+        if action == 'pause':
+            if row.state not in ('pending', 'working'):
+                raise ValueError('任务当前不能暂停。')
+            state = 'pausing' if row.state == 'working' else 'paused'
+            with closing(self.connect()) as db, db:
+                db.execute("UPDATE jobs SET state=?,result='' WHERE id=?", (state, job))
+            if state == 'pausing' and self.active_job == job and not self.active.done() and not self.active.cancelling():
+                self.active.cancel()
+            return state
+        if action not in ('resume', 'restart') or row.state not in ('paused', 'failed'):
+            raise ValueError('任务当前不能恢复或重新下载。')
+        with closing(self.connect()) as db, db:
+            if action == 'restart':
+                db.execute('DELETE FROM download_parts WHERE job=?', (job,))
+            db.execute("UPDATE jobs SET state='pending',result='',ready=0,attempts=0,finished_at=NULL WHERE id=?", (job,))
+        self.wake.set()
+        return job
 
     @staticmethod
     def decode_files(rows):
@@ -256,100 +326,188 @@ class FileStaging:
 
     async def source(self, link):
         source, mid = parse_link(link)
+        client, peer, posts = await self._read_source(source, mid)
+        return client, peer, posts
+
+    async def _read_source(self, source, ids):
         clients = [self.bot.client]
         if self.bot.is_user_monitor_active():
             clients.append(self.bot.user_client)
+        empty = None
         for client in clients:
             try:
                 peer = (await self.bot.get_monitor_channel_peer(client, source) if isinstance(source, int)
                         else await client.get_input_entity(source))
-                if not isinstance(peer, types.InputPeerChannel):
-                    raise ValueError('只支持频道帖子。')
-                post = await client.get_messages(peer, ids=mid)
-                if post:
-                    return client, peer, post
-            except (ValueError, errors.ChannelPrivate, errors.UsernameInvalid, errors.UsernameNotOccupied):
+                if not isinstance(peer, types.InputPeerChannel) or (
+                        isinstance(source, int) and peer.channel_id != source):
+                    continue
+                posts = await client.get_messages(peer, ids=ids)
+                if posts and (isinstance(ids, int) or any(posts)):
+                    return client, peer, posts
+                if not isinstance(ids, int):
+                    empty = client, peer, []
+            except (ValueError, errors.ChannelPrivate, errors.UsernameInvalid, errors.UsernameNotOccupied,
+                    errors.PeerIdInvalid, errors.ChannelInvalid):
                 continue
-        raise ValueError('无法读取该帖子。请核对链接，并确认 Bot 或 Kurigram 用户会话能访问源频道。')
+        if empty:
+            return empty
+        raise ValueError('无法读取源频道。请核对链接，并确认 Bot 或 Kurigram 用户会话有读取权限。')
 
-    async def download(self, job, payload):
-        # A hard stop may leave unpublished files for this still-pending job.
-        for pattern in (f'.relay-{job}-*.part', f'relay-{job}-*'):
-            for orphan in self.root.glob(pattern):
-                file_id = orphan.name.removeprefix('.').removeprefix('relay-').removesuffix('.part')
-                if FILE_ID.fullmatch(file_id):
-                    orphan.unlink(missing_ok=True)
-        destination = self.root / f'relay-job-{job}'
-        for directory in (destination, *self.root.glob(f'.relay-job-{job}-*')):
-            if directory.exists() or directory.is_symlink():
-                shutil.rmtree(directory)
-        client, peer, post = await self.source(payload['link'])
-        channel = getattr(getattr(post, 'chat', None), 'title', None)
-        if not channel:
+    async def plan(self, *, link=None, source=None, first=None, last=None, single=False):
+        anchor = None
+        if link:
+            client, peer, post = await self.source(link)
+            first = last = anchor = post.id
+            single = single or link.lower().endswith('?single')
+            selected = [post]
+            needs_group = bool(post.grouped_id and not single)
+        else:
+            if not 0 < first <= last < 2**31 or last - first >= MAX_DOWNLOAD_RANGE:
+                raise ValueError(f'消息 ID 范围无效，每次最多 {MAX_DOWNLOAD_RANGE} 个 ID（含起止）。')
+            needs_group = True
+
+        expanded = set()
+        incomplete = False
+        if needs_group:
+            low, high = max(1, first - ALBUM_WINDOW), min(2**31 - 1, last + ALBUM_WINDOW)
+            ids = list(range(low, high + 1))
+            if anchor is None:
+                client, peer, posts = await self._read_source(source, ids)
+            else:
+                posts = await client.get_messages(peer, ids=ids)
+            available = {item.id: item for item in posts if item and low <= item.id <= high}
+            if anchor is not None:
+                available[anchor] = post
+            selected = [item for mid, item in sorted(available.items()) if first <= mid <= last]
+            groups = {}
+            for item in available.values():
+                if item.grouped_id:
+                    groups.setdefault(item.grouped_id, []).append(item.id)
+            selected_ids = {item.id for item in selected}
+            group_ids = {item.grouped_id for item in selected if item.grouped_id}
+            for group in group_ids:
+                members = sorted(groups[group])
+                if (not 2 <= len(members) <= MAX_ALBUM or
+                        members[0] == low < first or members[-1] == high > last):
+                    if anchor is None:
+                        raise ValueError('无法确认范围内的完整相册，请调整范围或稍后重试。')
+                    incomplete = True
+                    continue
+                expanded.update(mid for mid in members if not first <= mid <= last)
+                selected_ids.update(members)
+            selected = [available[mid] for mid in sorted(selected_ids)]
+        else:
+            group_ids = set()
+
+        channel = next((getattr(getattr(item, 'chat', None), 'title', None) for item in selected
+                        if getattr(getattr(item, 'chat', None), 'title', None)), None)
+        if not channel and selected:
             try:
                 channel = getattr(await client.get_entity(peer), 'title', None)
             except (ValueError, errors.ChannelPrivate):
                 pass
-        channel = filename_part(channel or '') or str(peer.channel_id)
-        posts = [post]
-        if payload['album'] and post.grouped_id:
-            ids = list(range(max(1, post.id - 19), min(2**31, post.id + 20)))
-            members = await client.get_messages(peer, ids=ids)
-            posts = sorted((p for p in members if p and p.grouped_id == post.grouped_id), key=lambda p: p.id)
-            if not 2 <= len(posts) <= MAX_ALBUM or post.id not in {p.id for p in posts}:
-                raise ValueError('无法完整读取相册，请重试或只下载单项。')
-        items = [(p, media_info(p)) for p in posts]
-        with tempfile.TemporaryDirectory(prefix=f'.relay-job-{job}-', dir=self.root) as working:
-            working = Path(working)
-            for index, (member, item) in enumerate(items):
-                file_id = f'{job}-{member.id}'
-                name = staged_name(channel, item['name'], member.id)
-                temporary = working / f'.{member.id}.part'
-                source = f'https://t.me/c/{peer.channel_id}/{member.id}'
-                total = expected_size(member)
-                status = f'已完成 {index}/{len(items)} 项 · 当前第 {index + 1} 项\n{name}'
-                self.progress[job] = status + '\n正在等待 TDL 下载…'
-                while not accounts.runtime_lock.acquire(False):
-                    await asyncio.sleep(0.05)
-                downloaded = 0
-                self.progress[job] = status + '\n正在下载…'
-
-                def on_progress(record):
-                    nonlocal downloaded
-                    amount = tdl_transfer_bytes(record)
-                    if amount is None or amount <= downloaded:
-                        return
-                    downloaded = amount
-                    if total:
-                        shown = size_label(min(downloaded, total))
-                        self.progress[job] = f'{status}\n{shown} / {size_label(total)} · {min(100, downloaded * 100 // total)}%'
-                    else:
-                        self.progress[job] = f'{status}\n已下载 {size_label(downloaded)}'
-
-                try:
-                    try:
-                        await self.bot.tdl.download_media(source, str(temporary), on_progress=on_progress)
-                    except ValueError:
-                        raise ValueError('TDL 无法下载媒体。请核对 TDL 登录、源频道访问权限和暂存空间。') from None
-                finally:
-                    accounts.runtime_lock.release()
-                info = temporary.lstat()
-                if not stat.S_ISREG(info.st_mode) or not info.st_size or (total and info.st_size != total):
-                    raise ValueError('下载文件不完整。')
-                temporary.rename(working / name)
-                item.update(id=file_id, name=name, storage_name=name, size=info.st_size,
-                            link=source + ('?single' if post.grouped_id else ''))
-            self.progress[job] = f'已完成 {len(items)}/{len(items)} 项，正在整理暂存文件…'
-            working.rename(destination)
+        channel = channel or self.bot.channel_names.get(peer.channel_id) or str(peer.channel_id)
+        items = []
+        for item in selected:
             try:
+                info = media_info(item)
+            except ValueError:
+                if item.grouped_id or anchor is not None:
+                    raise
+                continue
+            items.append(dict(info, mid=item.id, group=item.grouped_id, expected=expected_size(item)))
+        if not items:
+            raise ValueError('此范围内没有可下载的媒体，未创建任务。')
+        return dict(link=link, channel=peer.channel_id, title=channel, anchor=anchor, items=items,
+                    range=[first, last] if anchor is None else None, groups=len(group_ids),
+                    expanded=sorted(expanded), incomplete=incomplete)
+
+    async def download(self, job, payload):
+        if 'items' not in payload:
+            payload = await self.plan(link=payload['link'], single=not payload.get('album', True))
+            if payload['incomplete']:
+                raise ValueError('无法确认相册的全部文件。你可以重试，或只下载当前这一项。')
+            with closing(self.connect()) as db, db:
+                db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(payload), job))
+
+        destination = self.root / f'relay-job-{job}'
+        working = self.root / f'.relay-job-{job}.work'
+        if working.is_symlink() or destination.is_symlink():
+            raise OSError('下载目录不可用。')
+        if destination.exists():
+            if working.exists():
+                raise OSError('暂存目录与未完成任务目录冲突。')
+            # Recover a rename completed just before the catalog transaction.
+            destination.rename(working)
+        working.mkdir(mode=0o700, exist_ok=True)
+        with closing(self.connect()) as db:
+            finished = {mid: json.loads(item) for mid, item in db.execute(
+                'SELECT mid,payload FROM download_parts WHERE job=?', (job,))}
+        items = payload['items']
+        saved = []
+        for index, item in enumerate(items):
+            mid = item['mid']
+            checkpoint = finished.get(mid)
+            if checkpoint:
+                path = working / checkpoint['storage_name']
+                if path.is_file() and not path.is_symlink() and path.stat().st_size == checkpoint['size']:
+                    saved.append(checkpoint)
+                    continue
                 with closing(self.connect()) as db, db:
-                    db.executemany('INSERT INTO files(id,job,payload) VALUES(?,?,?)',
-                                   [(item['id'], job, json.dumps(item)) for _, item in items])
-                    self.finish(db, job, 'done', f'下载完成，已暂存 {len(items)} 项。')
-            except BaseException:
-                shutil.rmtree(destination)
-                raise
-        return f'下载完成，已暂存 {len(items)} 项。'
+                    db.execute('DELETE FROM download_parts WHERE job=? AND mid=?', (job, mid))
+            record = await self._download_item(job, payload, item, working, index, len(items))
+            with closing(self.connect()) as db, db:
+                db.execute('INSERT OR REPLACE INTO download_parts VALUES(?,?,?)', (job, mid, json.dumps(record)))
+            saved.append(record)
+
+        result = f'下载完成，已暂存 {len(saved)} 项。'
+        self.progress[job] = f'已完成 {len(saved)}/{len(items)} 项，正在整理暂存文件…'
+        working.rename(destination)
+        with closing(self.connect()) as db, db:
+            db.executemany('INSERT INTO files(id,job,payload) VALUES(?,?,?)',
+                           [(item['id'], job, json.dumps(item)) for item in saved])
+            db.execute('DELETE FROM download_parts WHERE job=?', (job,))
+            self.finish(db, job, 'done', result)
+        return result
+
+    async def _download_item(self, job, payload, item, working, index, count):
+        mid = item['mid']
+        name = staged_name(payload['title'], item['name'], mid)
+        temporary = working / f'.{mid}.part'
+        temporary.unlink(missing_ok=True)
+        source = f"https://t.me/c/{payload['channel']}/{mid}"
+        total = item['expected']
+        status = f'已完成 {index}/{count} 项 · 当前第 {index + 1} 项\n{name}'
+        self.progress[job] = status + '\n正在等待 TDL 下载…'
+        while not accounts.runtime_lock.acquire(False):
+            await asyncio.sleep(0.05)
+        downloaded = 0
+        self.progress[job] = status + '\n正在下载…'
+
+        def on_progress(record):
+            nonlocal downloaded
+            amount = tdl_transfer_bytes(record)
+            if amount is None or amount <= downloaded:
+                return
+            downloaded = amount
+            if total:
+                shown = size_label(min(downloaded, total))
+                self.progress[job] = f'{status}\n{shown} / {size_label(total)} · {min(100, downloaded * 100 // total)}%'
+            else:
+                self.progress[job] = f'{status}\n已下载 {size_label(downloaded)}'
+
+        try:
+            await self.bot.tdl.download_media(source, str(temporary), on_progress=on_progress)
+        except ValueError:
+            raise ValueError('TDL 无法下载媒体。请核对 TDL 登录、源频道访问权限和暂存空间。') from None
+        finally:
+            accounts.runtime_lock.release()
+        info = temporary.lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_size or (total and info.st_size != total):
+            raise ValueError('下载文件不完整。')
+        temporary.replace(working / name)
+        return dict(id=f'{job}-{mid}', name=name, storage_name=name, mime=item['mime'], size=info.st_size,
+                    link=source + ('?single' if item['group'] else ''))
 
     @staticmethod
     def finish(db, job, state, result):
@@ -374,6 +532,9 @@ class FileStaging:
     async def run(self):
         while True:
             self.wake.clear()
+            if self.queue_paused():
+                await self.wake.wait()
+                continue
             with closing(self.connect()) as db, db:
                 row = db.execute("SELECT id,owner,payload,attempts FROM jobs WHERE kind='download' AND state='pending' "
                                  'AND ready<=? ORDER BY id LIMIT 1', (time.time(),)).fetchone()
@@ -391,15 +552,24 @@ class FileStaging:
                         pass
                 continue
             job, owner, raw, attempts = row
-            payload = json.loads(raw)
             self.progress[job] = '正在读取频道和帖子…'
             reporter = asyncio.create_task(self.report_progress(owner, job))
             retrying = False
+            paused = False
             try:
                 if not self.bot.admin_panel.allowed(owner):
                     raise ValueError('任务发起人已失去管理员权限。')
-                result = await self.download(job, payload)
+                self.active = asyncio.create_task(self.download(job, json.loads(raw)))
+                self.active_job = job
+                result = await asyncio.shield(self.active)
                 completed = True
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                completed, paused = False, True
+                with closing(self.connect()) as db, db:
+                    db.execute("UPDATE jobs SET state=CASE WHEN state='pausing' THEN 'paused' ELSE 'pending' END, "
+                               "result='' WHERE id=?", (job,))
             except FLOOD_WAIT as exc:
                 completed = False
                 with closing(self.connect()) as db, db:
@@ -417,11 +587,25 @@ class FileStaging:
                     result = str(exc)[:360] if isinstance(exc, ValueError) else '下载失败，请核对账号权限和暂存空间。'
                     self.finish(db, job, 'failed', result)
             finally:
+                if self.active and not self.active.done():
+                    if not self.active.cancelling():
+                        self.active.cancel()
+                    await asyncio.gather(self.active, return_exceptions=True)
+                self.active = self.active_job = None
                 self.progress.pop(job, None)
                 reporter.cancel()
                 await asyncio.gather(reporter, return_exceptions=True)
             if self.bot.admin_panel.allowed(owner):
                 try:
+                    if paused:
+                        record = self.job(owner, job)
+                        total = len(record.plan.get('items', ()))
+                        status = f'⏸ 下载任务 #{job} 已暂停。'
+                        if total:
+                            status += f'已完成 {record.completed}/{total} 项。'
+                        if not await asyncio.wait_for(self.bot.admin_panel.file_download_progress(owner, job, status), 5):
+                            await asyncio.wait_for(self.bot.client.send_message(owner, status, link_preview=False), 10)
+                        continue
                     if not completed:
                         status = result + ' 将自动重试。' if retrying else '下载未完成。\n' + result
                         if await asyncio.wait_for(self.bot.admin_panel.file_download_progress(owner, job, status), 5):
