@@ -89,6 +89,153 @@ class KurigramTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.receipt_pairs(result, {15: 200, 18: 201}), {15: 401, 18: 405})
 
 
+class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.transport = RelayClient('offline-live-edit', 1, 'a' * 32)
+        self.sdk = self.transport._client
+        await self.sdk.storage.open()
+        self.addAsyncCleanup(self.sdk.storage.close)
+        await self.sdk.dispatcher.start()
+        self.addAsyncCleanup(self.sdk.dispatcher.stop)
+        self.sdk.is_connected = True
+        self.sdk.me = NS(id=201)
+        self.sdk.disconnect = AsyncMock()
+        self.bot.user_client = self.transport
+        self.bot.user_monitor_running = True
+        self.bot.register_monitor_events(self.transport)
+        self.journal = self.bot.task_queue.journal
+        self.listener = 'user:201'
+        self.source_peer = app.types.PeerChannel(channel_id=SOURCE)
+
+    async def asyncTearDown(self):
+        self.bot.user_client = None
+        await self.transport.disconnect()
+        await super().asyncTearDown()
+
+    def message(self, mid, body, *, edited=False):
+        return app.types.Message(id=mid, peer_id=self.source_peer, post=True, message=body, date=40,
+                                 edit_date=42 if edited else None)
+
+    def edit(self, mid, body, pts):
+        return app.types.UpdateEditChannelMessage(message=self.message(mid, body, edited=True), pts=pts, pts_count=1)
+
+    async def feed(self, *updates):
+        await self.sdk.handle_updates(app.types.Updates(updates=list(updates), users=[], chats=[], date=45, seq=1))
+
+    async def test_live_user_edit_before_and_after_forward_receipt(self):
+        bot = self.bot
+        started, release, first_edit, second_edit = (asyncio.Event() for _ in range(4))
+        body = 'original'
+
+        async def publish(request):
+            started.set()
+            await release.wait()
+            return bot.client.forward_response(request)
+
+        async def read_latest(peer, *, ids):
+            self.assertEqual((peer.channel_id, ids), (SOURCE, 7))
+            return NS(raw_text=body, entities=None, media=None)
+
+        async def record_edit(peer, mid, *, text, **kwargs):
+            self.assertEqual((peer.channel_id, mid), (TARGET, 721))
+            {'fast edit': first_edit, 'after receipt': second_edit}[text].set()
+
+        bot.client.forward.side_effect = publish
+        bot.client.get_messages = AsyncMock(side_effect=read_latest)
+        bot.client.edit_message = AsyncMock(side_effect=record_edit)
+        await self.enqueue(self.event(7))
+        await bot.task_queue.start()
+        await asyncio.wait_for(started.wait(), 3)
+        self.assertTrue(bot.is_user_monitor_active())
+        self.assertIsNone(bot.monitor_message_map().get(SOURCE, 7, TARGET))
+        with self.assertLogs(level='INFO') as logs:
+            body = 'fast edit'
+            await self.feed(self.edit(7, body, 42))
+            release.set()
+            await asyncio.wait_for(first_edit.wait(), 3)
+            self.assertEqual(bot.monitor_message_map().get(SOURCE, 7, TARGET), 721)
+            body = 'after receipt'
+            await self.feed(self.edit(7, body, 43))
+            await asyncio.wait_for(second_edit.wait(), 3)
+        self.assertEqual(bot.client.forward.await_count, 1)
+        self.assertEqual(bot.client.edit_message.await_count, 2)
+        output = '\n'.join(logs.output)
+        for stage in ('收到频道编辑', '频道编辑已入队', '开始执行频道编辑', '已同步频道编辑'):
+            self.assertIn(stage, output)
+
+    async def test_channel_gap_recovers_edit_from_last_admitted_cursor(self):
+        raw = app.types
+        bot = self.bot
+        bot.monitor_message_map().remember(SOURCE, TARGET, {7: 457}, 'bot')
+        await self.feed(raw.UpdateNewChannelMessage(message=self.message(7, 'original'), pts=40, pts_count=1))
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 40)
+        requested, release = asyncio.Event(), asyncio.Event()
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        original_admit = bot.enqueue_monitor_post
+        attempts = 0
+
+        async def admit(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return False
+            return await original_admit(*args, **kwargs)
+
+        async def difference(request, **kwargs):
+            self.assertIsInstance(request, app.functions.updates.GetChannelDifference)
+            self.assertTrue(bot.is_user_monitor_active())
+            requested.set()
+            await release.wait()
+            if request.pts == 40:
+                return raw.updates.ChannelDifference(pts=41, new_messages=[self.message(8, 'not observed live')],
+                                                     other_updates=[self.edit(7, 'recovered', 41)],
+                                                     chats=[], users=[], final=False)
+            return raw.updates.ChannelDifferenceEmpty(pts=42, final=True)
+
+        bot.enqueue_monitor_post = admit
+        self.sdk.invoke = AsyncMock(side_effect=difference)
+        await self.feed(raw.UpdateChannelTooLong(channel_id=SOURCE, pts=42))
+        await asyncio.wait_for(requested.wait(), 3)
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 40)
+        recovery = self.transport._channel_updates[self.listener, SOURCE].recovery
+        release.set()
+        await asyncio.wait_for(recovery, 5)
+        self.assertEqual([call.args[0].pts for call in self.sdk.invoke.await_args_list], [40, 40, 41])
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 42)
+        # The gap may contain new posts too. Only the edit enters the existing queue.
+        self.assertEqual(bot.task_queue.queue.qsize(), 1)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(bot.client.edit_message.await_args.args[1], 457)
+        bot.client.forward.assert_not_awaited()
+        await self.feed(self.edit(7, 'duplicate delivery', 41))
+        self.assertTrue(bot.task_queue.queue.empty())
+
+    async def test_limited_peer_lookup_cannot_drop_edit_later_in_batch(self):
+        raw = app.types
+        bot = self.bot
+        bot.monitor_message_map().remember(SOURCE, TARGET, {7: 457}, 'bot')
+        self.sdk.fetch_peers = AsyncMock(return_value=True)
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputChannel(channel_id=SOURCE + 1, access_hash=1))
+        self.sdk.invoke = AsyncMock(side_effect=app.errors.FloodWait(3))
+        preceding = raw.Message(id=8, peer_id=raw.PeerChannel(channel_id=SOURCE + 1),
+                                post=True, date=40, message='preceding post')
+        await self.feed(raw.UpdateNewChannelMessage(message=preceding, pts=41, pts_count=1),
+                        self.edit(7, 'new caption', 42))
+        self.assertIsInstance(self.sdk.invoke.await_args.args[0], app.functions.updates.GetChannelDifference)
+        self.assertTrue(bot.is_user_monitor_active())
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 42)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(bot.client.edit_message.await_args.args[1], 457)
+
+        self.transport.on(EventKind.NEW_MESSAGE)(AsyncMock(side_effect=app.errors.FloodWait(3)))
+        await self.feed(raw.UpdateNewChannelMessage(message=self.message(9, 'another post'), pts=43, pts_count=1),
+                        self.edit(7, 'second caption', 44))
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 42)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(bot.client.edit_message.await_count, 2)
+
+
 class DeliveryBoundaryTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
     def test_message_links_respect_numeric_peer_and_post_limits(self):
         maximum = 2**31 - 1

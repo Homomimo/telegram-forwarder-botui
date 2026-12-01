@@ -24,6 +24,8 @@ class TaskJournal:
                 db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, '
                            'state TEXT NOT NULL, payload TEXT NOT NULL)')
                 db.execute('CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state)')
+                db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
+                           'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
                            'PRIMARY KEY(job,source))')
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panels(bot INTEGER, owner INTEGER, mid INTEGER, '
@@ -41,6 +43,16 @@ class TaskJournal:
         row = self.open().execute("SELECT mid FROM admin_panels WHERE bot=? AND owner=? AND active=1 "
                                   "AND kind='panel'", (bot, owner)).fetchone()
         return row[0] if row else 0
+
+    def channel_pts(self, listener, channel):
+        row = self.open().execute('SELECT pts FROM channel_update_pts WHERE listener=? AND channel=?',
+                                  (listener, channel)).fetchone()
+        return row[0] if row else None
+
+    def save_channel_pts(self, listener, channel, pts):
+        with self.open() as db:
+            db.execute('INSERT INTO channel_update_pts VALUES(?,?,?) ON CONFLICT(listener,channel) '
+                       'DO UPDATE SET pts=max(pts,excluded.pts)', (listener, channel, pts))
 
     def is_active_panel(self, bot, owner, mid):
         return self.open().execute('SELECT 1 FROM admin_panels WHERE bot=? AND owner=? AND mid=? AND active=1',
