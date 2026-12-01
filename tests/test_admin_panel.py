@@ -736,6 +736,20 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await wait_for_state(restarted, 'pending', new_job)
         self.assertEqual(restarted.files()[2], 2)
 
+    async def test_download_directory_conflict_logs_both_paths_and_preserves_contents(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        job = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/99', album=False)
+        working, destination = root / f'.relay-job-{job}.work', root / f'relay-job-{job}'
+        for path in (working, destination):
+            path.mkdir()
+            (path / 'keep').write_text(path.name, encoding='utf-8')
+        with self.assertLogs('file_staging', 'WARNING') as logs, self.assertRaisesRegex(OSError, '目录冲突'):
+            await staging.download(job, {'items': []})
+        for path in (working, destination):
+            self.assertIn(str(path), logs.output[0])
+            self.assertEqual((path / 'keep').read_text('utf-8'), path.name)
+
     async def test_protected_album_download_preserves_filenames_and_channel_prefix(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)

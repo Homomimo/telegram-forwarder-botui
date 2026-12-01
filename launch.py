@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -10,12 +11,19 @@ import ssl
 import hashlib
 import sys
 import threading
+from time import monotonic
 
 import accounts
 import update_bridge
 from console_http import Console, Handler
 from file_staging import FileStaging, mounted_downloads
 import vps_https
+
+
+logger = logging.getLogger(__name__)
+UPDATE_NOTIFY_POLL = 5
+UPDATE_NOTIFY_RETRY = 10
+UPDATE_NOTIFY_MAX_RETRY = 300
 
 
 def prepare_data():
@@ -87,27 +95,51 @@ async def refresh_account(bot, path):
 
 async def notify_update_result(bot, data):
     delivered = data / 'update-notified.json'
+    sent = set()
     try:
         previous = json.loads(delivered.read_text('utf-8'))
+        if isinstance(previous, str):
+            sent.add(previous)
     except (OSError, ValueError):
-        previous = None
+        pass
+    send_id = pending = None
+    send_at = write_at = 0
+    send_delay = write_delay = UPDATE_NOTIFY_RETRY
     while True:
         if bot._startup_phase is None:
             status = update_bridge.read_status(bot.admin_panel.update_root)
-            if (status and status['phase'] != 'running' and status['id'] != previous
+            if (status and status['phase'] != 'running' and status['id'] not in sent
                     and bot.admin_panel.allowed(status['owner'])):
-                try:
-                    await asyncio.wait_for(bot.client.send_message(status['owner'], update_bridge.status_text(status)),
-                                           timeout=5)
-                except Exception:
-                    pass  # Retry a temporary Telegram failure without delaying startup.
-                else:
-                    previous = status['id']
+                if status['id'] != send_id:
+                    send_id = status['id']
+                    send_at = 0
+                    send_delay = UPDATE_NOTIFY_RETRY
+                if monotonic() >= send_at:
                     try:
-                        accounts.private_write(delivered, previous)
-                    except OSError:
-                        pass
-        await asyncio.sleep(5)
+                        await asyncio.wait_for(bot.client.send_message(status['owner'], update_bridge.status_text(status)),
+                                               timeout=5)
+                    except Exception:
+                        logger.warning('更新结果 %s 通知发送失败，%s 秒后重试', send_id, send_delay, exc_info=True)
+                        send_at = monotonic() + send_delay
+                        send_delay = min(send_delay * 2, UPDATE_NOTIFY_MAX_RETRY)
+                    else:
+                        sent.add(send_id)
+                        # The disk record tracks the latest successful send, independently of retries.
+                        pending = send_id
+                        write_at = 0
+                        write_delay = UPDATE_NOTIFY_RETRY
+        if pending is not None and monotonic() >= write_at:
+            try:
+                accounts.private_write(delivered, pending, sync_directory=True)
+            except OSError as exc:
+                problem = ('通知记录已替换，但无法同步父目录' if isinstance(exc, accounts.ParentDirectorySyncError)
+                           else '通知记录写入失败')
+                logger.warning('更新结果 %s：%s，%s 秒后重试写盘', pending, problem, write_delay, exc_info=True)
+                write_at = monotonic() + write_delay
+                write_delay = min(write_delay * 2, UPDATE_NOTIFY_MAX_RETRY)
+            else:
+                pending = None
+        await asyncio.sleep(UPDATE_NOTIFY_POLL)
 
 
 async def serve(data):

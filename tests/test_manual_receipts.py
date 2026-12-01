@@ -199,6 +199,27 @@ class ManualTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.q.journal.restore(), [])
         self.assertEqual(self.client.forward.await_count, 3)
 
+    async def test_directory_sync_failure_retains_receipts_until_recovery_can_sync(self):
+        await self.enqueue_range()
+        with patch.object(app.accounts, 'sync_parent_directory', side_effect=OSError('directory sync failed')), \
+                self.assertLogs(app.logger, 'WARNING') as logs:
+            task = await self.process()
+            self.assertTrue(self.bot.forward_log.write_failed)
+            self.assertEqual(self.q.journal.manual_members(task), {10: 730, 12: 736, 15: 745})
+            self.bot.forward_log = ForwardLog(self.history)
+            self.q._loaded = False
+            self.q._restore()
+            self.assertEqual(self.q.journal.restore()[0][1], 'sending')
+        self.assertIn('无法同步父目录', logs.output[0])
+        self.q._loaded = False
+        with patch.object(self.bot.forward_log, '_save', wraps=self.bot.forward_log._save) as save:
+            self.q._restore()
+        save.assert_not_called()
+        row, = self.bot.forward_log.get_all()
+        self.assertEqual(row['members'], [[10, 730], [12, 736], [15, 745]])
+        self.assertEqual(self.q.journal.restore(), [])
+        self.assertEqual(self.client.forward.await_count, 3)
+
     async def test_stop_mid_range_does_not_lose_receipts_or_replay(self):
         await self.enqueue_range()
         entered = asyncio.Event()
@@ -216,6 +237,22 @@ class ManualTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_clear_keeps_visible_change_and_flush_can_retry_directory_sync(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / 'history.json'
+        history = ForwardLog(path)
+        history.add('old', TARGET, True)
+        with patch.object(app.accounts, 'sync_parent_directory', side_effect=OSError), self.assertLogs(app.logger, 'WARNING'):
+            self.assertTrue(history.clear())
+            self.assertEqual(history.get_all(), [])
+            self.assertEqual(json.loads(path.read_bytes()), [])
+            self.assertFalse(history.flush())
+            self.assertTrue(history.write_failed)
+        with patch.object(history, '_save', wraps=history._save) as save:
+            self.assertTrue(history.flush())
+        save.assert_not_called()
+        self.assertFalse(history.write_failed)
+
     def test_history_uses_new_label_for_saved_clone_fallback(self):
         old_route = '原生转发 / TDL clone（禁转回退）'
         row = dict(id='22', date='date', to=TARGET, success=True, route=old_route, **{'from': 'source'})

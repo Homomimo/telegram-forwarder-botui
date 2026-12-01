@@ -490,6 +490,7 @@ class FileStaging:
             raise OSError('下载目录不可用。')
         if destination.exists():
             if working.exists():
+                logger.warning('文件任务 %s 的下载目录冲突：%s 与 %s', job, working, destination)
                 raise OSError('暂存目录与未完成任务目录冲突。')
             # Recover a rename completed just before the catalog transaction.
             destination.rename(working)

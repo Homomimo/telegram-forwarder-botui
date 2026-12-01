@@ -8,6 +8,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 
 
@@ -19,6 +20,11 @@ STATUS = 'status.json'
 VERSION_PATTERN = re.compile(r'[1-9][0-9]*\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 PHASES = {'running', 'succeeded', 'failed', 'rolled_back', 'interrupted'}
+# Leave time for the installer's 60-second container stop and 180-second readiness check.
+# Keep both these budgets and the final reap within the systemd unit's deadlines.
+UPDATE_TIMEOUT = 20 * 60
+STOP_TIMEOUT = 270
+REAP_TIMEOUT = 10
 
 
 def valid_request(value):
@@ -106,7 +112,45 @@ def status_text(result):
     }[result['phase']]
 
 
-def run_host_update(root, script):
+def _wait_for_exit(process, deadline, stop_requested=lambda: False):
+    while True:
+        code = process.poll()  # Reap the updater before checking for surviving children.
+        if code is not None:
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                return code
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stop_requested():
+            return None
+        time.sleep(min(1, remaining))
+
+
+def _installer_result(process, stop_requested):
+    code = _wait_for_exit(process, time.monotonic() + UPDATE_TIMEOUT, stop_requested)
+    if code is not None:
+        if code != 3 and (stop_requested() or code < 0):
+            return 'interrupted'
+        return {0: 'succeeded', 3: 'rolled_back'}.get(code, 'failed')
+
+    print('宿主机更新达到执行时限或收到停止信号，等待安装脚本退出或回滚。', flush=True)
+    # Let the installer finish an in-flight Docker request before it decides how to roll back.
+    process.terminate()
+    code = _wait_for_exit(process, time.monotonic() + STOP_TIMEOUT)
+    if code is not None:
+        return 'rolled_back' if code == 3 else 'interrupted'
+
+    print('宿主机更新未在停止期限内退出，强制结束安装脚本及其子进程。', flush=True)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if _wait_for_exit(process, time.monotonic() + REAP_TIMEOUT) is None:
+        raise RuntimeError('无法确认安装脚本及其子进程已退出，保留 active.json。')
+    return 'interrupted'
+
+
+def run_host_update(root, script, *, stop_requested=lambda: False, lock_fd=None):
     active = root / ACTIVE
     interrupted = active.exists() or active.is_symlink()
     if not interrupted:
@@ -115,42 +159,64 @@ def run_host_update(root, script):
         except FileNotFoundError:
             return
     try:
-        try:
-            request = _read_json(active)
-            if not valid_request(request) or set(request) != {'id', 'owner', 'version', 'digest'}:
-                raise ValueError('Invalid update request')
-        except (OSError, ValueError):
-            print('忽略无效的 Bot 更新请求。', flush=True)
-            return
+        request = _read_json(active)
+        if not valid_request(request) or set(request) != {'id', 'owner', 'version', 'digest'}:
+            raise ValueError('Invalid update request')
+    except (OSError, ValueError):
+        print('忽略无效的 Bot 更新请求。', flush=True)
+    else:
         if interrupted:
             previous = read_status(root)
-            if previous and previous['id'] == request['id'] and previous['phase'] != 'running':
-                return  # The previous invocation already recorded its result.
-            phase = 'interrupted'
+            if not previous or previous['id'] != request['id'] or previous['phase'] == 'running':
+                _write_json(root / STATUS, {**request, 'phase': 'interrupted'})
         else:
-            _write_json(root / STATUS, {**request, 'phase': 'running'})
-            try:
-                result = subprocess.run(
-                    ['/bin/sh', str(script)],
-                    env={**os.environ, 'BOTUI_HOST_UPDATE': '1', 'BOTUI_TARGET_VERSION': request['version'],
-                         'BOTUI_TARGET_DIGEST': request['digest']},
-                    check=False,
-                )
-                phase = {0: 'succeeded', 3: 'rolled_back'}.get(result.returncode, 'failed')
-            except OSError:
-                print('无法启动宿主机上的 install.sh。', flush=True)
-                phase = 'failed'
-        _write_json(root / STATUS, {**request, 'phase': phase})
-    finally:
+            phase = 'interrupted'
+            if not stop_requested():
+                _write_json(root / STATUS, {**request, 'phase': 'running'})
+                env = {**os.environ, 'BOTUI_HOST_UPDATE': '1', 'BOTUI_TARGET_VERSION': request['version'],
+                       'BOTUI_TARGET_DIGEST': request['digest']}
+                if lock_fd is not None:
+                    env['BOTUI_UPDATE_LOCK_FD'] = str(lock_fd)
+                try:
+                    process = subprocess.Popen(['/bin/sh', str(script)], env=env, start_new_session=True,
+                                               pass_fds=() if lock_fd is None else (lock_fd,))
+                except OSError:
+                    print('无法启动宿主机上的 install.sh。', flush=True)
+                    phase = 'failed'
+                else:
+                    phase = _installer_result(process, stop_requested)
+            _write_json(root / STATUS, {**request, 'phase': phase})
+    try:
+        active.unlink(missing_ok=True)
+    except IsADirectoryError:
+        # An invalid directory must not keep the path unit firing.
+        os.replace(active, root / ('.invalid-' + uuid.uuid4().hex))
+
+
+def _run_host_service():
+    import fcntl
+
+    stopping = False
+
+    def request_stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, request_stop)
+    # Keep the lock open in the installer and its commands. A new invocation must
+    # not recover active.json while the previous invocation can still affect Docker.
+    lock = os.open(HOST_STATE / '.updater.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
         try:
-            active.unlink(missing_ok=True)
-        except IsADirectoryError:
-            # An invalid directory must not keep the path unit firing.
-            os.replace(active, root / ('.invalid-' + uuid.uuid4().hex))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit('上一次宿主机更新进程仍在退出，保留 active.json。') from None
+        run_host_update(HOST_STATE, Path(__file__).with_name('install.sh'),
+                        stop_requested=lambda: stopping, lock_fd=lock)
+    finally:
+        os.close(lock)
 
 
 if __name__ == '__main__':
-    # systemd also signals install.sh, which handles SIGTERM and can roll back.
-    # Keep the bridge alive until the updater finishes and its result is saved.
-    signal.signal(signal.SIGTERM, lambda *_: None)
-    run_host_update(HOST_STATE, Path(__file__).with_name('install.sh'))
+    _run_host_service()

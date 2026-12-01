@@ -32,7 +32,9 @@ if [ "${BOTUI_HOST_UPDATE:-0}" != 1 ] && ! has_install_files "$(dirname -- "$0")
 fi
 
 # Preserve terminal input while Python loads the embedded program.
-exec 3<&0
+if [ "${BOTUI_HOST_UPDATE:-0}" != 1 ]; then
+    exec 3<&0
+fi
 exec python3 -u - "$0" <<'PY'
 import fcntl
 import getpass
@@ -68,6 +70,11 @@ QUEUE_DB = 'message_map.sqlite3.queue.sqlite3'
 STAGED = NAME + '.next'
 PREVIOUS = NAME + '.previous'
 stop_requested = False
+# A supervising bridge keeps these commands in the updater's process group and
+# holds the lock through them. Keep the separate sessions for older bridges and the menu.
+update_lock_fd = os.environ.get('BOTUI_UPDATE_LOCK_FD') if os.environ.get('BOTUI_HOST_UPDATE') == '1' else None
+UPDATE_CHILD_OPTIONS = ({'pass_fds': (int(update_lock_fd),)} if update_lock_fd is not None
+                        else {'start_new_session': True})
 
 # BEGIN USER PRESETS
 PRESETS = {
@@ -96,7 +103,7 @@ def docker(*args, include_stderr=False, env=None):
         raise KeyboardInterrupt
     result = subprocess.run(['docker', '--host', 'unix://' + SOCKET, *args], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL,
-                            env=env, start_new_session=True)
+                            env=env, **UPDATE_CHILD_OPTIONS)
     if result.returncode:
         raise RuntimeError(f'docker {args[0]} 失败，请检查本机 Docker 服务、权限或网络。')
     return result.stdout
@@ -126,7 +133,7 @@ def create_candidate(old, base, overrides, image_id, host):
     result = subprocess.run(['curl', '--disable', '--silent', '--show-error', '--fail', '--noproxy', '*',
                              '--unix-socket', SOCKET, '-H', 'Content-Type: application/json',
                              '--data-binary', '@-', url], input=json.dumps(payload).encode(),
-                            stdout=subprocess.PIPE, start_new_session=True)
+                            stdout=subprocess.PIPE, **UPDATE_CHILD_OPTIONS)
     if result.returncode:
         raise RuntimeError('无法创建候选容器；原容器未停止。')
     return json.loads(result.stdout)['Id']
@@ -219,7 +226,7 @@ def backup(data):
         path = Path(output.name)
     try:
         subprocess.run(['tar', '--acls', '--xattrs', '--numeric-owner', '-czf', str(path), '-C', str(data), '.'],
-                       check=True, start_new_session=True)
+                       check=True, **UPDATE_CHILD_OPTIONS)
         archive = path.with_suffix('')
         path.rename(archive)
     except BaseException:
@@ -355,7 +362,7 @@ def update(*, target_version=None, target_digest=None, interactive=False, source
     legacy = data / 'live'
     if legacy.exists() or legacy.is_symlink():
         raise RuntimeError('发现旧数据目录 /data/live，请先迁移数据到 /data，取消更新。')
-    if b'GNU tar' not in subprocess.check_output(['tar', '--version'], start_new_session=True):
+    if b'GNU tar' not in subprocess.check_output(['tar', '--version'], **UPDATE_CHILD_OPTIONS):
         raise RuntimeError('需要 GNU tar 来保留备份的所有者和权限。')
     check_queue(data)
     defaults = environment(base)

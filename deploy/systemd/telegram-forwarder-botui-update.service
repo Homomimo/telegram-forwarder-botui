@@ -7,5 +7,8 @@ After=docker.service
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/lib/telegram-forwarder-botui/update_bridge.py
 UMask=0077
-TimeoutStartSec=infinity
+# update_bridge.py allows 20 minutes to run, 270 seconds to stop and 10 seconds to reap.
+TimeoutStartSec=25min
 TimeoutStopSec=300
+# Send SIGTERM to the bridge first so in-flight installer commands can finish.
+KillMode=mixed

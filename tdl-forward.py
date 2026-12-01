@@ -1319,6 +1319,8 @@ class ForwardLog:
         self._last_id = max((int(r['id']) for r in self.logs if re.fullmatch(r'[0-9]{1,20}', str(r['id']))), default=0)
         self._state_lock, self._disk_lock = threading.Lock(), threading.Lock()
         self._version = self._saved = 0
+        # Recovery can load a visible replacement from a process that exited before syncing it.
+        self._sync_pending = bool(self.logs)
         self._scheduled = self.write_failed = False
 
     @staticmethod
@@ -1394,6 +1396,14 @@ class ForwardLog:
                 except OSError:
                     logger.warning("无法清除转发历史临时文件：%s", tmp)
 
+    def _sync_directory(self) -> bool:
+        try:
+            accounts.sync_parent_directory(self.log_file)
+        except OSError:
+            logger.warning("转发历史已替换，但无法同步父目录：%s", self.log_file.parent, exc_info=True)
+            return False
+        return True
+
     def add(self, from_link: str, to_chat_id: int, success: bool, error_msg: str = "", *,
             target_message_id: Optional[int] = None, delivery: Optional[Delivery] = None,
             operation_key: Optional[str] = None, replay: bool = False, job_id=None, origin=None) -> str:
@@ -1439,17 +1449,20 @@ class ForwardLog:
                     if len(snapshot) != len(self.logs):
                         self.logs = list(snapshot)  # An add during disk I/O must not mutate the writer's snapshot.
                         self._version += 1  # Pruning is a write too, even on an otherwise idle shutdown.
-                    if self._saved == self._version:
+                    if self._saved == self._version and not self._sync_pending:
                         self._scheduled = False
                         return True
                     version = self._version
-                ok = self._save(snapshot)
+                visible = self._saved == version or self._save(snapshot)
+                durable = visible and self._sync_directory()
                 with self._state_lock:
-                    self.write_failed = not ok
-                    if not ok:
+                    if visible:
+                        self._saved = version
+                        self._sync_pending = not durable
+                    self.write_failed = not durable
+                    if not durable:
                         self._scheduled = False
                         return False  # Retain dirty records; next add or shutdown retries.
-                    self._saved = version
 
     def get_all(self) -> list[dict]:
         with self._state_lock:
@@ -1464,12 +1477,13 @@ class ForwardLog:
                 boundary = self._version
             if not self._save([]):
                 return False
+            durable = self._sync_directory()
             with self._state_lock:
                 # Keep additions accepted during the clear. A later writer takes a fresh snapshot.
                 new_count = self._version - boundary
                 self.logs = self.logs[-new_count:] if new_count else []
                 self._saved = boundary
-                self.write_failed = False
+                self._sync_pending = self.write_failed = not durable
             return True
 
 

@@ -1,6 +1,8 @@
 from contextlib import redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -9,6 +11,43 @@ from unittest.mock import Mock, patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'install.sh'
+
+
+@unittest.skipUnless(os.name == 'posix' and SOURCE.is_file(), 'requires a POSIX shell and installer source')
+class InstallerShellTests(unittest.TestCase):
+    def test_host_keeps_inherited_fd_three_and_menu_keeps_stdin(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ('Dockerfile', 'VERSION', 'update_bridge.py',
+                     'deploy/systemd/telegram-forwarder-botui-update.path',
+                     'deploy/systemd/telegram-forwarder-botui-update.service'):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        lock = root / 'lock'
+        lock.write_bytes(b'lock')
+        script = root / 'install.sh'
+        source = SOURCE.read_text('utf-8')
+        preamble, program = source.split("<<'PY'\n", 1)
+        definitions = program.split('PRESETS = {', 1)[0]
+        script.write_text(preamble + "<<'PY'\n" + definitions + '''
+lock_fd = os.environ.get('BOTUI_UPDATE_LOCK_FD')
+if lock_fd:
+    assert UPDATE_CHILD_OPTIONS == {'pass_fds': (3,)}
+    assert os.read(3, 4) == b'lock'
+elif os.environ.get('BOTUI_HOST_UPDATE') != '1':
+    assert os.read(3, 4) == b'menu'
+assert 'start_new_session' in UPDATE_CHILD_OPTIONS or lock_fd
+PY
+''', 'utf-8')
+
+        for host, supervised in ((True, True), (True, False), (False, False)):
+            with self.subTest(host=host, supervised=supervised):
+                env = {**os.environ, 'BOTUI_HOST_UPDATE': '1' if host else '0'}
+                env.pop('BOTUI_UPDATE_LOCK_FD', None)
+                if supervised:
+                    env['BOTUI_UPDATE_LOCK_FD'] = '3'
+                subprocess.run(['/bin/sh', '-c', 'exec 3<"$1"; exec /bin/sh "$2"',
+                                'test', str(lock), str(script)], env=env, input=b'menu', check=True, timeout=5)
 
 
 @unittest.skipUnless(SOURCE.is_file(), 'installer is only available in the source checkout')
@@ -82,12 +121,18 @@ class InstallerTests(unittest.TestCase):
         units = self.root / 'deploy/systemd'
         units.mkdir(parents=True)
         for name in (app.PATH_UNIT, app.SERVICE_UNIT):
-            (units / name).write_text(name, encoding='utf-8')
+            (units / name).write_bytes((SOURCE.parent / 'deploy/systemd' / name).read_bytes())
+        (app.UNITS / app.SERVICE_UNIT).write_text('[Service]\nTimeoutStartSec=infinity\n', encoding='utf-8')
         with patch.object(app.os, 'chown', create=True):
             app.setup_host_update(source)
         installed = app.HOST_LIB / 'install.sh'
         self.assertIn(b'PRESETS = {}', installed.read_bytes())
         self.assertNotIn(b'secret-preset', installed.read_bytes())
+        service = (app.UNITS / app.SERVICE_UNIT).read_text('utf-8')
+        self.assertIn('TimeoutStartSec=25min', service)
+        self.assertIn('TimeoutStopSec=300', service)
+        self.assertIn('KillMode=mixed', service)
+        self.systemctl.assert_any_call('daemon-reload')
         self.systemctl.assert_any_call('enable', '--now', app.PATH_UNIT)
         self.systemctl.assert_called_with('is-active', '--quiet', app.PATH_UNIT)
 
@@ -109,6 +154,8 @@ class InstallerTests(unittest.TestCase):
             old['Config'] = {**old['Config'], 'Env': ['TZ=UTC']}
         states = {'old': [app.NAME, True], 'candidate': [app.STAGED, False]}
         events = []
+        data_file = self.data / 'preserve'
+        data_file.write_bytes(b'existing data')
 
         def inspect_container(kind, cid):
             if kind == 'image':
@@ -124,8 +171,12 @@ class InstallerTests(unittest.TestCase):
             events.append((command, *args))
             if command in ('start', 'stop'):
                 states[args[-1]][1] = command == 'start'
+                if command == 'start' and args[-1] == 'old':
+                    self.assertNotIn('candidate', states)
             elif command == 'rename':
                 states[args[0]][0] = args[1]
+            elif command == 'rm':
+                states.pop(args[-1])
             return b''
 
         def check(data):
@@ -136,8 +187,10 @@ class InstallerTests(unittest.TestCase):
 
         def ready(cid):
             events.append(('ready', cid))
-            if case == 'unhealthy' and cid == 'candidate':
+            if case in ('unhealthy', 'rollback_unverified') and cid == 'candidate':
                 raise RuntimeError('bad health')
+            if case == 'rollback_unverified' and cid == 'old':
+                raise RuntimeError('old container readiness failed')
 
         self.docker.side_effect = docker
         self.inspect.side_effect = inspect_container
@@ -155,8 +208,13 @@ class InstallerTests(unittest.TestCase):
                     app.update(interactive=True, source=SOURCE)
                 else:
                     digest = 'sha256:' + 'a' * 64
-                    with self.assertRaises(app.RolledBack):
+                    error = self.assertRaises(app.RolledBack)
+                    if case == 'rollback_unverified':
+                        error = self.assertRaisesRegex(RuntimeError, 'old container readiness failed')
+                    with error:
                         app.update(target_version='1.1.0', target_digest=digest)
+                    if case == 'rollback_unverified':
+                        self.assertNotIsInstance(error.exception, app.RolledBack)
                     self.assertEqual(events[0], ('pull', app.IMAGE_REPO + '@' + digest))
         stop = events.index(('stop', '-t', '60', 'old'))
         self.assertEqual(staged.call_args.args[2], overrides)
@@ -170,6 +228,7 @@ class InstallerTests(unittest.TestCase):
             setup.assert_not_called()
             self.assertEqual(events[-2:], [('start', 'old'), ('ready', 'old')])
             self.assertEqual(states['old'], [app.NAME, True])
+        self.assertEqual(data_file.read_bytes(), b'existing data')
         self.assertEqual(('backup', self.data) in events, case != 'late_queue')
 
     def test_menu_can_add_update_mount_without_a_new_image(self):
@@ -180,6 +239,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_bot_update_rolls_back_after_failed_health_check(self):
         self.exercise_switch('unhealthy')
+
+    def test_bot_update_fails_if_restored_container_readiness_cannot_be_verified(self):
+        self.exercise_switch('rollback_unverified')
 
     def test_uninstall_removes_only_project_container_and_service_artifacts(self):
         app = self.app

@@ -49,7 +49,21 @@ def summary(data):
     }
 
 
-def private_write(path, payload):
+class ParentDirectorySyncError(OSError):
+    """The replacement is visible, but its directory entry may not be durable."""
+
+
+def sync_parent_directory(path):
+    if os.name != 'posix':
+        return
+    fd = os.open(path.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def private_write(path, payload, *, sync_directory=False):
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -59,6 +73,11 @@ def private_write(path, payload):
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+    if sync_directory:
+        try:
+            sync_parent_directory(path)
+        except OSError as exc:
+            raise ParentDirectorySyncError(f'已替换 {path.name}，但无法同步父目录') from exc
 
 
 class QRFrame:
