@@ -30,7 +30,7 @@ from forward_records import Delivery, UNKNOWN, FAILED, MANUAL_TDL_ROUTE, counts 
 from channel_input import MAX_CHANNEL_ID, numeric_channel, parse_reference
 import manual_forward
 import relay_delivery
-from review_placeholder import REJECTED as DEFINITELY_REJECTED, ReviewPlaceholders, init_db as init_review_markers
+from review_placeholder import COPY_WAIT, REJECTED as DEFINITELY_REJECTED, ReviewPlaceholders, init_db as init_review_markers
 import accounts
 from admin_panel import AdminPanel, Session as PanelSession, return_panel_buttons
 from file_staging import size_label, tdl_transfer_bytes
@@ -237,6 +237,7 @@ class ForwardTask:
     origin: str = "bot"
     message_count: Optional[int] = None  # Verified manual source count, when available.
     copy_receipts: Optional[list[tuple[int, int]]] = None
+    flood_marker: Optional[str] = None  # 'scheduled' for held auto-fill, 'skipped' after a definite marker rejection.
 
     @property
     def edit_key(self):
@@ -324,7 +325,8 @@ class TaskQueue:
         rows = self.journal.restore()
         # Do not rewrite or replay newer/invalid states as pending, even partially.
         for jid, state, _ in rows:
-            if state not in ('pending', 'early', 'wait_peer', 'wait_album', 'wait_store', 'sending', 'review', 'retry_rejected'):
+            if state not in ('pending', 'early', 'wait_peer', 'wait_album', 'wait_store', 'wait_marker',
+                             'sending', 'review', 'retry_rejected'):
                 raise RuntimeError(f'队列任务 #{jid} 的状态无法识别；已保留原记录，未恢复，请核对数据库或程序版本')
         ready, early, edits = [], {}, {}
         reviewed_members = {}
@@ -353,10 +355,16 @@ class TaskQueue:
                 scope = (task.source_chat_id, numeric_channel(str(task.target_chat_id)))
                 if receipts := legacy_copies[jid].get(scope):
                     self.save_copy_receipts(task, receipts, state=state)
-            if state == 'review' and self.journal.review_held(jid):
+            if state == 'wait_marker' or (state == 'review' and self.journal.review_held(jid)):
                 marker = self.bot.review_placeholders.get(jid)
                 if marker and marker['phase'] == 'done':
                     self.journal.finish_held_review(jid)
+                elif state == 'wait_marker':
+                    if marker and marker['phase'] in ('ready', 'link_pending') and task.flood_marker == 'scheduled':
+                        task.ready_at = max(task.ready_at, marker.get('retry_at', 0))
+                        ready.append(task)
+                    else:
+                        self.journal.save(task, 'review')
                 continue
             if state == 'wait_store':
                 task.store_retries = 0
@@ -479,7 +487,10 @@ class TaskQueue:
 
     def defer_until(self, task: ForwardTask, ready_at: float) -> None:
         task.ready_at = ready_at
-        state = 'retry_rejected' if task.rejected_copy is not None else 'sending' if task.send_started else 'pending'
+        if task.flood_marker == 'scheduled':
+            state = 'wait_marker'
+        else:
+            state = 'retry_rejected' if task.rejected_copy is not None else 'sending' if task.send_started else 'pending'
         self.journal.save(task, state)
         self._schedule_retry(task, max(0, ready_at - time.time()))
 
@@ -1789,6 +1800,13 @@ class MonitorMessageMap:
                 [(source_id, mid, target_id, nonce) for mid, nonce in reserved.items()],
             )
 
+    def owns_rejected_copy(self, source_id, target_id, reserved):
+        return all(self.db.execute(
+            "SELECT 1 FROM monitor_copy_intents WHERE source_chat_id=? AND source_message_id=? "
+            "AND target_chat_id=? AND random_id=? AND transport='telegram' AND completed=0",
+            (source_id, mid, target_id, nonce),
+        ).fetchone() for mid, nonce in reserved.items())
+
     def remember(self, source_chat_id: int, target_chat_id: int, pairs: dict[int, int], sender_role=None,
                  cloned_media_keys=None, target_media_keys=None, *, album_member=False, repair=None) -> None:
         with self.db:
@@ -2708,21 +2726,50 @@ class TelegramBot:
             self.monitor_message_map().release_rejected(task.source_chat_id, task.target_chat_id,
                                                         dict(zip(request.id, request.random_id)))
 
-    def defer_flooded_copy(self, task, exc, rejected: Optional[RejectedCopy] = None) -> bool:
+    async def defer_flooded_copy(self, task, exc, rejected: Optional[RejectedCopy] = None, *, client=None, target=None) -> bool:
+        deadline = time.time() + max(1, exc.seconds)
+        if isinstance(exc, errors.SlowmodeWait):
+            # The target explicitly rejected posting in this chat.
+            task.flood_marker = 'skipped'
+        elif task.flood_marker is None:
+            reserved = None
+            if rejected is not None:
+                client, target = rejected.client, rejected.request.to_peer
+                reserved = dict(zip(rejected.request.id, rejected.request.random_id))
+            record, marker_delay = await self.review_placeholders.try_flood_marker(task, deadline, client, target, reserved)
+            if record is not None:
+                task.send_started = False  # Original copy was explicitly rejected, or never started.
+                task.rejected_copy = None
+                if record['phase'] == 'ready':
+                    task.retries = 0
+                    self.task_queue.defer_until(task, deadline)
+                    logger.info('限流占位 #%s 已发布，等待自动补齐：%s', task.job_id, task.link)
+                else:
+                    task.status = TaskStatus.UNCONFIRMED
+                    task.error_msg = '限流占位发帖结果待核对，请在目标频道核对并绑定已有占位帖。'
+                    self.task_queue.journal.save(task, 'review')
+                    await self.report_monitor_status(f'⚠️ {task.error_msg}\n{self.monitor_context(task)}', failed=True)
+                return True
+            if marker_delay:
+                deadline = max(deadline, time.time() + marker_delay)
         if task.retries >= 2:
             return False
         task.rejected_copy = rejected
-        delay = max(1, exc.seconds)
-        self.task_queue.retry_later(task, delay)
+        task.retries += 1
+        self.task_queue.defer_until(task, deadline)
+        delay = max(0, math.ceil(deadline - time.time()))
         logger.warning("频道复制限流，%s 秒后重试（%s/2）：%s", delay, task.retries, task.link)
         return True
 
-    async def defer_copy_preparation(self, task, exc, stage):
+    async def defer_copy_preparation(self, task, exc, stage, *, client=None, target=None):
         """Only for a read/upload preparation known not to have published a target post."""
         delay = max(1, exc.seconds)
-        if not self.defer_flooded_copy(task, exc):
+        if not await self.defer_flooded_copy(task, exc, client=client, target=target):
             raise ValueError(f'{stage}仍被 Telegram 限流（要求等待 {delay} 秒）；'
                              '本任务的重试次数已用完，未发布目标帖。') from exc
+        if task.flood_marker == 'scheduled':
+            return
+        delay = max(0, math.ceil(task.ready_at - time.time()))
         await self.report_monitor_status(f'⏳ {stage}遇到限流，{delay} 秒后重试。尚未发布，无需重新提交。\n'
             f'重试：{task.retries}/2\n{self.monitor_context(task)}')
 
@@ -2854,7 +2901,7 @@ class TelegramBot:
             # Only now are both the rejected native send and its reservations cleared.
             # retry_later must journal a pending job with its deadline, not an in-flight send.
             task.send_started = False
-            await self.defer_copy_preparation(task, preparation_wait, stage)
+            await self.defer_copy_preparation(task, preparation_wait, stage, client=client, target=target_peer)
             return
         task.status = TaskStatus.COMPLETED
         await self.report_copy_success(task, delivery, pairs)
@@ -2917,7 +2964,40 @@ class TelegramBot:
                 async with self._monitor_db_lock:
                     self.monitor_message_map().update_cloned_media_keys(*task.edit_key, key, target_key)
 
+    async def fill_flood_marker(self, task):
+        task.delivery_recorded = True
+        service = self.review_placeholders
+        try:
+            record = service.get(task.job_id)
+            if not record or record['phase'] not in ('ready', 'link_pending'):
+                raise CopyOutcomeUnknown('占位帖或补齐结果待核对')
+            await service.repair(task)
+            record = service.get(task.job_id)
+        except Exception as exc:
+            record = service.get(task.job_id)
+            if (isinstance(exc, COPY_WAIT) and record and record['phase'] in ('ready', 'link_pending')
+                    and task.retries < 2):
+                self.task_queue.retry_later(task, max(1, exc.seconds))
+                logger.info('占位补齐限流，%s 秒后重试：任务=%s', exc.seconds, task.job_id)
+                return
+            task.status = TaskStatus.UNCONFIRMED
+            task.error_msg = f'限流占位补齐待核对：{str(exc) or type(exc).__name__}'
+            self.task_queue.journal.save(task, 'review')
+            logger.warning('%s，任务=%s', task.error_msg, task.job_id)
+            await self.report_monitor_status(f'⚠️ {task.error_msg}\n{self.monitor_context(task)}', failed=True)
+        else:
+            task.status = TaskStatus.COMPLETED
+        pairs = {int(mid): dest for mid, dest in (record or {}).get('pairs', {}).items()}
+        if pairs:
+            await self.task_queue.reconcile_early_edits(task, pairs)
+        if task.status == TaskStatus.COMPLETED:
+            delivery = Delivery('自动复制', '限流占位补齐', album=record['album'], job_id=task.job_id)
+            await self.report_copy_success(task, delivery, pairs)
+
     async def process_monitor_task(self, task: ForwardTask) -> None:
+        if task.mode == 'monitor_copy' and task.flood_marker == 'scheduled':
+            await self.fill_flood_marker(task)
+            return
         source_id, target_id = task.source_chat_id, task.target_chat_id
         message_ids = task.message_ids
         original_link = task.link
@@ -2987,6 +3067,7 @@ class TelegramBot:
                         if state != TaskStatus.PENDING:
                             task.status = state
                             return
+                    client = target_peer = None
                     try:
                         client, source_peer, target_peer = await self.monitor_route(task)
                         if task.grouped_id is not None:
@@ -3012,7 +3093,8 @@ class TelegramBot:
                         self.task_queue.defer_album(task, exc)
                         return
                     except FLOOD_WAIT as exc:
-                        await self.defer_copy_preparation(task, exc, '自动复制读取频道或源帖时')
+                        await self.defer_copy_preparation(task, exc, '自动复制读取频道或源帖时',
+                                                          client=client, target=target_peer)
                         return
                     except (ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror,
                             *SERVER_ERRORS) as exc:
@@ -3048,8 +3130,8 @@ class TelegramBot:
                 task.rejected_copy = None  # From this point cancellation does NOT release any intent.
                 try:
                     sent = await client(request)
-                except FLOOD_WAIT as exc:
-                    if self.defer_flooded_copy(task, exc, RejectedCopy(client, request)):
+                except COPY_WAIT as exc:
+                    if await self.defer_flooded_copy(task, exc, RejectedCopy(client, request)):
                         return
                     await self.release_rejected_request(task, request)
                     raise
@@ -3180,7 +3262,8 @@ class TelegramBot:
                 delivery.members = dict.fromkeys(log_ids, UNKNOWN if uncertain_copy else FAILED)
                 self.forward_log.add(original_link, target_id, False, task.error_msg, delivery=delivery)
                 notice = f"⚠️ 自动复制\n{self.monitor_context(task)}\n{task.error_msg}"
-                if not uncertain_copy and (not task.send_started or isinstance(exc, DEFINITELY_REJECTED)):
+                if (not uncertain_copy and task.flood_marker is None
+                        and (not task.send_started or isinstance(exc, DEFINITELY_REJECTED))):
                     try:
                         marker = await self.review_placeholders.automatic(task)
                     except (OSError, sqlite3.Error):
