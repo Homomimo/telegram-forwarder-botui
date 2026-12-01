@@ -765,6 +765,9 @@ class TaskQueue:
                     self.journal.save(task)
                     existing.followup = task
                     existing.edit_dirty = True
+                merged = existing.followup or existing
+                logger.info('频道编辑已合并：任务=%s 来源=%s/%s 目标=%s',
+                            merged.job_id, source_chat_id, message_ids[0], target_chat_id)
                 return self.queue.qsize()
         if mode == "monitor_copy" and grouped_id is not None:
             self._collect_album(task, album_member)
@@ -772,6 +775,8 @@ class TaskQueue:
             self.journal.save(task)
             if mode == 'monitor_edit':
                 self._edits[task.edit_key] = task
+                logger.info('频道编辑已入队：任务=%s 来源=%s/%s 目标=%s',
+                            task.job_id, source_chat_id, message_ids[0], target_chat_id)
             self.queue.put_nowait(task)
         position = self.queue.qsize()
         logger.info(f"任务已加入队列，位置: {position}, mode: {mode}")
@@ -881,6 +886,8 @@ class TaskQueue:
         if task.mode == "monitor_edit":
             task.status = TaskStatus.PROCESSING
             task.edit_dirty = False
+            logger.info('开始执行频道编辑：任务=%s 来源=%s/%s 目标=%s',
+                        task.job_id, task.source_chat_id, task.message_ids[0], task.target_chat_id)
             try:
                 await self.bot.process_monitor_task(task)
             except BaseException:
@@ -2540,19 +2547,22 @@ class TelegramBot:
             await asyncio.sleep(MONITOR_ALERT_WINDOW)
             await self.notify_admins(self._log_admission_failures()[:3900])
 
-    async def enqueue_monitor_post(self, event, messages, *, edited: bool = False, album_member: bool = False) -> None:
-        if self._stopping or not messages:
-            return
+    async def enqueue_monitor_post(self, event, messages, *, edited: bool = False, album_member: bool = False) -> bool:
+        if self._stopping:
+            return False
+        if not messages:
+            return True
         message = messages[0]
         if not self.is_monitor_post(message) or (event.chat_id, message.id) in self._forward_status_ids:
-            return
+            return True
         source_id = message.peer_id.channel_id
         target_id = self.automatic_target(source_id)
         if target_id is None or target_id == source_id:
             logger.warning("跳过频道同步：未配置目标频道或目标就是源频道，source=%s", source_id)
-            return
+            return True
         # Only observed posts of this source may be forwarded, never inferred adjacent IDs.
         members = {m.id: m for m in messages if m.peer_id == message.peer_id and m.grouped_id == message.grouped_id}
+        accepted = True
         copy_allowed = not edited
         since = self.channel_pairs[source_id][2] if self.strict_pairs else self.legacy_resumed_at
         if since:
@@ -2566,26 +2576,34 @@ class TelegramBot:
                         async with self._monitor_db_lock:
                             mapped = self.monitor_message_map().get(source_id, mid, target_id)
                         if mapped is not None:
-                            await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+                            admitted = await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+                            accepted = admitted and accepted
                     del members[mid]
         if not members:
-            return
+            return accepted
         epoch = self.task_queue.admission_epoch
         if copy_allowed:
             ids = sorted(members)
-            await self._admit_monitor(event, source_id, target_id, ids, mode='monitor_copy',
-                                      grouped_id=message.grouped_id, album_member=album_member)
+            admitted = await self._admit_monitor(event, source_id, target_id, ids, mode='monitor_copy',
+                                                 grouped_id=message.grouped_id, album_member=album_member)
+            accepted = admitted and accepted
         # NewMessage can be an edited snapshot of an already mapped post. Copy dedup alone
         # would leave its caption stale. Always read the actual latest content in the worker.
         for mid, item in members.items():
             if epoch != self.task_queue.admission_epoch:
-                return
+                return accepted
             if edited or getattr(item, "edit_date", None) is not None:
-                await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+                admitted = await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+                accepted = admitted and accepted
+        return accepted
 
     def register_monitor_events(self, client: RelayClient, *, fallback: bool = False) -> None:
         def selected():
             return fallback or (client is self.user_client and self.is_user_monitor_active())
+
+        role = 'bot' if fallback else 'user'
+        client.watch_channels(lambda channel: not self._stopping and selected() and self.has_monitor_chat_id(channel),
+                              self.task_queue.journal, role)
 
         @client.on(EventKind.ALBUM)
         async def monitor_album(event):
@@ -2595,7 +2613,11 @@ class TelegramBot:
         @client.on(EventKind.EDITED_MESSAGE)
         async def monitor_edit(event):
             if selected():
-                await self.enqueue_monitor_post(event, [event.message], edited=True)
+                if self.is_monitor_post(event.message):
+                    logger.info('收到频道编辑：监听=%s 来源=%s/%s 方式=%s', role,
+                                event.message.peer_id.channel_id, event.message.id,
+                                '补拉' if getattr(event, 'recovered', False) else '实时')
+                return await self.enqueue_monitor_post(event, [event.message], edited=True)
 
     async def get_monitor_channel_peer(self, client: RelayClient, channel_id: int):
         try:
@@ -2917,7 +2939,7 @@ class TelegramBot:
                     if mapped is None and m.can_await_mapping(*task.edit_key):
                         self.task_queue.note_early_edit(task)
                 if mapped is None:
-                    logger.info('没有转发映射，未执行编辑：%s → %s', task.link, target_id)
+                    logger.info('没有转发映射，未执行编辑：任务=%s %s → %s', task.job_id, task.link, target_id)
                     task.status = TaskStatus.COMPLETED
                     return
                 # 出队后取源帖最新版本，避免较旧的编辑事件覆盖新的正文或媒体。
@@ -2946,7 +2968,7 @@ class TelegramBot:
                         self.task_queue.journal.save(task)
                         client, source_peer, target_peer = await self.monitor_route(task, sender_role)
                         await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
-                logger.info("已同步频道编辑：%s -> %s/%s", task.link, target_id, mapped)
+                logger.info("已同步频道编辑：任务=%s %s -> %s/%s", task.job_id, task.link, target_id, mapped)
             else:
                 rejected = task.rejected_copy
                 whole_album = task.grouped_id is not None
@@ -3135,7 +3157,7 @@ class TelegramBot:
                             errors.FileReferenceExpired, errors.FileReferenceInvalid))
                         task.send_started = False
                     self.task_queue.retry_later(task, delay)
-                    logger.warning("频道编辑 %s 秒后重试（%s/2）：%s", delay, task.retries, task.link)
+                    logger.warning("频道编辑 %s 秒后重试（%s/2）：任务=%s %s", delay, task.retries, task.job_id, task.link)
                     return
             task.error_msg = str(exc)
             # A failed verification does not resolve an earlier edit's lost receipt. Likewise
@@ -3152,7 +3174,8 @@ class TelegramBot:
             task.status = TaskStatus.UNCONFIRMED if uncertain_edit or uncertain_copy else TaskStatus.FAILED
             if task.status == TaskStatus.UNCONFIRMED:
                 task.error_msg = UnconfirmedReceipt(f'结果待核对，不自动重发：{exc}')
-            logger.error("频道同步失败（%s）：%s -> %s: %s", task.mode, task.link, target_id, exc, exc_info=True)
+            logger.error("频道同步失败（%s）：任务=%s %s -> %s: %s",
+                         task.mode, task.job_id, task.link, target_id, exc, exc_info=True)
             if task.mode == "monitor_copy":
                 delivery.members = dict.fromkeys(log_ids, UNKNOWN if uncertain_copy else FAILED)
                 self.forward_log.add(original_link, target_id, False, task.error_msg, delivery=delivery)
@@ -3208,9 +3231,10 @@ class TelegramBot:
         async def user_monitor_handler(event):
             try:
                 if event.client is self.user_client and self.is_user_monitor_active():
-                    await self.enqueue_monitor_post(event, [event.message], album_member=event.message.grouped_id is not None)
+                    return await self.enqueue_monitor_post(event, [event.message], album_member=event.message.grouped_id is not None)
             except Exception as e:
                 logger.error(f"用户账号监听消息处理异常: {e}", exc_info=True)
+                return False
 
         self.register_monitor_events(self.user_client)
 
@@ -3920,8 +3944,7 @@ class TelegramBot:
                 )
 
                 if self.is_monitor_post(event.message):
-                    await self.enqueue_monitor_post(event, [event.message], album_member=event.message.grouped_id is not None)
-                    return
+                    return await self.enqueue_monitor_post(event, [event.message], album_member=event.message.grouped_id is not None)
 
                 peer = event.message.peer_id
                 if event.out or (isinstance(peer, types.PeerChannel) and
@@ -3968,6 +3991,7 @@ class TelegramBot:
 
             except Exception as e:
                 logger.error(f"消息处理异常: {e}", exc_info=True)
+                return False
 
         self.register_monitor_events(self.client, fallback=True)
 

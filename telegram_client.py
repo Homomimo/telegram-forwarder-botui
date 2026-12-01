@@ -1,7 +1,9 @@
 """Kurigram transport for the relay's account, message and callback operations."""
 
 import asyncio
+from copy import copy
 import logging
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum, auto
@@ -19,6 +21,7 @@ _NEW_MESSAGES = (types.UpdateNewMessage, types.UpdateNewChannelMessage)
 _EDITED_MESSAGES = (types.UpdateEditMessage, types.UpdateEditChannelMessage)
 _CALLBACKS = (types.UpdateBotCallbackQuery, types.UpdateInlineBotCallbackQuery)
 _ALBUM_QUIET_SECONDS = 0.5
+_DIFFERENCE_LIMIT = 100
 
 
 class EventKind(Enum):
@@ -154,13 +157,57 @@ class CallbackEvent:
 
 class _UpdateClient(Client):
     async def handle_updates(self, updates):
-        await super().handle_updates(updates)
-        # Kurigram dispatches the container one update at a time. Capture the
-        # observed members before the application handlers process them.
         if isinstance(updates, (types.Updates, types.UpdatesCombined)):
-            self.on_update_batch(updates.updates, updates.chats)
+            batch, users, chats = updates.updates, updates.users, updates.chats
         elif isinstance(updates, types.UpdateShort):
-            self.on_update_batch([updates.update], [])
+            batch, users, chats = [updates.update], [], []
+        else:
+            return await super().handle_updates(updates)
+
+        watched, remaining = [], []
+        for update in batch:
+            channel = channel_update_id(update)
+            if channel and self.watches_channel(channel):
+                watched.append((channel, update))
+            else:
+                remaining.append(update)
+        if watched:
+            # Kurigram's optional peer lookup for a new message can raise FloodWait
+            # before dispatching the rest of the batch. Raw channel posts already
+            # identify their peer. Cache the available peers and admit them first.
+            await self.fetch_peers(users)
+            await self.fetch_peers(chats)
+            peers = {chat.id: chat for chat in chats}
+            for channel, update in watched:
+                await self.on_channel_update(channel, update, peers)
+            self.on_update_batch([update for _, update in watched], chats)
+            if isinstance(updates, types.UpdateShort):
+                self.last_update_time = datetime.now()
+                return
+            updates = copy(updates)
+            updates.updates = remaining
+        try:
+            await super().handle_updates(updates)
+        except FLOOD_WAIT as exc:
+            logger.warning('处理其余 Telegram 更新时遇到限流，等待 %s 秒', exc.seconds)
+        finally:
+            self.on_update_batch(remaining, chats)
+
+
+def channel_update_id(update):
+    if not hasattr(update, 'pts'):
+        return None
+    peer = getattr(getattr(update, 'message', None), 'peer_id', None)
+    return getattr(peer, 'channel_id', None) or getattr(update, 'channel_id', None)
+
+
+@dataclass
+class _ChannelUpdates:
+    pts: int | None
+    through: int = 0
+    ahead: set[int] = field(default_factory=set)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    recovery: asyncio.Task | None = None
 
 
 @dataclass
@@ -178,6 +225,8 @@ class RelayClient:
             skip_updates=True, sleep_threshold=0,
         )
         self._client.on_update_batch = self._handle_update_batch
+        self._client.watches_channel = self._watches_channel
+        self._client.on_channel_update = self._receive_channel_update
         # These handlers consume raw TL messages. Avoid the dispatcher's preceding
         # high-level parse, which can perform reply lookups and drop the raw event on failure.
         for update_type in (*_NEW_MESSAGES, *_EDITED_MESSAGES, *_CALLBACKS):
@@ -186,6 +235,134 @@ class RelayClient:
         self._handlers = {}
         self._albums: dict[tuple[int, int], _PendingAlbum] = {}
         self._album_tasks: set[asyncio.Task] = set()
+        self._watch_channel = None
+        self._update_journal = None
+        self._listener_role = ''
+        self._channel_updates = {}
+        self._closing = False
+
+    def watch_channels(self, predicate, journal, role):
+        self._watch_channel, self._update_journal, self._listener_role = predicate, journal, role
+
+    def _watches_channel(self, channel):
+        return not self._closing and self._watch_channel is not None and self._watch_channel(channel)
+
+    def _save_channel_pts(self, listener, channel, state, pts):
+        if listener is not None:
+            self._update_journal.save_channel_pts(listener, channel, pts)
+        state.pts = pts
+        state.ahead = {seen for seen in state.ahead if seen > pts}
+
+    async def _receive_channel_update(self, channel, update, chats):
+        if not self._watches_channel(channel):
+            return
+        account = self.account_id
+        listener = f'{self._listener_role}:{account}' if account is not None else None
+        key = listener, channel
+        try:
+            if key not in self._channel_updates:
+                pts = self._update_journal.channel_pts(listener, channel) if listener is not None else None
+                self._channel_updates[key] = _ChannelUpdates(pts)
+            state = self._channel_updates[key]
+        except (sqlite3.Error, OSError):
+            logger.exception('读取频道更新游标失败：监听=%s 来源=%s', self._listener_role, channel)
+            return
+
+        async with state.lock:
+            if not self._watches_channel(channel):
+                return
+            pts = update.pts
+            if isinstance(update, types.UpdateChannelTooLong):
+                if state.pts is None:
+                    if not pts:
+                        logger.warning('频道差异通知缺少初始游标：监听=%s 来源=%s', self._listener_role, channel)
+                        return
+                    state.pts = pts  # Telegram supplies the initial cursor when none is known.
+                state.through = max(state.through, pts or 0)
+            elif pts is not None:
+                count = getattr(update, 'pts_count', 0)
+                if state.pts is None:
+                    state.pts = pts - count
+                if pts in state.ahead or state.pts + count > pts:
+                    return
+                contiguous = state.pts + count == pts
+                try:
+                    applied = await self._handle_update(self._client, update, {}, chats)
+                    if applied is not False:
+                        if contiguous:
+                            self._save_channel_pts(listener, channel, state, pts)
+                            return
+                        # Keep live delivery moving while the earlier gap is repaired.
+                        if len(state.ahead) < 512:
+                            state.ahead.add(pts)
+                except (sqlite3.Error, OSError, *FLOOD_WAIT):
+                    logger.exception('处理频道实时更新失败：监听=%s 来源=%s pts=%s', self._listener_role, channel, pts)
+                state.through = max(state.through, pts)
+            else:
+                return
+            if state.recovery is None or state.recovery.done():
+                state.recovery = asyncio.create_task(self._recover_channel(listener, channel, state))
+
+    async def _recover_channel(self, listener, channel, state):
+        delay = 1
+        while self._watches_channel(channel):
+            cursor = state.pts
+            try:
+                peer = await self.get_input_entity(types.PeerChannel(channel_id=channel))
+                if not isinstance(peer, types.InputPeerChannel) or peer.channel_id != channel:
+                    raise ValueError('频道实体不匹配')
+                result = await asyncio.wait_for(self(functions.updates.GetChannelDifference(
+                    channel=types.InputChannel(channel_id=channel, access_hash=peer.access_hash),
+                    filter=types.ChannelMessagesFilterEmpty(), pts=cursor, limit=_DIFFERENCE_LIMIT,
+                )), 15)
+                async with state.lock:
+                    if not self._watches_channel(channel):
+                        return
+                    before = state.pts
+                    if isinstance(result, types.updates.ChannelDifferenceTooLong):
+                        logger.warning('频道差异超出 Telegram 保留范围，仅核对返回的编辑快照：监听=%s 来源=%s',
+                                       self._listener_role, channel)
+                        next_pts = getattr(result.dialog, 'pts', None)
+                        messages, edits = result.messages, ()
+                    else:
+                        next_pts = result.pts
+                        messages = getattr(result, 'new_messages', ())
+                        edits = getattr(result, 'other_updates', ())
+                    if next_pts is None or next_pts < cursor:
+                        raise ValueError('频道差异回传的游标无效')
+                    chats = {chat.id: chat for chat in getattr(result, 'chats', ())}
+                    candidates = {msg.id: msg for msg in messages
+                                  if isinstance(msg, types.Message) and msg.edit_date and msg.peer_id ==
+                                  types.PeerChannel(channel_id=channel)}
+                    for edit in edits:
+                        if isinstance(edit, types.UpdateEditChannelMessage) and channel_update_id(edit) == channel:
+                            if edit.pts <= before or edit.pts in state.ahead:
+                                candidates.pop(edit.message.id, None)
+                            elif isinstance(edit.message, types.Message):
+                                candidates[edit.message.id] = edit.message
+                    for message in candidates.values():
+                        if await self._dispatch_message(EventKind.EDITED_MESSAGE, message, chats, recovered=True) is False:
+                            raise OSError('补拉的编辑未持久化')
+                    if next_pts >= before:
+                        self._save_channel_pts(listener, channel, state, next_pts)
+                    if result.final and state.pts >= state.through:
+                        logger.info('已补拉频道编辑：监听=%s 来源=%s pts=%s→%s 编辑=%s',
+                                    self._listener_role, channel, cursor, state.pts, len(candidates))
+                        state.recovery = None
+                        return
+                    if state.pts > before:
+                        delay = 1
+                        continue
+            except FLOOD_WAIT as exc:
+                logger.warning('频道编辑补拉遇到限流：监听=%s 来源=%s pts=%s 等待=%s 秒',
+                               self._listener_role, channel, cursor, exc.seconds)
+                await asyncio.sleep(max(1, exc.seconds))
+                continue
+            except (sqlite3.Error, OSError, ValueError, errors.RPCError) as exc:
+                logger.warning('频道编辑补拉待重试：监听=%s 来源=%s pts=%s 异常=%s',
+                               self._listener_role, channel, cursor, type(exc).__name__)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
 
     def on(self, kind):
         def register(handler):
@@ -205,9 +382,14 @@ class RelayClient:
             kind = EventKind.EDITED_MESSAGE
         else:
             return
+        return await self._dispatch_message(kind, update.message, chats)
+
+    async def _dispatch_message(self, kind, message, chats, *, recovered=False):
         handler = self._handlers.get(kind)
-        if handler and isinstance(update.message, types.Message):
-            await handler(MessageEvent(self, [update.message], chats))
+        if handler and isinstance(message, types.Message):
+            event = MessageEvent(self, [message], chats)
+            event.recovered = recovered
+            return await handler(event)
 
     def _handle_update_batch(self, updates, chats):
         if EventKind.ALBUM not in self._handlers:
@@ -249,10 +431,12 @@ class RelayClient:
         return self._client.is_connected
 
     async def start(self, *, bot_token):
+        self._closing = False
         self._client.bot_token = bot_token
         await self._client.start()
 
     async def connect(self):
+        self._closing = False
         if not await self._client.connect():
             self._client.me = None
             return False
@@ -263,6 +447,12 @@ class RelayClient:
         return True
 
     async def disconnect(self):
+        self._closing = True
+        recoveries = [state.recovery for state in self._channel_updates.values() if state.recovery is not None]
+        for task in recoveries:
+            task.cancel()
+        await asyncio.gather(*recoveries, return_exceptions=True)
+        self._channel_updates.clear()
         try:
             if self._client.is_initialized:
                 await self._client.terminate(clear_handlers=False)

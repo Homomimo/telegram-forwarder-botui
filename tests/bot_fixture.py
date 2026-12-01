@@ -36,6 +36,9 @@ class FakeClient:
     def is_connected(self):
         return True
 
+    def watch_channels(self, predicate, journal, role):
+        pass
+
     def on(self, builder):
         def register(handler):
             self.handlers[builder] = handler
