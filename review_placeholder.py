@@ -15,7 +15,7 @@ import accounts
 import relay_delivery
 from clone_receipts import Uncertain
 from forward_records import post_url
-from monitor_clone import expected_size, media_key, receipt_pairs, source_posts, upload_batch, uploaded_media_key
+from monitor_clone import media_key, receipt_pairs, source_posts, upload_batch, uploaded_media_key
 from telegram_client import FLOOD_WAIT, input_media
 
 logger = logging.getLogger(__name__)
@@ -95,23 +95,22 @@ class ReviewPlaceholders:
 
     @staticmethod
     def members(task):
-        return sorted(set(task.album_event_ids or task.message_ids))
+        return sorted(set(task.album_event_ids or task.message_ids or ()) | dict(task.copy_receipts or ()).keys())
 
     def can_create(self, task, *, manual=False):
         from_states = [self.bot.monitor_message_map().copy_state(task.source_chat_id, mid, task.target_chat_id).value
                        for mid in self.members(task)]
         if not from_states or 'completed' in from_states or (not manual and set(from_states) != {'pending'}):
             return False
-        if manual and self.confirmed_members(task):
+        if task.copy_receipts or (manual and self.confirmed_members(task)):
             return False
         return not any(self.find(task.source_chat_id, mid, task.target_chat_id) for mid in self.members(task))
 
     def confirmed_members(self, task):
-        result = {}
-        for row in self.bot.forward_log.get_recent(100):
-            if row.get('job_id') == task.job_id and row.get('to') == task.target_chat_id:
-                result.update((source, target) for source, target in (row.get('members') or ()) if target > 0)
-        return result
+        maps = self.bot.monitor_message_map()
+        mapped = {mid: dest for mid in self.members(task)
+                  if (dest := maps.get(task.source_chat_id, mid, task.target_chat_id)) is not None}
+        return dict(task.copy_receipts or ()) | mapped
 
     def require_idle(self, task):
         if self.bot.task_queue.active_copy(task):
@@ -263,7 +262,8 @@ class ReviewPlaceholders:
                 return self.confirm_edit(record, current)
             if current.raw_text != marker_text(record['job']) or media_key(current) != 'text':
                 raise ValueError('占位帖已被修改，未覆盖已有内容。')
-            if any(self.bot.monitor_message_map().copy_state(record['source'], mid, record['target']).value == 'completed'
+            if self.confirmed_members(task) or any(
+                   self.bot.monitor_message_map().copy_state(record['source'], mid, record['target']).value == 'completed'
                    for mid in record['members']):
                 raise ValueError('已有送达记录，请核对并绑定正式目标帖。')
             source, posts = await self.source(task, client, record)
@@ -383,19 +383,29 @@ class ReviewPlaceholders:
                 if (len(sources) != len(targets) or (len(sources) > 1) != bool(target.grouped_id)
                         or not all(getattr(post, 'out', False) for post in targets)):
                     continue
-                if any((a.raw_text or '', media_key(a).split(':')[0], expected_size(a)) !=
-                       (b.raw_text or '', media_key(b).split(':')[0], expected_size(b)) for a, b in zip(sources, targets)):
-                    continue
                 pairs = {a.id: b.id for a, b in zip(sources, targets)}
-                proven = self.confirmed_members(task) | (record or {}).get('confirmed', {})
+                proven = self.confirmed_members(task) | {
+                    int(mid): dest for mid, dest in (record or {}).get('confirmed', {}).items()
+                }
                 for mid, confirmed in proven.items():
-                    if pairs.get(int(mid)) != confirmed:
-                        raise ValueError('相册与已取得的成员回执不一致。')
-                if record is None:
-                    record = self.claim(task, 'binding')
-                role = self.bot.monitor_publisher(client)
-                record = self.finish(record, pairs, role)
-                if record['phase'] == 'link_pending':
-                    await self.update_marker_link(record)
-                return '已绑定已有目标帖并保存正式映射。'
+                    if pairs.get(mid) != confirmed:
+                        raise ValueError('目标帖与已取得的成员回执不一致。')
+                source_keys, target_keys = {}, {}
+                for original, candidate in zip(sources, targets):
+                    source_key, target_key = media_key(original), media_key(candidate)
+                    if fingerprint(original, source_key) == fingerprint(candidate, target_key):
+                        continue
+                    if (original.id not in proven or (original.raw_text or '') != (candidate.raw_text or '')
+                            or source_key.split(':')[0] != target_key.split(':')[0]):
+                        break
+                    if source_key != target_key:
+                        source_keys[original.id], target_keys[original.id] = source_key, target_key
+                else:
+                    if record is None:
+                        record = self.claim(task, 'binding')
+                    role = self.bot.monitor_publisher(client)
+                    record = self.finish(record, pairs, role, source_keys=source_keys, target_keys=target_keys)
+                    if record['phase'] == 'link_pending':
+                        await self.update_marker_link(record)
+                    return '已绑定已有目标帖并保存正式映射。'
             raise ValueError('无法核对目标帖的发布账号、内容或完整相册。请检查链接后重试。')

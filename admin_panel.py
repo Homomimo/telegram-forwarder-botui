@@ -19,7 +19,7 @@ from channel_input import parse_reference
 from file_staging import MAX_DOWNLOAD_LINKS, MAX_DOWNLOAD_RANGE, PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
 from forward_records import PAGE_SIZE, history_list, history_detail
 from forward_records import post_url
-from queue_view import QUEUE_FILTERS, QUEUE_ICONS, download_row, filtered_tasks, forward_task, queue_excerpt, unified_queue
+from queue_view import QUEUE_FILTERS, QUEUE_ICONS, download_row, forward_task, queue_excerpt, unified_queue
 import update_bridge
 from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
 from web_sessions import LINK_TTL, SESSIONS
@@ -968,12 +968,8 @@ class AdminPanel:
         await self._screen(s, '\n'.join(lines), rows)
 
     async def _queue_panel(self, s, selected, page, *, notice='', send=None, update_job=None):
-        view = unified_queue(self.bot, s.owner)
-        tasks = filtered_tasks(view, selected)
-        page_size = 5
-        pages = max(1, (len(tasks) + page_size - 1) // page_size)
-        page = min(max(1, page), pages)
-        visible = tasks[(page - 1) * page_size:page * page_size]
+        view = unified_queue(self.bot, s.owner, selected=selected, page=page, page_size=5)
+        page, pages, visible = view['page'], view['pages'], view['items']
         visible_ids = tuple((item['type'], item['id']) for item in visible)
         signature = (view['download_paused'], visible_ids)
         if update_job is not None:
@@ -1022,8 +1018,6 @@ class AdminPanel:
             rows.append(nav)
         if pages > 1:
             lines.append(f'\n第 {page}/{pages} 页')
-        if selected == 'review' and counts['review'] > len(tasks):
-            lines.append('更早记录可用 /queue <任务ID> 查看。')
         actions = []
         if selected in ('all', 'forward'):
             actions.append(('⏹ 停止任务…', 'ask:stop'))
@@ -1066,11 +1060,6 @@ class AdminPanel:
             review = self.journal.review(job)
             marker = (self.bot.review_placeholders.get(job)
                       if review and review['mode'] == 'monitor_copy' else None)
-            if marker and marker.get('confirmed'):
-                confirmed = marker['confirmed']
-                task['confirmed'] = len(confirmed)
-                task['count'] = len(marker['members'])
-                task['target_posts'] = [post_url(marker['target'], mid) for mid in confirmed.values()]
             if task['count'] is not None:
                 lines.append(f'已确认送达 {task["confirmed"]}/{task["count"]} 条。')
             lines.append('请到目标频道核对投递结果。')

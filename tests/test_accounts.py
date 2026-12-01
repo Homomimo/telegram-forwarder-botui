@@ -231,6 +231,40 @@ class LoginTest(unittest.TestCase):
                 self.assertEqual((current / "session").read_text(), "old-tdl" if fail else "new-tdl")
                 self.assertEqual(list(home.iterdir()), [current])
 
+    def test_restart_recovers_tdl_session_at_each_interrupted_swap_stage(self):
+        for interrupted_at in ('before_install', 'after_install', 'during_cleanup'):
+            with self.subTest(stage=interrupted_at), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                home = a.tdl_home(root)
+                current = home / '.tdl'
+                current.mkdir(parents=True)
+                (current / 'session').write_text('old-tdl')
+                source = root / 'new-session'
+                source.mkdir()
+                (source / 'session').write_text('new-tdl')
+                rename = Path.rename
+
+                def move(path, target):
+                    if path == source and interrupted_at == 'before_install':
+                        raise SystemExit
+                    result = rename(path, target)
+                    if path == source and interrupted_at == 'after_install':
+                        raise SystemExit
+                    return result
+
+                def cleanup(*args, **kwargs):
+                    raise SystemExit
+
+                with patch.object(Path, 'rename', move), patch.object(a.shutil, 'rmtree', side_effect=cleanup):
+                    with self.assertRaises(SystemExit):
+                        a.replace_tdl_session(source, home)
+
+                a.recover_tdl_session(home)
+                self.assertTrue(a.summary(root)['tdl'])
+                expected = 'old-tdl' if interrupted_at == 'before_install' else 'new-tdl'
+                self.assertEqual((current / 'session').read_text(), expected)
+                self.assertEqual(list(home.iterdir()), [current])
+
     def test_tdl_relogin_authenticates_in_isolation_before_replacing_session(self):
         import pexpect
 

@@ -67,30 +67,33 @@ async def refresh_account(bot, path):
     # start_user_monitor reads the saved credentials. A replacement only takes effect
     # between tasks; do not disconnect an account while it is publishing an album.
     def stamp():
-        return path.stat().st_mtime_ns if path.exists() else None
+        try:
+            return path.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
 
     previous = stamp()
     while True:
         await asyncio.sleep(1)
         current = stamp()
-        if (
-            current == previous
-            or bot._startup_phase
-            or not accounts.runtime_lock.acquire(False)
-        ):
+        if current == previous or bot._startup_phase:
             continue
-        try:
-            if bot._user_monitor_watch:
-                bot._user_monitor_watch.cancel()
-                await asyncio.gather(bot._user_monitor_watch, return_exceptions=True)
-                bot._user_monitor_watch = None
-            bot.user_monitor_running = False
-            if bot.user_client:
-                await bot._disconnect_user_monitor(bot.user_client)
-            await bot.start_user_monitor()
-            previous = current
-        finally:
-            accounts.runtime_lock.release()
+        async with bot.task_queue.between_tasks():
+            if not accounts.runtime_lock.acquire(False):
+                continue
+            try:
+                current = stamp()
+                if bot._user_monitor_watch:
+                    bot._user_monitor_watch.cancel()
+                    await asyncio.gather(bot._user_monitor_watch, return_exceptions=True)
+                    bot._user_monitor_watch = None
+                bot.user_monitor_running = False
+                if bot.user_client:
+                    await bot._disconnect_user_monitor(bot.user_client)
+                await bot.start_user_monitor()
+                previous = current
+            finally:
+                accounts.runtime_lock.release()
 
 
 async def notify_update_result(bot, data):
@@ -148,6 +151,10 @@ async def serve(data):
         for k in ("BOT_TOKEN", "ADMIN_IDS", "API_ID", "API_HASH")
     ):
         raise SystemExit("真实模式需要 BOT_TOKEN、ADMIN_IDS、API_ID、API_HASH。")
+    try:
+        accounts.recover_tdl_session(accounts.tdl_home(data))
+    except (OSError, ValueError) as exc:
+        logger.warning('[启动/TDL] 无法恢复会话：%s', exc)
     os.environ.update(
         MONITOR_MAP_FILE=str(data / "message_map.sqlite3"),
         FORWARD_LOG_FILE=str(data / "forward_history.json"),

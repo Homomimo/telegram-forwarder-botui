@@ -12,7 +12,7 @@ import accounts
 from channel_input import numeric_channel, parse_reference
 from file_staging import PREVIEW_PAGE_SIZE, PREVIEW_TYPES
 from forward_records import display_route, post_channel_url, post_url
-from queue_view import download_row, forward_task, unified_queue
+from queue_view import QUEUE_FILTERS, download_row, forward_task, unified_queue
 from versions import VERSION
 import web_sessions
 
@@ -63,6 +63,9 @@ class Console:
             check(isinstance(page, str) and re.fullmatch(r"[1-9][0-9]{0,8}", page), "页码必须是正整数")
             return await bot.list_monitor_mappings(int(page))
         if op == "state":
+            selected, page = p.get("queue_filter", "all"), p.get("queue_page", "1")
+            check(isinstance(selected, str) and selected in QUEUE_FILTERS, "无效的队列筛选")
+            check(isinstance(page, str) and re.fullmatch(r"[1-9][0-9]{0,8}", page), "页码必须是正整数")
             channel_ids = {*bot.monitor_chat_ids, bot.target_chat_id, *bot.channel_pairs}
             channel_ids.update(pair[0] for pair in bot.channel_pairs.values())
             history = bot.forward_log.get_recent(100)
@@ -110,7 +113,8 @@ class Console:
                     )
                 },
                 queue=snapshot,
-                tasks=unified_queue(bot, owner, snapshot=snapshot, reviews=(total, reviews)),
+                tasks=unified_queue(bot, owner, selected=selected, page=int(page),
+                                    snapshot=snapshot, review_total=total),
                 reviews=[
                     dict(id=r["job_id"], link=r["link"],
                          source_label=bot.source_channel_label(r["link"], r.get("source_chat_id")),
@@ -201,10 +205,6 @@ class Console:
                 and len(link) <= 256
                 and bot.extract_link(link) == link,
                 "请输入完整有效的源帖链接",
-            )
-            check(
-                accounts.summary(self.data)["tdl"],
-                "请先在设置中扫码登录 TDL",
             )
             check(p.get("kind") in ("link", "range"), "未知任务类型")
             opts = {}
@@ -409,12 +409,16 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/staged-media/"):
             return self.staged_media(path.removeprefix("/api/staged-media/"), download=url.query == "download=1")
         if path == "/api/state":
+            params = {key: values[0] if len(values) == 1 else ""
+                      for key, values in parse_qs(url.query, keep_blank_values=True).items()
+                      if key in ("queue_filter", "queue_page")}
             try:
-                return self.reply(200, self.server.console.dispatch("state", owner=identity[0]))
+                return self.reply(200, self.server.console.dispatch("state", params, owner=identity[0]))
             except (TimeoutError, sqlite3.Error, OSError):
                 return self.reply(503, {"error": "队列暂不可用"})
             except ValueError as exc:
-                return self.reply(401, {"error": str(exc)})
+                status = 401 if not self.identity() else 400
+                return self.reply(status, {"error": str(exc)})
         if path == "/api/queue-task":
             query = parse_qs(url.query)
             params = {key: query[key][0] for key in ('type', 'id') if len(query.get(key, ())) == 1}

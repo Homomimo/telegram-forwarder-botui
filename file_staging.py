@@ -143,6 +143,7 @@ class FileStaging:
                        'kind TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL DEFAULT \'\', '
                        'ready REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, '
                        'created_at REAL, finished_at REAL)')
+            db.execute('CREATE INDEX IF NOT EXISTS jobs_by_owner_kind_state ON jobs(owner,kind,state)')
             columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
             if 'created_at' not in columns:
                 db.execute('ALTER TABLE jobs ADD COLUMN created_at REAL')
@@ -187,12 +188,13 @@ class FileStaging:
     def recent(self, owner):
         return self._jobs('WHERE owner=? ORDER BY id DESC LIMIT 5', (owner,))
 
-    def queue_jobs(self, owner, limit):
+    def queue_jobs(self, owner, states, limit, offset):
+        placeholders = ','.join('?' for _ in states)
+        direction = 'ASC' if states == ('pending',) else 'DESC'
         return self._jobs(
-            "WHERE owner=? AND kind='download' AND state!='done' ORDER BY "
-            "CASE state WHEN 'working' THEN 0 WHEN 'pausing' THEN 0 WHEN 'pending' THEN 1 "
-            "WHEN 'paused' THEN 2 ELSE 3 END, CASE WHEN state='pending' THEN id ELSE -id END LIMIT ?",
-            (owner, limit),
+            f"WHERE owner=? AND kind='download' AND state IN ({placeholders}) "
+            f"ORDER BY id {direction} LIMIT ? OFFSET ?",
+            (owner, *states, limit, offset),
         )
 
     def completed_jobs(self, owner, limit, offset):
@@ -238,11 +240,12 @@ class FileStaging:
             self.active.cancel()
         self.wake.set()
 
-    def queue_counts(self, owner=None):
+    def queue_counts(self, owner=None, *, include_failed=False):
         scope, parameters = ('', ()) if owner is None else (' AND owner=?', (owner,))
         with closing(self.connect()) as db:
+            terminal = ",'failed'" if include_failed else ""
             return dict(db.execute("SELECT state,count(*) FROM jobs WHERE kind='download' "
-                                   "AND state IN ('pending','working','pausing','paused')" + scope +
+                                   f"AND state IN ('pending','working','pausing','paused'{terminal})" + scope +
                                    ' GROUP BY state', parameters))
 
     def control(self, owner, job, action):

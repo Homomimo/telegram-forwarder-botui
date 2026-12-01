@@ -8,7 +8,7 @@ from channel_input import numeric_channel
 
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
-          'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta')
+          'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts')
 
 
 class TaskJournal:
@@ -23,6 +23,7 @@ class TaskJournal:
             try:
                 db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, '
                            'state TEXT NOT NULL, payload TEXT NOT NULL)')
+                db.execute('CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state)')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
                            'PRIMARY KEY(job,source))')
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panels(bot INTEGER, owner INTEGER, mid INTEGER, '
@@ -183,12 +184,13 @@ class TaskJournal:
             missing.extend(skipped)
         return count
 
-    def reviews(self, before=None, limit=5):
+    def reviews(self, before=None, limit=5, *, offset=0):
         db = self.open()
         total = db.execute("SELECT count(*) FROM jobs WHERE state='review'").fetchone()[0]
         where, args = (" AND id < ?", (before,)) if before is not None else ("", ())
         recent = [dict(json.loads(payload), job_id=jid) for jid, payload in db.execute(
-            "SELECT id,payload FROM jobs WHERE state='review'" + where + " ORDER BY id DESC LIMIT ?", (*args, limit))]
+            "SELECT id,payload FROM jobs WHERE state='review'" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            (*args, limit, offset))]
         return total, recent
 
     def review(self, job_id):
