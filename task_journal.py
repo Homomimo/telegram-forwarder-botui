@@ -8,7 +8,8 @@ from channel_input import numeric_channel
 
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
-          'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts')
+          'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
+          'flood_marker')
 
 
 class TaskJournal:
@@ -162,6 +163,7 @@ class TaskJournal:
             db.execute("UPDATE jobs SET state='review' WHERE state IN ('pending','wait_peer','wait_store') " + inactive +
                        "AND json_extract(payload,'$.mode')='monitor_edit' AND json_extract(payload,'$.verify_edit')=1",
                        protected)
+            db.execute("UPDATE jobs SET state='review' WHERE state='wait_marker'" + inactive, protected)
             db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
                        inactive, protected)
             # Those rows are the only recovery handle if cancellation cannot release the map reservation.
@@ -173,7 +175,7 @@ class TaskJournal:
     def reviewed_copy_ids(self, task):
         return {mid for (mid,) in self.open().execute(
             "SELECT member.value FROM jobs, json_each(jobs.payload, '$.message_ids') AS member "
-            "WHERE state='review' AND jobs.id != ? "
+            "WHERE state IN ('review','wait_marker') AND jobs.id != ? "
             "AND json_extract(payload, '$.mode')='monitor_copy' "
             "AND json_extract(payload, '$.source_chat_id')=? AND json_extract(payload, '$.target_chat_id')=?",
             (task.job_id, task.source_chat_id, task.target_chat_id))}
@@ -219,9 +221,9 @@ class TaskJournal:
         ).fetchone()
         return row[0] if row else None
 
-    def hold_review(self, task):
+    def hold_review(self, task, *, state='review'):
         with self.open() as db:
-            jid = self._save(db, task, 'review')
+            jid = self._save(db, task, state)
             db.execute('INSERT OR IGNORE INTO review_holds VALUES(?)', (jid,))
         task.job_id = jid
 
@@ -230,7 +232,11 @@ class TaskJournal:
 
     def finish_held_review(self, job_id):
         with self.open() as db:
-            db.execute("DELETE FROM jobs WHERE id=? AND state='review'", (job_id,))
+            db.execute("DELETE FROM jobs WHERE id=? AND state IN ('review','wait_marker')", (job_id,))
+            db.execute('DELETE FROM review_holds WHERE job=?', (job_id,))
+
+    def release_review_hold(self, job_id):
+        with self.open() as db:
             db.execute('DELETE FROM review_holds WHERE job=?', (job_id,))
 
     def close(self):

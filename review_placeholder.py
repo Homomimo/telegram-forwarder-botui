@@ -7,6 +7,7 @@ import logging
 import secrets
 import sqlite3
 import tempfile
+import time
 
 from pyrogram import errors
 from pyrogram.raw import functions, types
@@ -19,7 +20,8 @@ from monitor_clone import media_key, receipt_pairs, source_posts, upload_batch, 
 from telegram_client import FLOOD_WAIT, input_media
 
 logger = logging.getLogger(__name__)
-REJECTED = (*FLOOD_WAIT, errors.ChatWriteForbidden, errors.ChatAdminRequired, errors.ChannelPrivate,
+COPY_WAIT = (*FLOOD_WAIT, errors.SlowmodeWait)
+REJECTED = (*COPY_WAIT, errors.ChatWriteForbidden, errors.ChatAdminRequired, errors.ChannelPrivate,
             errors.ChatForwardsRestricted, errors.MessageIdInvalid, errors.MessageAuthorRequired,
             errors.FileReferenceExpired, errors.FileReferenceInvalid, errors.MediaNewInvalid,
             errors.MediaPrevInvalid, errors.MessageEditTimeExpired, errors.MediaInvalid)
@@ -93,15 +95,25 @@ class ReviewPlaceholders:
                 raise ValueError('占位任务状态已改变，请刷新后重试。')
         return self.get(record['job'])
 
+    def reject_write(self, record, phase, error):
+        # Commit the new wait together with the phase before the worker schedules it.
+        retry_at = time.time() + max(1, error.seconds) if isinstance(error, COPY_WAIT) else 0
+        self.change(record, phase, retry_at=retry_at)
+
     @staticmethod
     def members(task):
         return sorted(set(task.album_event_ids or task.message_ids or ()) | dict(task.copy_receipts or ()).keys())
 
-    def can_create(self, task, *, manual=False):
-        from_states = [self.bot.monitor_message_map().copy_state(task.source_chat_id, mid, task.target_chat_id).value
-                       for mid in self.members(task)]
-        if not from_states or 'completed' in from_states or (not manual and set(from_states) != {'pending'}):
+    def can_create(self, task, *, manual=False, rejected=None):
+        maps = self.bot.monitor_message_map()
+        members = self.members(task)
+        states = {maps.copy_state(task.source_chat_id, mid, task.target_chat_id).value for mid in members}
+        if not states or 'completed' in states:
             return False
+        if not manual and states != {'pending'}:
+            if not rejected or set(members) != rejected.keys() or not maps.owns_rejected_copy(
+                    task.source_chat_id, task.target_chat_id, rejected):
+                return False
         if task.copy_receipts or (manual and self.confirmed_members(task)):
             return False
         return not any(self.find(task.source_chat_id, mid, task.target_chat_id) for mid in self.members(task))
@@ -116,8 +128,8 @@ class ReviewPlaceholders:
         if self.bot.task_queue.active_copy(task):
             raise ValueError('该源帖仍有投递操作在执行，请等回执后再核对。')
 
-    def claim(self, task, phase='new'):
-        self.journal.hold_review(task)
+    def claim(self, task, phase='new', *, state='review'):
+        self.journal.hold_review(task, state=state)
         task.delivery_recorded = True
         payload = dict(members=self.members(task), album=task.grouped_id is not None,
                        nonce=secrets.randbits(63) or 1)
@@ -125,6 +137,38 @@ class ReviewPlaceholders:
             db.execute('INSERT INTO review_markers VALUES(?,?,?,NULL,?,?)',
                        (task.job_id, task.source_chat_id, task.target_chat_id, phase, json.dumps(payload)))
         return self.get(task.job_id)
+
+    async def try_flood_marker(self, task, deadline, client, target, rejected):
+        if not self.enabled(task.target_chat_id) or not self.can_create(task, rejected=rejected):
+            return None, 0
+        if task.grouped_id is not None and len(task.album_event_ids or ()) < 2:
+            return None, 0
+        task.flood_marker = 'scheduled'
+        task.ready_at = deadline
+        record = self.claim(task, state='wait_marker')
+        try:
+            if client is None:
+                client = self.bot.client
+                if task.observer != 'bot' and self.bot.is_user_monitor_active():
+                    client = self.bot.user_client
+            if target is None:
+                target = await self.bot.get_monitor_channel_peer(client, task.target_chat_id)
+            return await self.send_marker(task, record, publisher=(client, target)), 0
+        except Exception as exc:
+            record = self.get(task.job_id)
+            if record['phase'] != 'new':
+                logger.warning('限流占位帖 #%s 回执待核对：%s', task.job_id, type(exc).__name__)
+                return record, 0
+            # The request was either never started or explicitly rejected.
+            # Keep the original copy reservation and resume its usual retry.
+            with self.db as db:
+                db.execute("DELETE FROM review_markers WHERE job=? AND phase='new'", (task.job_id,))
+            self.journal.release_review_hold(task.job_id)
+            task.flood_marker = 'skipped'
+            task.delivery_recorded = False
+            delay = max(1, exc.seconds) if isinstance(exc, COPY_WAIT) else 0
+            logger.info('限流占位帖 #%s 未发送，恢复原转发重试：%s', task.job_id, type(exc).__name__)
+            return None, delay
 
     async def automatic(self, task):
         # Claim before any Telegram request so concurrent reviews see the same marker.
@@ -162,12 +206,15 @@ class ReviewPlaceholders:
             raise ValueError('无法确认目标帖发布账号。')
         return actor
 
-    async def send_marker(self, task, record):
-        try:
-            client, _, target = await self.bot.monitor_route(task)
-        except (ValueError, errors.ChannelPrivate):
-            client = self.bot.client
-            target = await self.bot.get_monitor_channel_peer(client, record['target'])
+    async def send_marker(self, task, record, *, publisher=None):
+        if publisher is not None:
+            client, target = publisher
+        else:
+            try:
+                client, _, target = await self.bot.monitor_route(task)
+            except (ValueError, errors.ChannelPrivate):
+                client = self.bot.client
+                target = await self.bot.get_monitor_channel_peer(client, record['target'])
         actor = await self.actor(client)
         role = 'bot' if client is self.bot.client else 'user'
         record = self.change(record, 'creating', actor=actor, role=role)
@@ -177,6 +224,8 @@ class ReviewPlaceholders:
             result = await asyncio.wait_for(client(request), 12)
         except REJECTED:
             self.change(record, 'new')
+            if publisher is not None:
+                raise
             raise ValueError('Telegram 拒绝发送占位帖，请检查目标频道权限或稍后重试。') from None
         mid = receipt_pairs(result, {record['job']: record['nonce']}).get(record['job'])
         if mid is None:
@@ -240,6 +289,9 @@ class ReviewPlaceholders:
                 await client.edit_message(peer, record['mid'], text, parse_mode=None, link_preview=False)
             except errors.MessageNotModified:
                 pass
+            except COPY_WAIT as exc:
+                self.reject_write(record, 'link_pending', exc)
+                raise
         self.change(record, 'done')
         self.journal.finish_held_review(record['job'])
         return url
@@ -270,7 +322,7 @@ class ReviewPlaceholders:
             if record['album']:
                 return await self.repair_album(task, record, client, source, target, posts)
             post, = posts
-            return await self.repair_single(record, client, source, target, post)
+            return await self.repair_single(task, record, client, source, target, post)
 
     def confirm_edit(self, record, current):
         if not current or fingerprint(current, media_key(current)) != record['fingerprint']:
@@ -291,12 +343,12 @@ class ReviewPlaceholders:
                                       link_preview=isinstance(post.media, types.MessageMediaWebPage))
         except errors.MessageNotModified:
             pass
-        except REJECTED:
-            self.change(record, 'ready')
+        except REJECTED as exc:
+            self.reject_write(record, 'ready', exc)
             raise
         return self.confirm_edit(record, await client.get_messages(target, ids=record['mid']))
 
-    async def repair_single(self, record, client, source, target, post):
+    async def repair_single(self, task, record, client, source, target, post):
         key = media_key(post)
         file = input_media(post.media)
         try:
@@ -307,7 +359,7 @@ class ReviewPlaceholders:
         # Uploading media does not change a target post. The existing ownership
         # and size checks run before attempting the in-place edit again.
         with tempfile.TemporaryDirectory(prefix='review-missing-') as directory:
-            async with self.bot.tdl_queue.slot():
+            async with self.bot.task_queue.tdl_step(task):
                 media = await upload_batch(self.bot.tdl, client, source, target, record['source'], [post], directory)
             file = media[post.id]
             latest, = await source_posts(client, source, [post.id], None)
@@ -335,18 +387,18 @@ class ReviewPlaceholders:
                 self.change(record, 'ready')
                 raise ValueError('原生转发被拒绝，请先在 WebUI 授权 TDL。') from None
             try:
-                async with self.bot.tdl_queue.slot():
+                async with self.bot.task_queue.tdl_step(task):
                     pairs = await relay_delivery.clone(self.bot, task, record['source'], list(reserved))
             except Uncertain as exc:
                 raise ValueError(str(exc)) from exc
             role = f'tdl:{pairs.actor}'
-        except REJECTED:
-            self.change(record, 'ready')
+        except REJECTED as exc:
+            self.reject_write(record, 'ready', exc)
             raise
         else:
             pairs = receipt_pairs(result, reserved, allow_short=False)
+        record = self.change(record, 'publishing', confirmed=pairs)
         if set(pairs) != set(reserved):
-            self.change(record, 'publishing', confirmed=pairs)
             raise ValueError('相册送达结果不完整，请到目标频道核对并绑定已有相册。')
         record = self.finish(record, pairs, role)
         return await self.update_marker_link(record)

@@ -1,4 +1,5 @@
 import sqlite3
+import time
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
@@ -24,6 +25,10 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.lose_marker = False
         self.lose_native = False
         self.fail_link = False
+        self.native_wait = None
+        self.marker_wait = None
+        self.marker_attempts = 0
+        self.partial_album = False
         self.next_marker = 581
         self.client.forward.side_effect = self.rpc
         self.client.edit_message.side_effect = self.edit
@@ -36,6 +41,9 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         methods = app.functions.messages
         if isinstance(request, methods.SendMessage):
             self.assertTrue(request.silent)
+            self.marker_attempts += 1
+            if self.marker_wait:
+                raise self.marker_wait
             self.sent.append('marker')
             mid = self.next_marker
             self.next_marker += 1
@@ -45,11 +53,14 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             return NS(updates=[app.types.UpdateMessageID(id=mid, random_id=request.random_id)])
         if self.lose_native:
             raise TimeoutError()
+        if self.native_wait:
+            raise self.native_wait
         if self.reject_native:
             raise app.errors.ChatWriteForbidden(None)
         self.sent.append('album')
+        nonces = request.random_id[:1] if self.partial_album else request.random_id
         return NS(updates=[app.types.UpdateMessageID(id=600 + i, random_id=nonce)
-                           for i, nonce in enumerate(request.random_id)])
+                           for i, nonce in enumerate(nonces)])
 
     async def edit(self, target, mid, body, *, file=None, formatting_entities=None, **options):
         if self.fail_link and '已补齐' in body:
@@ -63,6 +74,190 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.enqueue(self.event(*self.posts, album=posts[0].grouped_id))
         task = await self.process()
         return task
+
+    async def run_retry(self):
+        queue = self.bot.task_queue
+        timer, task = next(iter(queue._retry_timers.items()))
+        del queue._retry_timers[timer]
+        timer.cancel()
+        queue.queue.put_nowait(task)
+        return await self.process()
+
+    async def test_flood_marker_auto_fills_single_post_without_changing_target_id(self):
+        queue = self.bot.task_queue
+        for post in (text(12), photo(13)):
+            with self.subTest(mid=post.id):
+                self.native_wait = app.errors.FloodWait(60)
+                task = await self.fail_forward(post)
+                marker = self.service.get(task.job_id)
+                self.assertEqual((task.status, marker['phase']), (app.TaskStatus.PENDING, 'ready'))
+                self.assertEqual(self.targets[marker['mid']].raw_text, marker_text(task.job_id))
+                self.assertGreater(task.ready_at - time.time(), 58)
+                self.assertTrue(queue.queue.empty())
+                self.assertEqual(queue.journal.restore()[0][1], 'wait_marker')
+                await self.enqueue(self.event(post.id))
+                await self.process()
+                self.assertEqual(queue.journal.reviews()[0], 0)
+                self.native_wait = None
+                self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+                self.assertEqual(self.targets[marker['mid']].raw_text, post.raw_text)
+                self.assertEqual(self.targets[marker['mid']].media, post.media)
+                self.assertEqual(self.bot.monitor_message_map().get(SOURCE, post.id, TARGET), marker['mid'])
+                self.assertEqual(queue.journal.restore(), [])
+        self.assertEqual(self.sent, ['marker', 'marker'])
+
+    async def test_flood_during_read_can_publish_marker_without_a_copy_rpc(self):
+        post = text(12)
+        with patch.object(self.bot, 'monitor_route', AsyncMock(side_effect=app.errors.FloodWait(60))):
+            task = await self.fail_forward(post)
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(self.client.forward.await_count, 1)
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'ready')
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.sent, ['marker'])
+
+    async def test_no_marker_when_target_switch_is_off_or_slowmode_already_blocks_posting(self):
+        for mid, enabled, error in ((12, False, app.errors.FloodWait(60)),
+                                    (13, True, app.errors.SlowmodeWait(60))):
+            with self.subTest(enabled=enabled):
+                self.service.set_enabled(TARGET, enabled)
+                self.native_wait = error
+                task = await self.fail_forward(text(mid))
+                self.assertIsNone(self.service.get(task.job_id))
+                request = self.client.forward.await_args.args[0]
+                self.assertEqual(self.marker_attempts, 0)
+                self.native_wait = None
+                self.reject_native = False
+                self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+                self.assertIs(self.client.forward.await_args.args[0], request)
+
+    async def test_marker_target_flood_extends_wait_and_retries_original_request(self):
+        self.native_wait = app.errors.FloodWait(60)
+        self.marker_wait = app.errors.FloodWait(120)
+        task = await self.fail_forward(text(12))
+        original = self.client.forward.await_args_list[0].args[0]
+        journal = self.bot.task_queue.journal
+        self.assertEqual(self.marker_attempts, 1)
+        self.assertEqual(self.sent, [])
+        self.assertGreater(task.ready_at - time.time(), 118)
+        self.assertIsNone(self.service.get(task.job_id))
+        self.assertFalse(journal.review_held(task.job_id))
+        self.assertEqual(journal.restore()[0][1], 'retry_rejected')
+        self.native_wait = self.marker_wait = None
+        self.reject_native = False
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertIs(self.client.forward.await_args.args[0], original)
+        self.assertEqual(self.marker_attempts, 1)
+        self.assertEqual(journal.restore(), [])
+
+    async def test_flood_album_marker_resumes_after_restart_and_publishes_once_with_link(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        queue = self.bot.task_queue
+        saved = task.ready_at
+        await queue.stop()
+        queue._restore()
+        resumed, = queue._retry_timers.values()
+        self.assertEqual((resumed.job_id, resumed.ready_at), (task.job_id, saved))
+        self.native_wait = None
+        self.reject_native = False
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertIn(f'https://t.me/c/{TARGET}/600', self.targets[581].raw_text)
+        self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 13, TARGET), (601, True))
+        self.assertEqual(queue.journal.restore(), [])
+
+    async def test_original_partial_delivery_goes_to_review_without_trying_marker(self):
+        self.reject_native = False
+        self.partial_album = True
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        self.assertEqual(task.status, app.TaskStatus.UNCONFIRMED)
+        self.assertEqual(self.marker_attempts, 0)
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 12, TARGET), 600)
+        self.assertIsNone(self.bot.monitor_message_map().get(SOURCE, 13, TARGET))
+        self.assertFalse(self.bot.task_queue._retry_timers)
+
+    async def test_partial_auto_fill_goes_to_review_with_confirmed_member(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        self.native_wait = None
+        self.reject_native = False
+        self.partial_album = True
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.UNCONFIRMED)
+        record = self.service.get(task.job_id)
+        self.assertEqual((record['phase'], record['confirmed']), ('publishing', {'12': 600}))
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertFalse(self.bot.task_queue._retry_timers)
+        self.assertIsNotNone(self.bot.task_queue.journal.review(task.job_id))
+
+    async def test_lost_flood_marker_receipt_leaves_review_without_automatic_retry(self):
+        self.native_wait = app.errors.FloodWait(60)
+        self.lose_marker = True
+        task = await self.fail_forward(text(12))
+        self.assertEqual(task.status, app.TaskStatus.UNCONFIRMED)
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'creating')
+        queue = self.bot.task_queue
+        await queue.stop()
+        queue._restore()
+        self.assertFalse(queue._retry_timers)
+        self.assertTrue(queue.queue.empty())
+        self.assertTrue(queue.journal.review_held(task.job_id))
+        self.assertEqual(self.sent, ['marker'])
+
+    async def test_uncertain_album_link_edit_keeps_mapping_and_never_republishes(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        self.native_wait = None
+        self.reject_native = False
+        self.fail_link = True
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.UNCONFIRMED)
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'link_pending')
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 12, TARGET), 600)
+        self.assertFalse(self.bot.task_queue._retry_timers)
+        self.fail_link = False
+        await self.service.repair(self.bot.review_copy_task(task.job_id))
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertIn(f'https://t.me/c/{TARGET}/600', self.targets[581].raw_text)
+
+    async def test_ambiguous_album_publication_is_not_replayed_after_restart(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        self.lose_native = True
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.UNCONFIRMED)
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'publishing')
+        queue = self.bot.task_queue
+        await queue.stop()
+        queue._restore()
+        self.assertTrue(queue.queue.empty())
+        self.assertFalse(queue._retry_timers)
+        self.assertIsNotNone(queue.journal.review(task.job_id))
+        self.assertEqual(self.client.forward.await_count, 3)
+
+    async def test_flood_during_auto_fill_keeps_marker_and_waits_again(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(text(12))
+        with patch.object(self.client, 'edit_message', AsyncMock(side_effect=app.errors.FloodWait(120))):
+            self.assertEqual((await self.run_retry()).status, app.TaskStatus.PENDING)
+        marker = self.service.get(task.job_id)
+        self.assertEqual((marker['phase'], marker['mid']), ('ready', 581))
+        self.assertGreater(marker['retry_at'] - time.time(), 118)
+        self.assertGreater(task.ready_at - time.time(), 118)
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.sent, ['marker'])
+
+    async def test_stopping_queued_auto_fill_keeps_marker_for_review(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(text(12))
+        queue = self.bot.task_queue
+        self.assertEqual(await queue.stop_tdl_tasks(), (False, 1))
+        await queue.stop()
+        queue._restore()
+        self.assertFalse(queue._retry_timers)
+        self.assertTrue(queue.queue.empty())
+        self.assertTrue(queue.journal.review_held(task.job_id))
+        self.assertIsNotNone(queue.journal.review(task.job_id))
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'ready')
+        self.assertEqual(self.sent, ['marker'])
 
     async def test_confirmed_missing_single_repairs_the_same_id_and_blocks_duplicate_markers(self):
         for target_mid, post in enumerate((text(12), photo(13)), 581):
