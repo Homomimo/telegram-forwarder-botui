@@ -1,8 +1,10 @@
+import sqlite3
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
+from queue_view import forward_task
 from review_placeholder import marker_text
 from test_monitor_tdl_fallback import photo, text
 
@@ -144,3 +146,60 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.service.bind(self.bot.review_copy_task(task.job_id), 601)
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 12, TARGET), (600, True))
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 13, TARGET), (601, True))
+
+    async def test_bind_rejects_different_media_without_a_matching_receipt(self):
+        self.lose_native = True
+        task = await self.fail_forward(photo(12, media_id=1001))
+        review = self.bot.review_copy_task(task.job_id)
+        different = photo(600, media_id=2002)
+        different.out = True
+        self.targets[600] = different
+        mappings = self.bot.monitor_message_map()
+
+        with self.assertRaisesRegex(ValueError, '无法核对'):
+            await self.service.bind(review, 600)
+        self.assertIsNone(mappings.get(SOURCE, 12, TARGET))
+
+        self.bot.task_queue.save_copy_receipts(review, {12: 600}, state='review')
+        await self.service.bind(self.bot.review_copy_task(task.job_id), 600)
+        self.assertEqual(mappings.get(SOURCE, 12, TARGET), 600)
+        self.assertEqual(mappings.cloned_media_keys(SOURCE, 12, TARGET), ('photo:1001:False', 'photo:2002:False'))
+
+    async def test_review_keeps_confirmed_receipt_when_mapping_and_history_are_unavailable(self):
+        async def partial(request):
+            return NS(updates=[app.types.UpdateMessageID(id=600, random_id=request.random_id[0])])
+
+        self.client.forward.side_effect = partial
+        mappings = self.bot.monitor_message_map()
+        with patch.object(mappings, 'remember', side_effect=sqlite3.OperationalError('disk full')):
+            job = (await self.fail_forward(photo(12, group=7), photo(13, group=7))).job_id
+        self.assertIsNone(mappings.get(SOURCE, 12, TARGET))
+        row = {'job_id': job, 'to': TARGET, 'members': [[12, 600]]}
+        history = [row] + [{'job_id': job + i, 'to': TARGET} for i in range(1, 101)]
+        self.bot.forward_log.get_recent.return_value = history[-100:]
+        self.bot.forward_log.get_all.return_value = []
+        await self.bot.task_queue.stop()
+        self.bot.task_queue._restore()
+
+        review = self.bot.review_copy_task(job)
+        with self.assertRaisesRegex(ValueError, '已有确认送达'):
+            await self.service.confirm_missing(review)
+        detail = forward_task(self.bot, job)
+        self.assertEqual((detail['confirmed'], detail['count']), (1, 2))
+        self.assertEqual(detail['target_posts'], [f'https://t.me/c/{TARGET}/600?single'])
+        self.assertEqual(self.client.forward.await_count, 1)
+
+    async def test_restart_migrates_legacy_receipts_by_job_and_channel_scope(self):
+        self.lose_native = True
+        job = (await self.fail_forward(photo(12, group=7), photo(13, group=7))).job_id
+        history = {'job_id': job, 'origin': 'monitor', 'source_channel': None, 'from': f'https://t.me/c/{SOURCE}/12',
+                   'to': TARGET, 'members': [[12, 600], [13, 0]]}
+        wrong_peer = {**history, 'to': TARGET + 1, 'members': [[13, 900]]}
+        self.bot.forward_log.get_all.return_value = [history, wrong_peer]
+        queue = self.bot.task_queue
+        await queue.stop()
+        queue._restore()
+        self.bot.forward_log.get_all.return_value = []
+        await queue.stop()
+        queue._restore()
+        self.assertEqual(self.service.confirmed_members(self.bot.review_copy_task(job)), {12: 600})

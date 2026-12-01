@@ -356,6 +356,10 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             status, payload = await asyncio.to_thread(request, '/api/state')
             self.assertEqual(status, 200)
             self.assertEqual({(row['type'], row['id']) for row in payload['tasks']['items']}, {('forward', own)})
+            status, payload = await asyncio.to_thread(request, '/api/state?queue_filter=review&queue_page=42')
+            self.assertEqual((status, payload['tasks']['page'], payload['tasks']['total']), (200, 1, 1))
+            status, _ = await asyncio.to_thread(request, '/api/state?queue_page=1&queue_page=2')
+            self.assertEqual(status, 400)
 
     async def test_web_mappings_list_only_confirmed_pairs_and_requires_session(self):
         from console_http import Console, Handler
@@ -730,6 +734,107 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             await bot.task_queue.add_task(None, f'https://t.me/c/{SOURCE}/8', None, 61, target_chat_id=TARGET)
             self.assertEqual((await self.process()).status, status)
         tdl.assert_not_awaited()
+
+    async def test_web_submit_without_tdl_uses_native_delivery_and_preserves_uncertain_outcomes(self):
+        from console_http import Console
+
+        bot = self.bot
+        bot.task_queue.running = True
+        self.prepare_manual_posts({7: None})
+        forward = bot.client.forward
+        native_response = forward.side_effect
+        console = Console(bot, app, bot.console_data)
+        payload = dict(target=str(TARGET), src=f'https://t.me/c/{SOURCE}/7?single', kind='link')
+
+        for index, (failure, expected) in enumerate((
+            (native_response, app.TaskStatus.COMPLETED),
+            (app.errors.ChatForwardsRestricted(None), app.TaskStatus.FAILED),
+            (TimeoutError(), app.TaskStatus.UNCONFIRMED),
+        )):
+            with self.subTest(status=expected):
+                forward.side_effect = failure
+                job = await console.command('submit', {**payload, 'key': str(index) * 32})
+                task = await self.process()
+                self.assertEqual((task.job_id, task.status), (job, expected))
+                if index == 1:
+                    self.assertIn('授权 TDL', task.error_msg)
+        self.assertEqual(forward.await_count, 3)
+
+    async def test_queue_pages_and_details_reach_downloads_and_forwards_beyond_old_limits(self):
+        from console_http import Console
+        from file_staging import FileStaging
+
+        bot = self.bot
+        queue = bot.task_queue
+        staging = bot.file_staging = FileStaging(bot, bot.console_data, bot.console_data)
+        for mid in range(1, 102):
+            last_download = staging.enqueue_download(61, f'https://t.me/c/{SOURCE}/{mid}')
+        staging.enqueue_download(72, f'https://t.me/c/{SOURCE}/999')
+        for mid in range(1, 62):
+            await queue.add_task(None, f'https://t.me/c/{SOURCE}/{mid}', None, 61, target_chat_id=TARGET)
+        last_forward = queue.journal.restore()[-1][0]
+        console = Console(bot, app, bot.console_data)
+        with patch.object(app, 'ADMIN_IDS', [61, 72]):
+            for selected, job, total, page in (('download', last_download, 101, 6),
+                                                ('forward', last_forward, 61, 4)):
+                with self.subTest(selected=selected):
+                    state = await console.command('state', dict(queue_filter=selected, queue_page=str(page)), owner=61)
+                    view = state['tasks']
+                    self.assertEqual((view['total'], view['page'], view['pages']), (total, page, page))
+                    self.assertEqual([(row['type'], row['id']) for row in view['items']], [(selected, job)])
+                    detail = await console.command('queue-task', dict(type=selected, id=job), owner=61)
+                    self.assertEqual(detail['id'], job)
+            await console.command('download-control', dict(action='pause', id=last_download), owner=61)
+        self.assertEqual(staging.job(61, last_download).state, 'paused')
+
+    async def test_user_session_refresh_waits_for_running_task_before_starting_the_next(self):
+        from launch import refresh_account
+
+        bot = self.bot
+        queue = bot.task_queue
+        old, replacement = object(), object()
+        bot.user_client = old
+        bot._startup_phase = None
+        bot._disconnect_user_monitor = AsyncMock()
+        first_started, release, next_started, stamp_read = (asyncio.Event() for _ in range(4))
+        seen = []
+        stamps = count(1)
+
+        def stat():
+            value = min(next(stamps), 2)
+            if value == 2:
+                stamp_read.set()
+            return SimpleNamespace(st_mtime_ns=value)
+
+        async def start_user():
+            bot.user_client = replacement
+
+        async def run(task):
+            seen.append(bot.user_client)
+            if len(seen) == 1:
+                first_started.set()
+                await release.wait()
+            else:
+                next_started.set()
+
+        bot.start_user_monitor = AsyncMock(side_effect=start_user)
+        watcher = asyncio.create_task(refresh_account(bot, SimpleNamespace(stat=stat)))
+        try:
+            with patch.object(queue, '_process_task', side_effect=run):
+                await queue.add_task(None, f'https://t.me/c/{SOURCE}/1', None, 61, target_chat_id=TARGET)
+                await queue.start()
+                await asyncio.wait_for(first_started.wait(), 3)
+                await asyncio.wait_for(stamp_read.wait(), 3)
+                bot._disconnect_user_monitor.assert_not_awaited()
+                await queue.add_task(None, f'https://t.me/c/{SOURCE}/2', None, 61, target_chat_id=TARGET)
+                release.set()
+                await asyncio.wait_for(next_started.wait(), 3)
+                bot._disconnect_user_monitor.assert_awaited_once_with(old)
+                self.assertEqual(seen, [old, replacement])
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            bot.user_client = None
 
     async def test_waiting_clone_yields_native_lane_and_runs_between_download_files(self):
         from file_staging import FileStaging

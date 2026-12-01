@@ -1,5 +1,8 @@
 """Bounded, read-only rendering of the Telegram task queue."""
 
+from functools import partial
+from itertools import islice
+
 from forward_records import post_channel_url, post_url
 
 MODE_LABELS = {'clone': '手动转发', 'export_range': '批量转发',
@@ -17,26 +20,21 @@ def mode_label(mode):
     return MODE_LABELS.get(mode, mode or '转发')
 
 
-def forward_rows(snapshot):
-    for category, label in FORWARD_STATES.items():
-        tasks = [snapshot[category]] if category == 'current_task' else snapshot.get(category, ())
-        for task in tasks:
-            if task is None:
-                continue
-            state = '等待相册补齐' if category == 'peer' and task['waiting_for_album'] else label
-            active = category == 'current_task' or (category == 'tdl_steps' and task['tdl_running'])
-            if category == 'tdl_steps' and active:
-                state = 'TDL 执行中'
-            progress = f"{task['ready_in']} 秒后重试" if category == 'retry' else ''
-            if category == 'albums':
-                progress = f"已收 {task['count']} 条"
-            if category == 'current_task':
-                progress = '已运行 ' + format_duration(task['elapsed'])
-            yield dict(type='forward', id=task['job_id'], label=mode_label(task['mode']),
-                       status=state, bucket='active' if active else 'waiting',
-                       source=task['source_label'], target=task['target_label'], link=task['link'],
-                       target_url=post_channel_url(task['target_chat_id']),
-                       range=task['range'], count=task['count'], progress=progress)
+def forward_row(category, task):
+    state = '等待相册补齐' if category == 'peer' and task['waiting_for_album'] else FORWARD_STATES[category]
+    active = category == 'current_task' or (category == 'tdl_steps' and task['tdl_running'])
+    if category == 'tdl_steps' and active:
+        state = 'TDL 执行中'
+    progress = f"{task['ready_in']} 秒后重试" if category == 'retry' else ''
+    if category == 'albums':
+        progress = f"已收 {task['count']} 条"
+    if category == 'current_task':
+        progress = '已运行 ' + format_duration(task['elapsed'])
+    return dict(type='forward', id=task['job_id'], label=mode_label(task['mode']),
+                status=state, bucket='active' if active else 'waiting',
+                source=task['source_label'], target=task['target_label'], link=task['link'],
+                target_url=post_channel_url(task['target_chat_id']),
+                range=task['range'], count=task['count'], progress=progress)
 
 
 def review_row(bot, row, evidence=None):
@@ -58,10 +56,21 @@ def forward_task(bot, job):
     queue = bot.task_queue
     review = queue.journal.review(job)
     if review:
+        if review.get('mode') == 'monitor_copy':
+            task = bot.review_copy_task(job)
+            marker = bot.review_placeholders.get(job) or {}
+            confirmed = bot.review_placeholders.confirmed_members(task) | {
+                int(mid): dest for mid, dest in marker.get('confirmed', {}).items()
+            } | {int(mid): dest for mid, dest in marker.get('pairs', {}).items()}
+            members = [[mid, confirmed.get(mid, 0)] for mid in bot.review_placeholders.members(task)]
+            return review_row(bot, review, dict(members=members, album=task.grouped_id is not None))
         evidence = next((row for row in reversed(bot.forward_log.get_recent(100))
                          if row.get('job_id') == job and row.get('to') == review['target_chat_id']), None)
         return review_row(bot, review, evidence)
-    return next((row for row in forward_rows(queue.snapshot(limit=60)) if row['id'] == job), None)
+    for category, entries in queue.task_groups().items():
+        for task, ready_at in entries:
+            if task.job_id == job:
+                return forward_row(category, queue.describe_task(category, task, ready_at))
 
 
 def download_row(record, paused, *, detail=False):
@@ -97,34 +106,68 @@ def download_row(record, paused, *, detail=False):
     return row
 
 
-def unified_queue(bot, owner, *, snapshot=None, reviews=None):
+def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=None, review_total=None):
     queue = bot.task_queue
-    snapshot = snapshot if snapshot is not None else queue.snapshot(limit=60)
-    review_total, review_items = reviews if reviews is not None else queue.journal.reviews(limit=100)
+    snapshot = snapshot if snapshot is not None else queue.snapshot(limit=0)
+    if review_total is None:
+        review_total, _ = queue.journal.reviews(limit=0)
     staging = getattr(bot, 'file_staging', None)
     paused = staging.queue_paused() if staging is not None and owner is not None else False
-    download_counts = staging.queue_counts(owner) if staging is not None and owner is not None else {}
-    downloads = staging.queue_jobs(owner, 100) if staging is not None and owner is not None else ()
-    tasks = [*forward_rows(snapshot), *(download_row(record, paused) for record in downloads),
-             *(review_row(bot, item) for item in review_items)]
-    order = {'active': 0, 'waiting': 1, 'paused': 2, 'review': 3, 'failed': 4}
-    tasks.sort(key=lambda task: order.get(task['bucket'], 6))
+    download_counts = staging.queue_counts(owner, include_failed=True) if staging is not None and owner is not None else {}
+    active, waiting = [], []
+    if selected in ('all', 'forward'):
+        for category, entries in queue.task_groups().items():
+            for task, ready_at in entries:
+                running = category == 'current_task' or (category == 'tdl_steps' and task.job_id in queue._tdl_running)
+                (active if running else waiting).append((category, task, ready_at))
+
+    def forwards(entries, offset, limit):
+        return [forward_row(category, queue.describe_task(category, task, ready_at))
+                for category, task, ready_at in islice(entries, offset, offset + limit)]
+
+    def downloads(states, offset, limit):
+        return [download_row(record, paused) for record in staging.queue_jobs(owner, states, limit, offset)]
+
+    def reviews(offset, limit):
+        return [review_row(bot, item) for item in queue.journal.reviews(limit=limit, offset=offset)[1]]
+
+    download_active = download_counts.get('working', 0) + download_counts.get('pausing', 0)
+    download_waiting = download_counts.get('pending', 0)
+    download_paused = download_counts.get('paused', 0)
+    show_downloads = selected in ('all', 'download')
+    show_reviews = selected in ('all', 'forward', 'review')
+    buckets = [
+        (len(active), partial(forwards, active)),
+        (download_active if show_downloads else 0, partial(downloads, ('working', 'pausing'))),
+        (len(waiting), partial(forwards, waiting)),
+        (download_waiting if show_downloads else 0, partial(downloads, ('pending',))),
+        (download_paused if show_downloads else 0, partial(downloads, ('paused',))),
+        (review_total if show_reviews else 0, reviews),
+        (download_counts.get('failed', 0) if show_downloads else 0, partial(downloads, ('failed',))),
+    ]
+    total = sum(size for size, _ in buckets)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(max(1, page), pages)
+    offset = (page - 1) * page_size
+    tasks = []
+    for size, load in buckets:
+        if offset >= size:
+            offset -= size
+            continue
+        tasks.extend(load(offset, min(size - offset, page_size - len(tasks))))
+        if len(tasks) == page_size:
+            break
+        offset = 0
+
     counts = snapshot['counts']
     pending = ('queued', 'retry', 'albums', 'peer', 'store')
-    return dict(items=tasks, counts=dict(
-        active=int(snapshot['current_task'] is not None) + snapshot.get('tdl_running', 0)
-               + download_counts.get('working', 0) + download_counts.get('pausing', 0),
+    return dict(items=tasks, page=page, pages=pages, total=total, counts=dict(
+        active=int(snapshot['current_task'] is not None) + snapshot.get('tdl_running', 0) + download_active,
         waiting=sum(counts[k] for k in pending) + snapshot.get('tdl_count', 0) - snapshot.get('tdl_running', 0)
-                + download_counts.get('pending', 0),
-        paused=download_counts.get('paused', 0), review=review_total),
+                + download_waiting,
+        paused=download_paused, review=review_total),
         held_edits=counts.get('early_edits', 0), followups=counts.get('followup', 0),
         forward_stopping=snapshot['stopping'], download_paused=paused, downloads_configured=staging is not None)
-
-
-def filtered_tasks(view, selected):
-    if selected == 'review':
-        return [task for task in view['items'] if task['bucket'] == 'review']
-    return [task for task in view['items'] if selected == 'all' or task['type'] == selected]
 
 
 def queue_excerpt(text, limit=80):

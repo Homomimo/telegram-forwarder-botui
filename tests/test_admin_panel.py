@@ -1432,6 +1432,21 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(q.journal.reviews()[0], 0)
         self.assertEqual(q.queue.qsize(), 1)
 
+    async def test_download_queue_can_open_and_pause_the_last_item_after_100_jobs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        for mid in range(1, 102):
+            last = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/{mid}')
+        await self.text('/queue')
+        await self.click('下载')
+        for _ in range(20):
+            await self.click('下一页')
+        self.assertIn('第 21/21 页', self.page.raw_text)
+        await self.click(f'下载 #{last} 详情')
+        self.assertIn(f'下载 #{last}', self.page.raw_text)
+        await self.click('⏸ 暂停下载')
+        self.assertEqual(staging.job(UID, last).state, 'paused')
+
     async def test_unified_queue_filters_and_review_details_keep_download_ids_separate(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)

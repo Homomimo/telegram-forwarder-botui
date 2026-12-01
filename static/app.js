@@ -106,8 +106,8 @@ let staged = null,
   stagedRequest = 0;
 let stagedLayout = "grid";
 let queueFilter = "all", queuePage = 1, queueDetailRequest = 0;
+let stateRequest = 0;
 const queueFilters = { all: "全部", forward: "转发", download: "下载", review: "待核对" };
-const queuePageSize = 20;
 try {
   if (localStorage.getItem("relay-staged-layout") === "list") stagedLayout = "list";
 } catch {}
@@ -144,13 +144,8 @@ const queueState = {
 const queueName = (job) => queueFilters[job.type] + (job.id == null ? "" : " #" + job.id);
 
 function renderQueue(view, table) {
-  const { counts } = view;
-  const tasks = view.items.filter((item) => queueFilter === "all" ||
-    (queueFilter === "review" ? item.bucket === "review" : item.type === queueFilter));
-  const totalPages = Math.max(1, Math.ceil(tasks.length / queuePageSize));
-  queuePage = Math.min(Math.max(1, queuePage), totalPages);
-  const visible = tasks.slice((queuePage - 1) * queuePageSize, queuePage * queuePageSize);
-  const rows = visible.map((item) => {
+  const { counts, pages: totalPages } = view;
+  const rows = view.items.map((item) => {
     const source = item.source || item.link || "—";
     const detail = item.id == null ? "" : btn("queueDetail", "详情", "", item.type + ":" + item.id);
     const review = item.bucket === "review" ? btn("resolve", "标记已核对…", "", item.id) : "";
@@ -613,24 +608,26 @@ async function loadMappings(number) {
 }
 async function refresh(force = false) {
   if (!signedIn || (fetching && !force)) return;
-  const epoch = authEpoch;
+  const epoch = authEpoch, request = ++stateRequest;
+  const query = new URLSearchParams({ queue_filter: queueFilter, queue_page: queuePage });
   fetching = true;
   try {
-    const res = await fetch("/api/state", { cache: "no-store" });
-    if (epoch !== authEpoch) return;
+    const res = await fetch("/api/state?" + query, { cache: "no-store" });
+    if (epoch !== authEpoch || request !== stateRequest) return;
     if (res.status === 401) return loginScreen("会话已过期，请重新登录");
     if (!res.ok) throw Error();
     const next = await res.json();
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || request !== stateRequest) return;
     s = next;
+    queuePage = next.tasks.page;
     if (page === "staged" && $("#page .staging-panel")) {
       $("#version").textContent = s.version;
       $("#engine").textContent = "Bot 与网页共用队列";
     } else draw();
   } catch {
-    $("#engine").textContent = "连接中断，正在重试";
+    if (epoch === authEpoch && request === stateRequest) $("#engine").textContent = "连接中断，正在重试";
   } finally {
-    fetching = false;
+    if (request === stateRequest) fetching = false;
   }
 }
 function newTask() {
@@ -735,9 +732,9 @@ const handlers = {
     if (!Object.hasOwn(queueFilters, filter)) return;
     queueFilter = filter;
     queuePage = 1;
-    draw();
+    return refresh(true);
   },
-  queuePage: (number) => { queuePage = Number(number); draw(); },
+  queuePage: (number) => { queuePage = Number(number); return refresh(true); },
   queueRefresh: () => refresh(true),
   queueDetail,
   queueDownloadAll: (action) => {

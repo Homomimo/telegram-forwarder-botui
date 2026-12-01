@@ -111,21 +111,47 @@ class QRFrame:
         return bits[: len(line)]
 
 
+def recover_tdl_session(home):
+    current = home / ".tdl"
+    backup = home / ".tdl-previous"
+    if current.is_dir():
+        if backup.is_dir():
+            sync_parent_directory(current)
+            shutil.rmtree(backup, ignore_errors=True)
+        return
+    if not backup.exists():
+        legacy = [path for path in home.glob(".tdl-previous-*") if path.is_dir()]
+        if len(legacy) > 1:
+            raise ValueError("发现多个 TDL 会话备份，请核对后恢复原会话。")
+        if not legacy:
+            return
+        backup = legacy[0]
+    if not backup.is_dir():
+        raise OSError("TDL 会话备份目录无效")
+    backup.rename(current)
+    sync_parent_directory(current)
+
+
 def replace_tdl_session(source, home):
     home.mkdir(mode=0o700, exist_ok=True)
+    recover_tdl_session(home)
     current = home / ".tdl"
-    backup = home / (".tdl-previous-" + secrets.token_hex(8))
+    backup = home / ".tdl-previous"
+    if backup.exists():
+        raise OSError("无法清理上次切换的 TDL 会话备份")
     if current.exists():
         current.rename(backup)
     try:
+        sync_parent_directory(current)
         source.rename(current)
     except OSError:
         if backup.exists():
             backup.rename(current)
+            sync_parent_directory(current)
         raise
-    # Keep any undeletable backup outside the login staging directory for recovery.
-    if backup.exists():
-        shutil.rmtree(backup, ignore_errors=True)
+    sync_parent_directory(current)
+    sync_parent_directory(source)
+    recover_tdl_session(home)
 
 
 async def tdl_login(f, root, binary, _):

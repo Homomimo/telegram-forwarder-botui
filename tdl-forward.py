@@ -236,6 +236,7 @@ class ForwardTask:
     started_at: float = 0  # Monotonic, not journaled.
     origin: str = "bot"
     message_count: Optional[int] = None  # Verified manual source count, when available.
+    copy_receipts: Optional[list[tuple[int, int]]] = None
 
     @property
     def edit_key(self):
@@ -284,6 +285,7 @@ class TaskQueue:
         self.current_task: Optional[ForwardTask] = None
         self.worker_task: Optional[asyncio.Task] = None
         self._native = asyncio.Lock()
+        self._account_admission = asyncio.Lock()
         self._running = {}
         self._tdl_steps = {}
         self._tdl_running = set()
@@ -326,8 +328,31 @@ class TaskQueue:
                 raise RuntimeError(f'队列任务 #{jid} 的状态无法识别；已保留原记录，未恢复，请核对数据库或程序版本')
         ready, early, edits = [], {}, {}
         reviewed_members = {}
+        legacy_copies = {
+            jid: {} for jid, state, fields in rows
+            if state in ('sending', 'review') and fields.get('mode') == 'monitor_copy'
+            and fields.get('copy_receipts') is None
+        }
+        if legacy_copies:
+            for history in self.bot.forward_log.get_all(include_expired=True):
+                job = history.get('job_id')
+                if history.get('origin') != 'monitor' or type(job) is not int or job not in legacy_copies:
+                    continue
+                source = history.get('source_channel')
+                if source is None:
+                    try:
+                        source = parse_reference(history['from']).peer
+                    except ValueError:
+                        continue
+                scope = (source, numeric_channel(str(history['to'])))
+                receipts = legacy_copies[job].setdefault(scope, {})
+                receipts.update((mid, dest) for mid, dest in history.get('members') or () if dest > 0)
         for jid, state, fields in rows:
             task = ForwardTask(event=None, job_id=jid, **fields)
+            if jid in legacy_copies:
+                scope = (task.source_chat_id, numeric_channel(str(task.target_chat_id)))
+                if receipts := legacy_copies[jid].get(scope):
+                    self.save_copy_receipts(task, receipts, state=state)
             if state == 'review' and self.journal.review_held(jid):
                 marker = self.bot.review_placeholders.get(jid)
                 if marker and marker['phase'] == 'done':
@@ -343,8 +368,10 @@ class TaskQueue:
                     unresolved_states = {TaskStatus.UNCONFIRMED}
                     if state != 'retry_rejected':
                         unresolved_states.add(TaskStatus.PENDING)
+                    receipts = dict(task.copy_receipts or ())
                     unresolved = [mid for mid in task.message_ids if m.copy_state(
-                        task.source_chat_id, mid, task.target_chat_id) in unresolved_states]
+                        task.source_chat_id, mid, task.target_chat_id) in unresolved_states or (
+                            mid in receipts and m.get(task.source_chat_id, mid, task.target_chat_id) is None)]
                     # Rows are ordered by job ID, so legacy overlaps retain the first record.
                     scope = (task.source_chat_id, task.target_chat_id)
                     self.record_copy_result(task, unresolved, represented=reviewed_members.setdefault(scope, set()),
@@ -394,6 +421,19 @@ class TaskQueue:
     def begin_send(self, task):
         self.journal.save(task, 'sending')
         task.send_started = True
+
+    def save_copy_receipts(self, task, pairs, *, state='sending'):
+        task.copy_receipts = list((dict(task.copy_receipts or ()) | pairs).items())
+        self.journal.save(task, state)
+
+    @asynccontextmanager
+    async def between_tasks(self):
+        async with self._account_admission:
+            # TDL steps can leave the native lane and reacquire it before their task finishes.
+            if self._running:
+                await asyncio.wait(tuple(self._running))
+            async with self._native:
+                yield
 
     async def start(self):
         async with self._control:
@@ -741,17 +781,18 @@ class TaskQueue:
         while self.running and not self.bot._stopping:
             await self._resume.wait()
             await self.queue.available.wait()
-            await self._native.acquire()
-            if self.queue.empty() or not self._resume.is_set() or self.bot._stopping:
-                self._native.release()
-                continue
-            task = self.queue.get_nowait()
-            self.current_task = task
-            task.started_at = time.monotonic()
-            task.status = TaskStatus.PROCESSING
-            runner = asyncio.create_task(self._run_task(task))
-            self._running[runner] = task
-            runner.add_done_callback(self._task_finished)
+            async with self._account_admission:
+                await self._native.acquire()
+                if self.queue.empty() or not self._resume.is_set() or self.bot._stopping:
+                    self._native.release()
+                    continue
+                task = self.queue.get_nowait()
+                self.current_task = task
+                task.started_at = time.monotonic()
+                task.status = TaskStatus.PROCESSING
+                runner = asyncio.create_task(self._run_task(task))
+                self._running[runner] = task
+                runner.add_done_callback(self._task_finished)
 
     async def _run_task(self, task):
         try:
@@ -1055,55 +1096,63 @@ class TaskQueue:
         if self.bot.forward_log.flush():
             self._finish_manual(task, pending)
 
-    def _queued_tasks(self, limit):
-        # asyncio.Queue has no iterator; take a read-only FIFO slice on the owning loop,
-        # without awaiting or calling get()/put() (which would move tasks and wake the worker).
-        return list(islice(self.queue._queue, limit))
+    def task_groups(self):
+        # Consume these iterators synchronously on the owning loop without moving tasks.
+        def entries(tasks):
+            return ((task, None) for task in tasks)
+
+        timers = sorted(self._retry_timers.items(), key=lambda pair: pair[0].when())
+        return {
+            'current_task': entries([self.current_task] if self.current_task is not None else ()),
+            'tdl_steps': entries(self._tdl_steps.values()),
+            'queued': entries(self.queue._queue),
+            'retry': ((task, timer.when()) for timer, task in timers),
+            'albums': entries(task for task, _ in self._albums.values()),
+            'peer': entries(self._peer_wait.values()),
+            'store': entries(self._store_wait.values()),
+        }
+
+    def describe_task(self, category, task, ready_at=None):
+        now, monotonic_now = time.time(), time.monotonic()
+        ids = task.message_ids or ()
+        bounds = (ids[0], ids[-1]) if task.mode == 'export_range' and ids else None
+        count = task.message_count
+        if count is None:
+            if ids and not bounds:
+                count = len(ids)
+            elif task.mode == 'clone' and task.link.endswith('?single'):
+                count = 1
+        link = (post_url(task.source_chat_id, bounds[0]) if bounds else None) or task.link
+        # Deliberate allowlist; Task objects can also contain clients, events and live requests.
+        info = dict(job_id=task.job_id, mode=task.mode, link=link, target_chat_id=task.target_chat_id,
+                    source_label=self.bot.source_channel_label(task.link, task.source_chat_id),
+                    target_label=self.bot.channel_label(task.target_chat_id),
+                    count=count, range=bounds, age=max(0, int(now - task.created_at)) if task.created_at else 0,
+                    retries=task.retries, store_retries=task.store_retries,
+                    ready_in=max(0, math.ceil(ready_at - monotonic_now)) if ready_at is not None else 0,
+                    waiting_for_album=task.waiting_for_album)
+        if category == 'current_task':
+            info.update(followup=task.followup is not None,
+                        elapsed=max(0, int(monotonic_now - task.started_at)) if task.started_at else 0)
+        if category == 'tdl_steps':
+            info['tdl_running'] = task.job_id in self._tdl_running
+        return info
 
     def snapshot(self, limit: int = 10) -> dict:
         """Read live queue metadata without rescheduling work or consulting the journal."""
         limit = max(0, limit)
-        now, monotonic_now = time.time(), time.monotonic()
-        timers = sorted(self._retry_timers.items(), key=lambda pair: pair[0].when())[:limit]
-        # TimerHandle and time.monotonic share the clock of the default asyncio loop.
-
-        def describe(task, *, ready_at=None):
-            ids = task.message_ids or ()
-            bounds = (ids[0], ids[-1]) if task.mode == 'export_range' and ids else None
-            count = task.message_count
-            if count is None:
-                if ids and not bounds:
-                    count = len(ids)
-                elif task.mode == 'clone' and task.link.endswith('?single'):
-                    count = 1
-            link = (post_url(task.source_chat_id, bounds[0]) if bounds else None) or task.link
-            # Deliberate allowlist; Task objects can also contain clients, events and live requests.
-            return dict(job_id=task.job_id, mode=task.mode, link=link, target_chat_id=task.target_chat_id,
-                        source_label=self.bot.source_channel_label(task.link, task.source_chat_id),
-                        target_label=self.bot.channel_label(task.target_chat_id),
-                        count=count, range=bounds, age=max(0, int(now - task.created_at)) if task.created_at else 0,
-                        retries=task.retries, store_retries=task.store_retries,
-                        ready_in=max(0, math.ceil(ready_at - monotonic_now)) if ready_at is not None else 0,
-                        waiting_for_album=task.waiting_for_album)
-
+        groups = self.task_groups()
         current = self.current_task
-        followup = bool(current and current.followup is not None)
-        current_info = None if current is None else dict(
-            describe(current), followup=followup,
-            elapsed=max(0, int(monotonic_now - current.started_at)) if current.started_at else 0)
+        current_info = self.describe_task('current_task', current) if current is not None else None
         counts = dict(queued=self.queue.qsize(), retry=len(self._retry_timers), albums=len(self._albums),
                       peer=len(self._peer_wait), store=len(self._store_wait),
-                      early_edits=len(self._early_edits), followup=int(followup))
-        steps = [dict(describe(task), tdl_running=task.job_id in self._tdl_running)
-                 for task in islice(self._tdl_steps.values(), limit)]
+                      early_edits=len(self._early_edits), followup=int(bool(current_info and current_info['followup'])))
+        del groups['current_task']
         return dict(running=self.running, stopping=not self._resume.is_set(), counts=counts,
-                    current_task=current_info,
-                    tdl_steps=steps, tdl_count=len(self._tdl_steps), tdl_running=len(self._tdl_running),
-                    queued=[describe(t) for t in self._queued_tasks(limit)],
-                    retry=[describe(t, ready_at=timer.when()) for timer, t in timers],
-                    albums=[describe(t) for t, _ in islice(self._albums.values(), limit)],
-                    peer=[describe(t) for t in islice(self._peer_wait.values(), limit)],
-                    store=[describe(t) for t in islice(self._store_wait.values(), limit)])
+                    current_task=current_info, tdl_count=len(self._tdl_steps), tdl_running=len(self._tdl_running),
+                    **{category: [self.describe_task(category, task, ready_at)
+                                  for task, ready_at in islice(entries, limit)]
+                       for category, entries in groups.items()})
 
     def get_queue_status(self) -> dict:
         current = self.current_task or next(iter(self._tdl_steps.values()), None)
@@ -1464,9 +1513,9 @@ class ForwardLog:
                         self._scheduled = False
                         return False  # Retain dirty records; next add or shutdown retries.
 
-    def get_all(self) -> list[dict]:
+    def get_all(self, *, include_expired=False) -> list[dict]:
         with self._state_lock:
-            return self._retained()
+            return list(self.logs) if include_expired else self._retained()
 
     def get_recent(self, count: int = 10) -> list[dict]:
         return self.get_all()[-count:] if count > 0 else []
@@ -2704,6 +2753,7 @@ class TelegramBot:
                             self.monitor_message_map().start_tdl_upload(source_id, target_id, reserved)
                             publishing = True
                         pairs = await relay_delivery.clone(self, task, source_id, ids)
+                        self.task_queue.save_copy_receipts(task, pairs)
                     async with self._monitor_db_lock:
                         self.monitor_message_map().remember(source_id, target_id, pairs, 'tdl:' + pairs.actor,
                                                             album_member=task.grouped_id is not None)
@@ -2711,7 +2761,8 @@ class TelegramBot:
                 except Exception as exc:
                     if not publishing:
                         raise
-                    raise CopyOutcomeUnknown('TDL clone 回执待核对，不自动重发：' + str(exc)) from exc
+                    raise CopyOutcomeUnknown('TDL clone 回执待核对，不自动重发：' + str(exc),
+                                             confirmed_pairs=dict(task.copy_receipts or ())) from exc
                 await self.task_queue.reconcile_early_edits(task, pairs)
                 task.status = TaskStatus.COMPLETED
                 await self.report_copy_success(task, delivery, pairs)
@@ -2750,6 +2801,8 @@ class TelegramBot:
                 try:
                     sent = await client(request)
                     pairs = receipt_pairs(sent, reserved)
+                    if pairs:
+                        self.task_queue.save_copy_receipts(task, pairs)
                     async with self._monitor_db_lock:
                         mappings = self.monitor_message_map()
                         mappings.remember(source_id, target_id, pairs,
@@ -3011,6 +3064,8 @@ class TelegramBot:
                 except ValueError as exc:
                     raise CopyOutcomeUnknown(f'无法确认目标消息 ID，未建立编辑映射：{exc}') from exc
                 try:
+                    if pairs:
+                        self.task_queue.save_copy_receipts(task, pairs)
                     async with self._monitor_db_lock:
                         mappings = self.monitor_message_map()
                         mappings.remember(source_id, target_id, pairs, self.monitor_publisher(client),
