@@ -1,10 +1,13 @@
 import asyncio
+import sqlite3
 import time
 import unittest
+from contextlib import closing
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
+from console_http import Console
 
 
 class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
@@ -195,3 +198,107 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.enqueue(self.event(6))
         self.assertEqual((await self.process()).ready_at, task.ready_at)
         self.bot.client.forward.assert_awaited_once()
+
+    async def test_web_and_bot_share_settings_for_paired_and_default_targets(self):
+        other = TARGET + 1
+        self.bot.channel_pairs = {SOURCE: (other, True, 0)}
+        self.queue.running = True
+        console = Console(self.bot, app, self.journal.path.parent)
+        event, respond = NS(sender_id=9, chat_id=9), AsyncMock()
+
+        with patch.object(app, 'ADMIN_IDS', [9]):
+            await self.bot.run_admin_action(event, ['/syncpace', str(TARGET), '8'], respond)
+            await self.bot.run_admin_action(event, ['/syncpace', 'edit', '3'], respond)
+            config = (await console.command('state', {}, owner=9))['config']
+            self.assertEqual(config['sync_intervals'], {str(TARGET): 8, str(other): 0})
+            self.assertEqual(config['edit_window'], 3)
+            self.assertEqual(await console.command('sync-pacing', {'target': str(other), 'seconds': 12}, owner=9),
+                             {'ok': True})
+            await console.command('sync-pacing', {'seconds': 4}, owner=9)
+            await self.bot.run_admin_action(event, ['/syncpace'], respond)
+            summary = respond.await_args.args[0]
+            self.assertIn('编辑合并窗口 4 秒', summary)
+            self.assertIn(f'{other} · 12 秒', summary)
+            self.assertIn(f'{TARGET} · 8 秒', summary)
+            for payload in ({'seconds': True}, {'seconds': -1}, {'seconds': 3601}, {'seconds': 2.5},
+                            {'seconds': 1, 'target': '0'}, {'seconds': 1, 'target': str(other + 1)}):
+                with self.subTest(payload=payload), self.assertRaises(ValueError):
+                    await console.command('sync-pacing', payload, owner=9)
+            with self.assertRaisesRegex(ValueError, '请重新登录'):
+                await console.command('sync-pacing', {'seconds': 1}, owner=10)
+        self.journal.close()
+        self.assertEqual([self.journal.sync_pacing(t)[0] for t in (TARGET, other, 0)], [8, 12, 4])
+
+    async def test_web_interval_retimes_pending_copy_immediately(self):
+        self.queue.running = True
+        console = Console(self.bot, app, self.journal.path.parent)
+        target = {'target': str(self.bot.target_chat_id)}
+        await console.command('sync-pacing', {**target, 'seconds': 10})
+        await self.enqueue(self.event(1))
+        await self.process()
+        await self.enqueue(self.event(2))
+        delayed = await self.process()
+        first_timer, = self.queue._retry_timers
+        self.assertEqual(delayed.ready_at, self.now + 10)
+        await console.command('sync-pacing', {**target, 'seconds': 20})
+        self.assertTrue(first_timer.cancelled())
+        self.assertEqual(delayed.ready_at, self.now + 20)
+        self.bot.client.forward.assert_awaited_once()
+        self.now += 1
+        await console.command('sync-pacing', {**target, 'seconds': 0})
+        self.assertEqual((await self.run_due(delayed)).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.bot.client.forward.await_count, 2)
+
+    async def test_web_interval_retimes_rejected_copy_but_preserves_server_wait_after_restart(self):
+        self.queue.running = True
+        console = Console(self.bot, app, self.journal.path.parent)
+        target = {'target': str(TARGET)}
+        await console.command('sync-pacing', {**target, 'seconds': 20})
+        self.bot.client.account_id = 33
+        self.bot.client.forward.side_effect = app.errors.SlowmodeWait(8)
+        await self.enqueue(self.event(5))
+        delayed = await self.process()
+        self.assertEqual(delayed.ready_at, self.now + 20)
+        await console.command('sync-pacing', {**target, 'seconds': 1})
+        self.assertEqual(delayed.ready_at, self.now + 8)
+        await self.queue.stop()
+        self.queue._restore()
+        resumed, = self.queue._retry_timers.values()
+        self.assertEqual(resumed.ready_at, self.now + 8)
+        self.bot.client.forward.side_effect = self.bot.client.forward_response
+        self.now += 8
+        self.assertEqual((await self.run_due(resumed)).status, app.TaskStatus.COMPLETED)
+
+    async def test_web_window_retimes_already_merged_edits(self):
+        self.queue.running = True
+        console = Console(self.bot, app, self.journal.path.parent)
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {5: 86})
+        await console.command('sync-pacing', {'seconds': 8})
+        await self.queue.enqueue_edit(self.event(5), SOURCE, 5, TARGET)
+        await self.enqueue(self.event(5), edited=True)
+        await self.process()
+        self.now += 2
+        await self.enqueue(self.event(5), edited=True)
+        delayed, = self.queue._retry_timers.values()
+        self.assertEqual(delayed.ready_at, self.now + 8)
+        await console.command('sync-pacing', {'seconds': 3})
+        self.assertEqual(delayed.ready_at, self.now + 3)
+        self.bot.client.edit_message.assert_not_awaited()
+        self.bot.client.get_messages.return_value.raw_text = 'latest'
+        await console.command('sync-pacing', {'seconds': 0})
+        self.assertEqual((await self.run_due(delayed)).status, app.TaskStatus.COMPLETED)
+        self.bot.client.edit_message.assert_awaited_once()
+        self.assertEqual(self.bot.client.edit_message.await_args.kwargs['text'], 'latest')
+
+    async def test_v119_pacing_settings_and_unclassified_deadline_survive_upgrade(self):
+        with closing(sqlite3.connect(self.journal.path)) as legacy, legacy:
+            legacy.execute('CREATE TABLE sync_pacing(target INTEGER PRIMARY KEY, seconds INTEGER NOT NULL DEFAULT 0, '
+                           'last_write REAL NOT NULL DEFAULT 0, server_until REAL NOT NULL DEFAULT 0, '
+                           'forward_until REAL NOT NULL DEFAULT 0)')
+            legacy.execute('INSERT INTO sync_pacing(target, seconds, server_until) VALUES(?, ?, ?)',
+                           (TARGET, 12, self.now + 30))
+            legacy.execute('INSERT INTO sync_pacing(target, seconds) VALUES(0, 6)')
+        self.assertEqual(self.journal.sync_pacing(0)[0], 6)
+        self.assertEqual(self.journal.sync_pacing(TARGET)[0], 12)
+        self.bot.set_sync_pacing(TARGET, 0)
+        self.assertEqual(self.queue.sync_write_at(TARGET)[0], self.now + 30)

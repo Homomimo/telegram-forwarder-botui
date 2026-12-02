@@ -987,11 +987,11 @@ class AdminPanel:
             lines.append('转发队列正在停止。')
         if view['downloads_configured'] and view['download_paused'] and selected in ('all', 'download'):
             lines.append('⏸ 下载队列当前暂停。')
-        if view['held_edits'] and selected in ('all', 'forward'):
-            lines.append(f'待映射编辑 {view["held_edits"]} 项。')
         if view['followups'] and selected in ('all', 'forward'):
             lines.append(f'已合并后续编辑 {view["followups"]} 项。')
-        rows = [[(label, f'queue:{key}:1') for key, label in QUEUE_FILTERS.items()]]
+        rows = [[(label, f'queue:{key}:1') for key, label in QUEUE_FILTERS.items() if key != 'held']]
+        if view['held_edits'] or selected == 'held':
+            rows.append([(f'待映射编辑 {view["held_edits"]} 项', 'queue:held:1')])
         for task in visible:
             label = f'{QUEUE_FILTERS[task["type"]]} #{task["id"]}' if task['id'] is not None else QUEUE_FILTERS[task['type']]
             lines.append(f'\n{QUEUE_ICONS.get(task["bucket"], "•")} {label} · {task["label"]} · {task["status"]}')
@@ -1007,7 +1007,8 @@ class AdminPanel:
             if task['id'] is not None:
                 rows.append([(label + ' 详情', f'queue-job:{selected}:{page}:{task["type"]}:{task["id"]}')])
         if not visible:
-            lines.append('文件暂存区尚未配置。' if selected == 'download' and not view['downloads_configured']
+            lines.append('当前没有待映射编辑。' if selected == 'held' else
+                         '文件暂存区尚未配置。' if selected == 'download' and not view['downloads_configured']
                          else '当前筛选下队列为空。')
         nav = []
         if page > 1:
@@ -1056,7 +1057,12 @@ class AdminPanel:
                  f'类型：{task["label"]}', f'来源：{task["source"]}', f'目标：{task["target"]}',
                  f'原帖链接：{task["link"]}']
         controls = []
-        if task['bucket'] == 'review':
+        if task['bucket'] == 'held':
+            lines.append(f'源消息 ID：{task["message_id"]}')
+            if task['created_at']:
+                lines.append(f'编辑入队时间：{self._format_timestamp(task["created_at"])}')
+            lines.append(task['reason'])
+        elif task['bucket'] == 'review':
             review = self.journal.review(job)
             marker = (self.bot.review_placeholders.get(job)
                       if review and review['mode'] == 'monitor_copy' else None)
@@ -1143,7 +1149,7 @@ class AdminPanel:
                 lines.append(queue_excerpt(task['source'], 180))
             if record.link:
                 lines.append(f'原帖链接：{record.link}')
-            lines.append(f'结束时间：{self._download_time(record.finished_at)}')
+            lines.append(f'结束时间：{self._format_timestamp(record.finished_at)}')
             rows.append([(label + ' 详情', f'files:job:{record.id}')])
         if not records:
             lines.append('暂无已完成的下载。')
@@ -1225,7 +1231,7 @@ class AdminPanel:
         await self._file_job(s, job, notice)
 
     @staticmethod
-    def _download_time(value):
+    def _format_timestamp(value):
         if value is None:
             return '未记录'
         return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
@@ -1246,9 +1252,9 @@ class AdminPanel:
             lines.append(f'原帖链接：{record.link}')
         elif not task['links']:
             lines.append('原帖链接：未记录')
-        lines.append(f'提交时间：{self._download_time(record.created_at)}')
+        lines.append(f'提交时间：{self._format_timestamp(record.created_at)}')
         if record.state in ('done', 'failed'):
-            lines.append(f'结束时间：{self._download_time(record.finished_at)}')
+            lines.append(f'结束时间：{self._format_timestamp(record.finished_at)}')
         if task['progress']:
             lines.append(f'进度：{task["progress"]}')
         if record.state == 'paused' and record.completed < task['count']:

@@ -225,7 +225,10 @@ class ForwardTask:
     rejected_route: Optional[tuple] = None  # Role, verified account ID and source ID/random ID pairs.
     job_id: Optional[int] = None
     ready_at: float = 0
+    retry_ready_at: Optional[float] = None
+    sync_wait_forwarding: Optional[bool] = None
     edit_ready_at: float = 0
+    last_edit_at: float = 0
     send_started: bool = False
     followup: Optional['ForwardTask'] = None
     observer: Optional[str] = None  # Account role only. Never persist a session or access hash.
@@ -244,6 +247,12 @@ class ForwardTask:
     @property
     def edit_key(self):
         return (self.source_chat_id, self.message_ids[0], self.target_chat_id)
+
+
+@dataclass(frozen=True)
+class HeldEdit:
+    job_id: int
+    created_at: float
 
 
 async def edit_status(message, text: str) -> bool:
@@ -297,7 +306,7 @@ class TaskQueue:
         self._resume = asyncio.Event()
         self._resume.set()
         self._albums: dict[tuple[int, int, int], tuple[ForwardTask, asyncio.TimerHandle]] = {}
-        self._early_edits: dict[tuple[int, int, int], int] = {}
+        self._early_edits: dict[tuple[int, int, int], HeldEdit] = {}
         self._retry_timers: dict[asyncio.TimerHandle, ForwardTask] = {}
         self._edits: dict[tuple[int, int, int], ForwardTask] = {}
         self._sync_writes = set()
@@ -353,6 +362,9 @@ class TaskQueue:
                 receipts = legacy_copies[job].setdefault(scope, {})
                 receipts.update((mid, dest) for mid, dest in history.get('members') or () if dest > 0)
         for jid, state, fields in rows:
+            # Older jobs only recorded the combined deadline. Keep it as a safe floor.
+            if fields.get('retry_ready_at') is None:
+                fields['retry_ready_at'] = fields.get('ready_at', 0)
             task = ForwardTask(event=None, job_id=jid, **fields)
             if jid in legacy_copies:
                 scope = (task.source_chat_id, numeric_channel(str(task.target_chat_id)))
@@ -364,7 +376,7 @@ class TaskQueue:
                     self.journal.finish_held_review(jid)
                 elif state == 'wait_marker':
                     if marker and marker['phase'] in ('ready', 'link_pending') and task.flood_marker == 'scheduled':
-                        task.ready_at = max(task.ready_at, marker.get('retry_at', 0))
+                        task.retry_ready_at = max(task.retry_ready_at, marker.get('retry_at', 0))
                         ready.append(task)
                     else:
                         self.journal.save(task, 'review')
@@ -407,9 +419,9 @@ class TaskQueue:
                 m = self.bot.monitor_message_map()
                 if m.get(*task.edit_key) is None:
                     if m.can_await_mapping(*task.edit_key):
-                        old = early.get(task.edit_key)
-                        self.journal.discard([old])
-                        early[task.edit_key] = jid
+                        if old := early.get(task.edit_key):
+                            self.journal.discard([old.job_id])
+                        early[task.edit_key] = HeldEdit(jid, task.created_at)
                     else:
                         self.journal.discard([jid])
                     continue
@@ -418,13 +430,19 @@ class TaskQueue:
                 if task.edit_key in edits:
                     existing = edits[task.edit_key]
                     existing.edit_ready_at = max(existing.edit_ready_at, task.edit_ready_at)
-                    existing.ready_at = max(existing.ready_at, task.ready_at, existing.edit_ready_at)
+                    existing.last_edit_at = max(existing.last_edit_at, task.last_edit_at)
+                    existing.retry_ready_at = max(existing.retry_ready_at, task.retry_ready_at)
+                    if task.sync_wait_forwarding is not None:
+                        existing.sync_wait_forwarding = task.sync_wait_forwarding
+                    self.refresh_deadline(existing)
                     self.journal.save(existing)
                     self.journal.discard([jid])
                     continue
                 edits[task.edit_key] = task
             ready.append(task)  # Publish only after all fallible recovery operations.
         count, _ = self.journal.reviews()
+        for task in ready:
+            self.refresh_deadline(task)
         self._edits.update(edits)
         self._early_edits.update(early)
         delayed = 0
@@ -444,8 +462,10 @@ class TaskQueue:
 
     def sync_write_at(self, target, *, forwarding=False):
         now = time.time()
-        seconds, last_write, server_until, forward_until = self.journal.sync_pacing(target)
-        ready_at = max(last_write + seconds, server_until, forward_until if forwarding else 0)
+        seconds, last_write, server_until, forward_until, rejected_at, forward_rejected_at = self.journal.sync_pacing(target)
+        ready_at = max(max(last_write, rejected_at) + seconds, server_until)
+        if forwarding:
+            ready_at = max(ready_at, forward_rejected_at + seconds, forward_until)
         if target in self._sync_writes:
             ready_at = max(ready_at, now + 1)
         return ready_at, last_write
@@ -453,7 +473,7 @@ class TaskQueue:
     def check_sync_write(self, target, *, forwarding=False):
         ready_at, last_write = self.sync_write_at(target, forwarding=forwarding)
         if ready_at > time.time():
-            raise SyncWriteDeferred(ready_at)
+            raise SyncWriteDeferred(ready_at, forwarding=forwarding)
         return last_write
 
     @contextmanager
@@ -468,8 +488,8 @@ class TaskQueue:
             if isinstance(exc, COPY_WAIT):
                 # ForwardMessages can be rate limited while a separate SendMessage is still possible.
                 # Slowmode explicitly applies to posting in the target channel.
-                interval = self.journal.sync_pacing(target)[0]
-                self.journal.save_sync_wait(target, time.time() + max(interval, 1, exc.seconds),
+                rejected_at = time.time()
+                self.journal.save_sync_wait(target, rejected_at + max(1, exc.seconds), rejected_at,
                     forwarding=forwarding and not isinstance(exc, errors.SlowmodeWait))
             self.journal.save_sync_write(target, last_write)
             raise
@@ -486,7 +506,10 @@ class TaskQueue:
     def sync_edit(self, task):
         if task.followup and task.followup.edit_ready_at:
             # A newer edit arrived during preparation. Re-read it after its window.
-            raise SyncWriteDeferred(task.followup.edit_ready_at)
+            task.last_edit_at = task.followup.last_edit_at
+            raise SyncWriteDeferred(0)
+        if task.edit_ready_at > time.time():
+            raise SyncWriteDeferred(0)
         with self.sync_write(task):
             self.begin_send(task)
             yield
@@ -545,8 +568,44 @@ class TaskQueue:
             task.retries += 1
         self.defer_until(task, time.time() + delay)
 
-    def defer_until(self, task: ForwardTask, ready_at: float, *, reschedule=True) -> None:
-        task.ready_at = max(task.ready_at, task.edit_ready_at, ready_at)
+    def refresh_deadline(self, task):
+        if task.retry_ready_at is None:
+            task.retry_ready_at = task.ready_at
+        if task.last_edit_at:
+            window = self.journal.sync_pacing(0)[0]
+            task.edit_ready_at = task.last_edit_at + window if window else 0
+        task.ready_at = max(task.retry_ready_at, task.edit_ready_at)
+        if task.sync_wait_forwarding is not None:
+            write_at, _ = self.sync_write_at(task.target_chat_id, forwarding=task.sync_wait_forwarding)
+            task.ready_at = max(task.ready_at, write_at)
+
+    def set_sync_interval(self, target, seconds):
+        self.journal.set_sync_interval(target, seconds)
+        # These timers use durable inputs and are also recalculated on restart.
+        now = time.time()
+        for timer, task in list(self._retry_timers.items()):
+            affected = (task.last_edit_at if target == 0 else
+                        task.target_chat_id == target and task.sync_wait_forwarding is not None)
+            if affected:
+                old = task.ready_at
+                self.refresh_deadline(task)
+                if task.ready_at != old:
+                    timer.cancel()
+                    del self._retry_timers[timer]
+                    self._schedule_retry(task, max(0, task.ready_at - now))
+        if target == 0:
+            for task in self._edits.values():
+                if task.last_edit_at:
+                    self.refresh_deadline(task)
+                if task.followup and task.followup.last_edit_at:
+                    self.refresh_deadline(task.followup)
+
+    def defer_until(self, task: ForwardTask, ready_at: float = 0, *, forwarding=None, reschedule=True) -> None:
+        fixed = task.retry_ready_at if task.retry_ready_at is not None else task.ready_at
+        task.retry_ready_at = max(fixed, ready_at)
+        if forwarding is not None:
+            task.sync_wait_forwarding = forwarding
+        self.refresh_deadline(task)
         if task.flood_marker == 'scheduled':
             state = 'wait_marker'
         else:
@@ -709,15 +768,19 @@ class TaskQueue:
                 self._resume.set()
 
     def note_early_edit(self, task: ForwardTask) -> None:
-        # Keep keys only, never the media or event. No copy RPC is triggered by an unmapped edit.
+        # Keep queue metadata only. No copy RPC is triggered by an unmapped edit.
         key = task.edit_key
         self.journal.save(task, 'early')
         old = self._early_edits.pop(key, None)
-        if old != task.job_id:
-            self.journal.discard([old])
-        self._early_edits[key] = task.job_id
+        if old and old.job_id != task.job_id:
+            self.journal.discard([old.job_id])
+        self._early_edits[key] = HeldEdit(task.job_id, task.created_at)
         if len(self._early_edits) > MONITOR_EARLY_EDIT_LIMIT:
-            self.journal.discard([self._early_edits.pop(next(iter(self._early_edits)))])
+            oldest = self._early_edits.pop(next(iter(self._early_edits)))
+            self.journal.discard([oldest.job_id])
+
+    def held_edits(self):
+        return self._early_edits.items()
 
     async def enqueue_edit(self, event, source_id: int, mid: int, target_id: int, *, admission_epoch=None) -> Optional[int]:
         return await self.add_task(event, f"https://t.me/c/{source_id}/{mid}", None, event.chat_id,
@@ -727,14 +790,13 @@ class TaskQueue:
     async def reconcile_early_edits(self, task: ForwardTask, confirmed: dict[int, int]) -> None:
         for mid in confirmed:
             key = (task.source_chat_id, mid, task.target_chat_id)
-            if key in self._early_edits:
-                old = self._early_edits[key]
+            if old := self._early_edits.get(key):
                 accepted = await self.add_task(task.event, f'https://t.me/c/{task.source_chat_id}/{mid}', None,
                                                task.chat_id, mode='monitor_edit', message_ids=[mid],
                                                source_chat_id=task.source_chat_id, target_chat_id=task.target_chat_id,
                                                debounce=True)
                 if accepted is not None:
-                    self.journal.discard([old])
+                    self.journal.discard([old.job_id])
                     del self._early_edits[key]
 
     def _collect_album(self, task: ForwardTask, member_only: bool) -> None:
@@ -843,9 +905,8 @@ class TaskQueue:
             return job_id
         if mode == "monitor_edit":
             if debounce:
-                window, *_ = self.journal.sync_pacing(0)
-                if window:
-                    task.edit_ready_at = task.ready_at = task.created_at + window
+                task.last_edit_at = task.created_at
+                self.refresh_deadline(task)
             existing = self._edits.get(task.edit_key)
             if existing is not None:
                 if existing.status == TaskStatus.PROCESSING and not existing.edit_dirty:
@@ -853,10 +914,12 @@ class TaskQueue:
                     existing.followup = task
                     existing.edit_dirty = True
                 merged = existing.followup or existing
-                if task is not merged and task.edit_ready_at > merged.edit_ready_at:
-                    updated = replace(merged, edit_ready_at=task.edit_ready_at,
-                                      ready_at=max(merged.ready_at, task.edit_ready_at))
+                if task is not merged and task.last_edit_at > merged.last_edit_at:
+                    updated = replace(merged, last_edit_at=task.last_edit_at)
+                    self.refresh_deadline(updated)
                     self.journal.save(updated)
+                    merged.last_edit_at = updated.last_edit_at
+                    merged.retry_ready_at = updated.retry_ready_at
                     merged.edit_ready_at, merged.ready_at = updated.edit_ready_at, updated.ready_at
                 if observer:
                     merged.event, merged.observer = event, observer
@@ -975,14 +1038,15 @@ class TaskQueue:
                     self.record_copy_result(task, unresolved)
             else:
                 self.journal.save(task, 'review')
-        elif task.status != TaskStatus.PENDING and not (
-                task.mode == 'monitor_edit' and self._early_edits.get(task.edit_key) == task.job_id):
-            self.journal.discard([task.job_id])
+        elif task.status != TaskStatus.PENDING:
+            held = self._early_edits.get(task.edit_key) if task.mode == 'monitor_edit' else None
+            if not held or held.job_id != task.job_id:
+                self.journal.discard([task.job_id])
 
     async def _deliver(self, task: ForwardTask):
         if task.mode == "monitor_edit":
             if task.edit_ready_at > time.time():
-                self.defer_until(task, task.edit_ready_at)
+                self.defer_until(task)
                 return
             task.status = TaskStatus.PROCESSING
             task.edit_dirty = False
@@ -995,19 +1059,19 @@ class TaskQueue:
                 raise
             if task.status == TaskStatus.PENDING:  # The retry already reads the latest source.
                 if task.followup:
-                    if task.followup.edit_ready_at > task.edit_ready_at:
-                        task.edit_ready_at = task.followup.edit_ready_at
+                    if task.followup.last_edit_at > task.last_edit_at:
+                        task.last_edit_at = task.followup.last_edit_at
+                        self.refresh_deadline(task)
                         if task.job_id in self._peer_wait:
-                            task.ready_at = max(task.ready_at, task.edit_ready_at)
                             self.journal.save(task, 'wait_peer')
                         elif task.job_id in self._store_wait:
-                            task.ready_at = max(task.ready_at, task.edit_ready_at)
                             self.journal.save(task, 'wait_store')
                         else:
-                            self.defer_until(task, task.edit_ready_at, reschedule=False)
+                            self.defer_until(task, reschedule=False)
                     self.journal.discard([task.followup.job_id])
             elif task.followup:
                 self._edits[task.edit_key] = task.followup
+                self.refresh_deadline(task.followup)
                 if task.followup.ready_at > time.time():
                     self._schedule_retry(task.followup, task.followup.ready_at - time.time())
                 else:
@@ -2362,6 +2426,13 @@ class TelegramBot:
             targets.add(self.normalize_source_chat_id(self.target_chat_id))
         return sorted(targets)
 
+    def set_sync_pacing(self, target, seconds):
+        if target != 0 and target not in self.placeholder_targets():
+            raise ValueError('请填写已配置的目标频道 ID。')
+        if type(seconds) is not int or not 0 <= seconds <= 3600:
+            raise ValueError('请输入 0–3600 之间的整数秒数。')
+        self.task_queue.set_sync_interval(target, seconds)
+
     def channel_label(self, chat_id: int | None, *, name_limit=None) -> str:
         if not chat_id:
             return '未设置'
@@ -2865,8 +2936,7 @@ class TelegramBot:
                 task.rejected_route = None
                 if record['phase'] == 'ready':
                     task.retries = 0
-                    ready_at, _ = queue.sync_write_at(task.target_chat_id, forwarding=task.grouped_id is not None)
-                    queue.defer_until(task, max(deadline, ready_at))
+                    queue.defer_until(task, deadline, forwarding=task.grouped_id is not None)
                     logger.info('限流占位 #%s 已发布，等待自动补齐：%s', task.job_id, task.link)
                 else:
                     task.status = TaskStatus.UNCONFIRMED
@@ -2885,8 +2955,7 @@ class TelegramBot:
                 role = 'bot' if rejected.client is self.client else 'user'
                 task.rejected_route = (role, account, list(zip(rejected.request.id, rejected.request.random_id)))
         task.retries += 1
-        ready_at, _ = queue.sync_write_at(task.target_chat_id, forwarding=True)
-        queue.defer_until(task, max(deadline, ready_at))
+        queue.defer_until(task, deadline, forwarding=True)
         delay = max(0, math.ceil(task.ready_at - time.time()))
         logger.warning("频道复制限流，%s 秒后重试（%s/2）：%s", delay, task.retries, task.link)
         return True
@@ -3110,15 +3179,15 @@ class TelegramBot:
         except Exception as exc:
             record = service.get(task.job_id)
             if isinstance(exc, SyncWriteDeferred) and record and record['phase'] in ('ready', 'link_pending'):
-                self.task_queue.defer_until(task, max(exc.ready_at, record.get('retry_at', 0)))
+                fixed = exc.ready_at if exc.forwarding is None else 0
+                self.task_queue.defer_until(task, max(fixed, record.get('retry_at', 0)), forwarding=exc.forwarding)
                 return
             if (isinstance(exc, COPY_WAIT) and record and record['phase'] in ('ready', 'link_pending')
                     and task.retries < 2):
                 forwarding = record['album'] and record['phase'] == 'ready'
-                ready_at, _ = self.task_queue.sync_write_at(task.target_chat_id, forwarding=forwarding)
                 task.retries += 1
-                self.task_queue.defer_until(task, max(ready_at, time.time() + max(1, exc.seconds),
-                                                      record.get('retry_at', 0)))
+                deadline = max(time.time() + max(1, exc.seconds), record.get('retry_at', 0))
+                self.task_queue.defer_until(task, deadline, forwarding=forwarding)
                 logger.info('占位补齐限流，%s 秒后重试：任务=%s', exc.seconds, task.job_id)
                 return
             task.status = TaskStatus.UNCONFIRMED
@@ -3345,7 +3414,8 @@ class TelegramBot:
                 await self.report_copy_success(task, delivery, pairs)
             task.status = TaskStatus.COMPLETED
         except SyncWriteDeferred as exc:
-            self.task_queue.defer_until(task, exc.ready_at)
+            self.task_queue.defer_until(task, exc.ready_at if exc.forwarding is None else 0,
+                                        forwarding=exc.forwarding)
         except MonitorPeerMissing as exc:
             # No send RPC was made. Preserve admission and its original target through a cold cache.
             if task.retries < 2:
@@ -3374,7 +3444,7 @@ class TelegramBot:
                     self.task_queue.retry_later(task, 2 ** (task.store_retries + 1), store=True)
                     logger.warning('映射库忙，发送前退避重试：%s', task.link)
                 else:
-                    task.ready_at = 0
+                    task.ready_at = task.retry_ready_at = 0
                     self.task_queue.journal.save(task, 'wait_store')
                     task.status = TaskStatus.PENDING
                     self.task_queue._store_wait[task.job_id] = task
@@ -3396,9 +3466,8 @@ class TelegramBot:
                         task.verify_edit = task.verify_edit or not isinstance(exc, (*COPY_WAIT,
                             errors.FileReferenceExpired, errors.FileReferenceInvalid))
                         task.send_started = False
-                    ready_at, _ = self.task_queue.sync_write_at(target_id)
                     task.retries += 1
-                    self.task_queue.defer_until(task, max(ready_at, time.time() + delay))
+                    self.task_queue.defer_until(task, time.time() + delay, forwarding=False)
                     logger.warning("频道编辑 %s 秒后重试（%s/2）：任务=%s %s", delay, task.retries, task.job_id, task.link)
                     return
             task.error_msg = str(exc)
@@ -3675,13 +3744,14 @@ class TelegramBot:
                 return True
             if len(parts) == 3 and re.fullmatch(r'[0-9]{1,4}', parts[2]) and int(parts[2]) <= 3600:
                 target = 0 if parts[1].lower() == 'edit' else numeric_channel(parts[1])
-                if parts[1].lower() == 'edit' or target in targets:
-                    seconds = int(parts[2])
-                    journal.set_sync_interval(target, seconds)
+                seconds = int(parts[2])
+                try:
+                    self.set_sync_pacing(target, seconds)
+                except ValueError as exc:
+                    await respond(str(exc))
+                else:
                     label = '编辑合并窗口' if target == 0 else f'{self.channel_label(target)} 的发送间隔'
                     await respond(f'{label}已设为 {seconds} 秒')
-                else:
-                    await respond('请填写已配置的目标频道 ID。')
             else:
                 await respond('用法 /syncpace <目标频道ID> <秒数> 或 /syncpace edit <秒数>（0–3600 秒）')
             return True

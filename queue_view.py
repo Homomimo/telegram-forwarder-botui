@@ -7,12 +7,13 @@ from forward_records import post_channel_url, post_url
 
 MODE_LABELS = {'clone': '手动转发', 'export_range': '批量转发',
                'monitor_copy': '自动复制', 'monitor_edit': '自动编辑'}
-QUEUE_FILTERS = {'all': '全部', 'forward': '转发', 'download': '下载', 'review': '待核对'}
+QUEUE_FILTERS = {'all': '全部', 'forward': '转发', 'download': '下载', 'review': '待核对', 'held': '待映射编辑'}
 FORWARD_STATES = {'current_task': '执行中', 'tdl_steps': '等待 TDL', 'queued': '排队中', 'retry': '定时重试',
                   'albums': '收集相册', 'peer': '等待频道实体', 'store': '等待映射库'}
 DOWNLOAD_STATES = {'pending': '排队中', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
                    'done': '已完成', 'failed': '失败'}
-QUEUE_ICONS = {'active': '▶️', 'waiting': '⏳', 'paused': '⏸', 'review': '⚠️', 'done': '✅', 'failed': '❌'}
+QUEUE_ICONS = {'active': '▶️', 'waiting': '⏳', 'held': '✏️', 'paused': '⏸',
+               'review': '⚠️', 'done': '✅', 'failed': '❌'}
 QUEUE_TEXT_LIMIT = 3800  # UTF-16 code units; leave headroom below Telegram's limit.
 
 
@@ -52,6 +53,16 @@ def review_row(bot, row, evidence=None):
                 count=len(members) if members else None, progress='')
 
 
+def held_edit_row(bot, key, edit):
+    source, mid, target = key
+    link = post_url(source, mid)
+    return dict(type='forward', id=edit.job_id, label=mode_label('monitor_edit'),
+                status=QUEUE_FILTERS['held'], bucket='held', source=bot.source_channel_label(link, source),
+                target=bot.channel_label(target), target_url=post_channel_url(target), link=link,
+                message_id=mid, created_at=edit.created_at, progress='',
+                reason='尚未建立源帖与目标帖的映射。建立映射后会自动入队，同步源帖最新版本。')
+
+
 def forward_task(bot, job):
     queue = bot.task_queue
     review = queue.journal.review(job)
@@ -67,6 +78,9 @@ def forward_task(bot, job):
         evidence = next((row for row in reversed(bot.forward_log.get_recent(100))
                          if row.get('job_id') == job and row.get('to') == review['target_chat_id']), None)
         return review_row(bot, review, evidence)
+    for key, edit in queue.held_edits():
+        if edit.job_id == job:
+            return held_edit_row(bot, key, edit)
     for category, entries in queue.task_groups().items():
         for task, ready_at in entries:
             if task.job_id == job:
@@ -131,6 +145,10 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
     def reviews(offset, limit):
         return [review_row(bot, item) for item in queue.journal.reviews(limit=limit, offset=offset)[1]]
 
+    def held_edits(offset, limit):
+        return [held_edit_row(bot, key, edit)
+                for key, edit in islice(reversed(queue.held_edits()), offset, offset + limit)]
+
     download_active = download_counts.get('working', 0) + download_counts.get('pausing', 0)
     download_waiting = download_counts.get('pending', 0)
     download_paused = download_counts.get('paused', 0)
@@ -144,6 +162,7 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
         (download_paused if show_downloads else 0, partial(downloads, ('paused',))),
         (review_total if show_reviews else 0, reviews),
         (download_counts.get('failed', 0) if show_downloads else 0, partial(downloads, ('failed',))),
+        (len(queue.held_edits()) if selected == 'held' else 0, held_edits),
     ]
     total = sum(size for size, _ in buckets)
     pages = max(1, (total + page_size - 1) // page_size)

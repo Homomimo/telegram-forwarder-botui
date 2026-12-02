@@ -154,6 +154,8 @@ class ReviewPlaceholders:
         if task.grouped_id is not None and len(task.album_event_ids or ()) < 2:
             return None, 0
         task.flood_marker = 'scheduled'
+        fixed = task.retry_ready_at if task.retry_ready_at is not None else task.ready_at
+        task.retry_ready_at = max(fixed, deadline)
         task.ready_at = max(task.ready_at, deadline)
         record = self.claim(task, state='wait_marker')
         try:
@@ -177,8 +179,6 @@ class ReviewPlaceholders:
             task.flood_marker = 'skipped'
             task.delivery_recorded = False
             delay = max(1, exc.seconds) if isinstance(exc, COPY_WAIT) else 0
-            if isinstance(exc, SyncWriteDeferred):
-                delay = max(0, exc.ready_at - time.time())
             logger.info('限流占位帖 #%s 未发送，恢复原转发重试：%s', task.job_id, type(exc).__name__)
             return None, delay
 
