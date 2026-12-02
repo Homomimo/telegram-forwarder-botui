@@ -9,7 +9,13 @@ from channel_input import numeric_channel
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
-          'flood_marker')
+          'flood_marker', 'edit_ready_at', 'rejected_route')
+
+
+class SyncWriteDeferred(Exception):
+    def __init__(self, ready_at):
+        super().__init__(ready_at)
+        self.ready_at = ready_at
 
 
 class TaskJournal:
@@ -34,11 +40,36 @@ class TaskJournal:
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panel_replies(bot INTEGER, owner INTEGER, mid INTEGER, '
                            'PRIMARY KEY(bot,owner,mid))')
                 db.execute('CREATE TABLE IF NOT EXISTS review_holds(job INTEGER PRIMARY KEY)')
+                db.execute('CREATE TABLE IF NOT EXISTS sync_pacing(target INTEGER PRIMARY KEY, '
+                           'seconds INTEGER NOT NULL DEFAULT 0, last_write REAL NOT NULL DEFAULT 0, '
+                           'server_until REAL NOT NULL DEFAULT 0, forward_until REAL NOT NULL DEFAULT 0)')
             except sqlite3.Error:
                 db.close()
                 raise
             self.db = db
         return self.db
+
+    def sync_pacing(self, target):
+        # Channel IDs are positive. Row zero stores the global edit window.
+        return self.open().execute(
+            'SELECT seconds,last_write,server_until,forward_until FROM sync_pacing WHERE target=?',
+            (target,)).fetchone() or (0, 0, 0, 0)
+
+    def set_sync_interval(self, target, seconds):
+        with self.open() as db:
+            db.execute('INSERT INTO sync_pacing(target,seconds) VALUES(?,?) '
+                       'ON CONFLICT(target) DO UPDATE SET seconds=excluded.seconds', (target, seconds))
+
+    def save_sync_write(self, target, last_write):
+        with self.open() as db:
+            db.execute('INSERT INTO sync_pacing(target,last_write) VALUES(?,?) '
+                       'ON CONFLICT(target) DO UPDATE SET last_write=excluded.last_write', (target, last_write))
+
+    def save_sync_wait(self, target, until, *, forwarding=False):
+        column = 'forward_until' if forwarding else 'server_until'
+        with self.open() as db:
+            db.execute(f'INSERT INTO sync_pacing(target,{column}) VALUES(?,?) ON CONFLICT(target) '
+                       f'DO UPDATE SET {column}=max({column},excluded.{column})', (target, until))
 
     def reusable_panel(self, bot, owner):
         row = self.open().execute("SELECT mid FROM admin_panels WHERE bot=? AND owner=? AND active=1 "
@@ -164,6 +195,8 @@ class TaskJournal:
                        "AND json_extract(payload,'$.mode')='monitor_edit' AND json_extract(payload,'$.verify_edit')=1",
                        protected)
             db.execute("UPDATE jobs SET state='review' WHERE state='wait_marker'" + inactive, protected)
+            db.execute("UPDATE jobs SET state='review' WHERE state='retry_rejected' " + inactive +
+                       "AND json_type(payload,'$.rejected_route')='array'", protected)
             db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
                        inactive, protected)
             # Those rows are the only recovery handle if cancellation cannot release the map reservation.

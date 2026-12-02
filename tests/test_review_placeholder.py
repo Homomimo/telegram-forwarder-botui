@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
+import review_placeholder
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
 from queue_view import forward_task
 from review_placeholder import marker_text
@@ -14,6 +15,9 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.service = self.bot.review_placeholders
+        self.now = time.time()
+        for module in (app, review_placeholder):
+            patch.object(module, 'time', NS(time=lambda: self.now, monotonic=time.monotonic)).start()
         self.service.set_enabled(TARGET, True)
         self.client = self.bot.client
         self.client.get_me = AsyncMock(return_value=NS(id=31337))
@@ -80,6 +84,7 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         timer, task = next(iter(queue._retry_timers.items()))
         del queue._retry_timers[timer]
         timer.cancel()
+        self.now = max(self.now, task.ready_at)
         queue.queue.put_nowait(task)
         return await self.process()
 
@@ -92,7 +97,7 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                 marker = self.service.get(task.job_id)
                 self.assertEqual((task.status, marker['phase']), (app.TaskStatus.PENDING, 'ready'))
                 self.assertEqual(self.targets[marker['mid']].raw_text, marker_text(task.job_id))
-                self.assertGreater(task.ready_at - time.time(), 58)
+                self.assertGreater(task.ready_at - self.now, 58)
                 self.assertTrue(queue.queue.empty())
                 self.assertEqual(queue.journal.restore()[0][1], 'wait_marker')
                 await self.enqueue(self.event(post.id))
@@ -139,7 +144,7 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         journal = self.bot.task_queue.journal
         self.assertEqual(self.marker_attempts, 1)
         self.assertEqual(self.sent, [])
-        self.assertGreater(task.ready_at - time.time(), 118)
+        self.assertGreater(task.ready_at - self.now, 118)
         self.assertIsNone(self.service.get(task.job_id))
         self.assertFalse(journal.review_held(task.job_id))
         self.assertEqual(journal.restore()[0][1], 'retry_rejected')
@@ -149,6 +154,60 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.client.forward.await_args.args[0], original)
         self.assertEqual(self.marker_attempts, 1)
         self.assertEqual(journal.restore(), [])
+
+    async def test_local_cooldown_blocks_marker_during_source_read_flood(self):
+        queue = self.bot.task_queue
+        queue.journal.set_sync_interval(TARGET, 12)
+        self.reject_native = False
+
+        async def source_wait(task):
+            queue.journal.save_sync_write(TARGET, self.now)  # A concurrent write completed during the read.
+            raise app.errors.FloodWait(3)
+
+        with patch.object(self.bot, 'monitor_route', AsyncMock(side_effect=source_wait)) as route:
+            task = await self.fail_forward(text(12))
+        route.assert_awaited_once()
+        self.assertEqual(task.ready_at, self.now + 12)
+        self.assertEqual(self.marker_attempts, 0)
+        self.assertIsNone(self.service.get(task.job_id))
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+
+    async def test_marker_consumes_a_slot_and_single_fill_uses_later_local_deadline(self):
+        queue = self.bot.task_queue
+        queue.journal.set_sync_interval(TARGET, 12)
+        self.native_wait = app.errors.FloodWait(3)
+        task = await self.fail_forward(text(12))
+        self.assertEqual(task.ready_at, self.now + 12)
+        self.assertEqual(self.sent, ['marker'])
+        self.client.edit_message.assert_not_awaited()
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 12, TARGET), 581)
+        self.client.edit_message.assert_awaited_once()
+
+    async def test_album_link_write_has_own_slot_and_later_server_wait_after_restart(self):
+        queue = self.bot.task_queue
+        queue.journal.set_sync_interval(TARGET, 5)
+        self.native_wait = app.errors.FloodWait(20)
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        self.assertEqual(task.ready_at, self.now + 20)
+        self.native_wait = None
+        self.reject_native = False
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.PENDING)
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'link_pending')
+        self.assertEqual(task.ready_at, self.now + 5)
+        self.client.edit_message.assert_not_awaited()
+        with patch.object(self.client, 'edit_message', AsyncMock(side_effect=app.errors.FloodWait(15))):
+            self.assertEqual((await self.run_retry()).status, app.TaskStatus.PENDING)
+        deadline = self.now + 15
+        self.assertEqual(task.ready_at, deadline)
+        await queue.stop()
+        queue._restore()
+        resumed, = queue._retry_timers.values()
+        self.assertEqual(resumed.ready_at, deadline)
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertIn(f'https://t.me/c/{TARGET}/600', self.targets[581].raw_text)
 
     async def test_flood_album_marker_resumes_after_restart_and_publishes_once_with_link(self):
         self.native_wait = app.errors.FloodWait(60)
@@ -240,8 +299,8 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.run_retry()).status, app.TaskStatus.PENDING)
         marker = self.service.get(task.job_id)
         self.assertEqual((marker['phase'], marker['mid']), ('ready', 581))
-        self.assertGreater(marker['retry_at'] - time.time(), 118)
-        self.assertGreater(task.ready_at - time.time(), 118)
+        self.assertGreater(marker['retry_at'] - self.now, 118)
+        self.assertGreater(task.ready_at - self.now, 118)
         self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
         self.assertEqual(self.sent, ['marker'])
 

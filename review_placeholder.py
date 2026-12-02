@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import tempfile
 import time
+from contextlib import nullcontext
 
 from pyrogram import errors
 from pyrogram.raw import functions, types
@@ -17,6 +18,7 @@ import relay_delivery
 from clone_receipts import Uncertain
 from forward_records import post_url
 from monitor_clone import media_key, receipt_pairs, source_posts, upload_batch, uploaded_media_key
+from task_journal import SyncWriteDeferred
 from telegram_client import FLOOD_WAIT, input_media
 
 logger = logging.getLogger(__name__)
@@ -54,7 +56,10 @@ class ReviewPlaceholders:
     def __init__(self, bot, *, tdl_fallback):
         self.bot = bot
         self.tdl_fallback = tdl_fallback
-        self.lock = asyncio.Lock()
+        self.target_locks = {}
+
+    def target_lock(self, task):
+        return self.target_locks.setdefault(task.target_chat_id, asyncio.Lock())
 
     @property
     def db(self):
@@ -98,7 +103,12 @@ class ReviewPlaceholders:
     def reject_write(self, record, phase, error):
         # Commit the new wait together with the phase before the worker schedules it.
         retry_at = time.time() + max(1, error.seconds) if isinstance(error, COPY_WAIT) else 0
-        self.change(record, phase, retry_at=retry_at)
+        self.change(record, phase, retry_at=max(record.get('retry_at', 0), retry_at))
+
+    def sync_write(self, task, *, forwarding=False):
+        if task is not None and task.flood_marker == 'scheduled':
+            return self.bot.task_queue.sync_write(task, forwarding=forwarding)
+        return nullcontext()
 
     @staticmethod
     def members(task):
@@ -144,7 +154,7 @@ class ReviewPlaceholders:
         if task.grouped_id is not None and len(task.album_event_ids or ()) < 2:
             return None, 0
         task.flood_marker = 'scheduled'
-        task.ready_at = deadline
+        task.ready_at = max(task.ready_at, deadline)
         record = self.claim(task, state='wait_marker')
         try:
             if client is None:
@@ -167,6 +177,8 @@ class ReviewPlaceholders:
             task.flood_marker = 'skipped'
             task.delivery_recorded = False
             delay = max(1, exc.seconds) if isinstance(exc, COPY_WAIT) else 0
+            if isinstance(exc, SyncWriteDeferred):
+                delay = max(0, exc.ready_at - time.time())
             logger.info('限流占位帖 #%s 未发送，恢复原转发重试：%s', task.job_id, type(exc).__name__)
             return None, delay
 
@@ -182,7 +194,7 @@ class ReviewPlaceholders:
             return self.get(task.job_id)
 
     async def confirm_missing(self, task):
-        async with self.lock:
+        async with self.target_lock(task):
             self.require_idle(task)
             if not self.enabled(task.target_chat_id):
                 raise ValueError('该目标频道未启用占位功能。')
@@ -217,11 +229,12 @@ class ReviewPlaceholders:
                 target = await self.bot.get_monitor_channel_peer(client, record['target'])
         actor = await self.actor(client)
         role = 'bot' if client is self.bot.client else 'user'
-        record = self.change(record, 'creating', actor=actor, role=role)
         request = functions.messages.SendMessage(peer=target, message=marker_text(record['job']),
                                                  random_id=record['nonce'], silent=True, no_webpage=True)
         try:
-            result = await asyncio.wait_for(client(request), 12)
+            with self.sync_write(task):
+                record = self.change(record, 'creating', actor=actor, role=role)
+                result = await asyncio.wait_for(client(request), 12)
         except REJECTED:
             self.change(record, 'new')
             if publisher is not None:
@@ -277,7 +290,7 @@ class ReviewPlaceholders:
             self.journal.finish_held_review(record['job'])
         return self.get(record['job'])
 
-    async def update_marker_link(self, record):
+    async def update_marker_link(self, record, task=None):
         client, peer = await self.original_publisher(record)
         target = await client.get_messages(peer, ids=record['mid'])
         url = post_url(record['target'], next(iter(record['pairs'].values())))
@@ -286,7 +299,8 @@ class ReviewPlaceholders:
             raise ValueError('正式映射已保存，但占位帖已变化或不可读，暂无法写回链接。')
         if target.raw_text != text:
             try:
-                await client.edit_message(peer, record['mid'], text, parse_mode=None, link_preview=False)
+                with self.sync_write(task):
+                    await client.edit_message(peer, record['mid'], text, parse_mode=None, link_preview=False)
             except errors.MessageNotModified:
                 pass
             except COPY_WAIT as exc:
@@ -297,13 +311,17 @@ class ReviewPlaceholders:
         return url
 
     async def repair(self, task):
-        async with self.lock:
+        lock = self.target_lock(task)
+        if task.flood_marker == 'scheduled' and lock.locked():
+            # A repair can release the native lane for TDL and need it back to finish.
+            raise SyncWriteDeferred(time.time() + 1)
+        async with lock:
             self.require_idle(task)
             record = self.get(task.job_id)
             if not record or not record['mid']:
                 raise ValueError('没有可补齐的占位帖。')
             if record['phase'] == 'link_pending':
-                return await self.update_marker_link(record)
+                return await self.update_marker_link(record, task)
             if record['phase'] not in ('ready', 'editing'):
                 raise ValueError('上次发布结果仍待核对，请先核对并绑定已有目标帖。')
             client, target = await self.original_publisher(record)
@@ -334,13 +352,14 @@ class ReviewPlaceholders:
                     target_keys={source_mid: record['target_key']})
         return post_url(record['target'], record['mid'])
 
-    async def edit_single(self, record, client, target, post, file, source_key, target_key):
-        record = self.change(record, 'editing', fingerprint=fingerprint(post, target_key),
-                             source_key=source_key, target_key=target_key)
+    async def edit_single(self, task, record, client, target, post, file, source_key, target_key):
         try:
-            await client.edit_message(target, record['mid'], post.raw_text or '', file=file,
-                                      formatting_entities=post.entities or [], parse_mode=None,
-                                      link_preview=isinstance(post.media, types.MessageMediaWebPage))
+            with self.sync_write(task):
+                record = self.change(record, 'editing', fingerprint=fingerprint(post, target_key),
+                                     source_key=source_key, target_key=target_key)
+                await client.edit_message(target, record['mid'], post.raw_text or '', file=file,
+                                          formatting_entities=post.entities or [], parse_mode=None,
+                                          link_preview=isinstance(post.media, types.MessageMediaWebPage))
         except errors.MessageNotModified:
             pass
         except REJECTED as exc:
@@ -352,7 +371,7 @@ class ReviewPlaceholders:
         key = media_key(post)
         file = input_media(post.media)
         try:
-            return await self.edit_single(record, client, target, post, file, key, key)
+            return await self.edit_single(task, record, client, target, post, file, key, key)
         except errors.ChatForwardsRestricted:
             if file is None or not self.tdl_fallback:
                 raise
@@ -365,7 +384,8 @@ class ReviewPlaceholders:
             latest, = await source_posts(client, source, [post.id], None)
             if media_key(latest) != key:
                 raise ValueError('准备期间源文件已改变，请重新确认。')
-            return await self.edit_single(self.get(record['job']), client, target, latest, file, key, uploaded_media_key(file))
+            return await self.edit_single(task, self.get(record['job']), client, target, latest, file, key,
+                                          uploaded_media_key(file))
 
     async def repair_album(self, task, record, client, source, target, posts):
         # Do not start another album when any original member is already delivered.
@@ -373,22 +393,24 @@ class ReviewPlaceholders:
                for post in posts):
             raise ValueError('相册已有送达成员，请核对并绑定完整目标相册。')
         reserved = {post.id: secrets.randbits(63) or 1 for post in posts}
-        record = self.change(record, 'publishing', nonces=reserved)
         request = functions.messages.ForwardMessages(from_peer=source, to_peer=target, drop_author=True,
                                                      id=list(reserved), random_id=list(reserved.values()))
         role = self.bot.monitor_publisher(client)
         try:
-            result = await client(request)
+            with self.sync_write(task, forwarding=True):
+                record = self.change(record, 'publishing', nonces=reserved)
+                result = await client(request)
         except errors.ChatForwardsRestricted:
+            record = self.change(record, 'ready')
             if not self.tdl_fallback:
-                self.change(record, 'ready')
                 raise ValueError('原生转发被拒绝，当前未启用自动转发的 TDL 回退。') from None
             if self.bot.console_data is None or not accounts.summary(self.bot.console_data)['tdl']:
-                self.change(record, 'ready')
                 raise ValueError('原生转发被拒绝，请先在 WebUI 授权 TDL。') from None
             try:
                 async with self.bot.task_queue.tdl_step(task):
-                    pairs = await relay_delivery.clone(self.bot, task, record['source'], list(reserved))
+                    with self.sync_write(task, forwarding=True):
+                        record = self.change(record, 'publishing', nonces=reserved)
+                        pairs = await relay_delivery.clone(self.bot, task, record['source'], list(reserved))
             except Uncertain as exc:
                 raise ValueError(str(exc)) from exc
             role = f'tdl:{pairs.actor}'
@@ -401,10 +423,10 @@ class ReviewPlaceholders:
         if set(pairs) != set(reserved):
             raise ValueError('相册送达结果不完整，请到目标频道核对并绑定已有相册。')
         record = self.finish(record, pairs, role)
-        return await self.update_marker_link(record)
+        return await self.update_marker_link(record, task)
 
     async def bind(self, task, target_mid):
-        async with self.lock:
+        async with self.target_lock(task):
             self.require_idle(task)
             record = self.get(task.job_id)
             if record and record['phase'] == 'creating':

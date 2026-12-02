@@ -1,0 +1,197 @@
+import asyncio
+import time
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+from bot_fixture import MonitorHarness, SOURCE, TARGET, app
+
+
+class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.now = time.time()
+        self.queue = self.bot.task_queue
+        self.journal = self.queue.journal
+        patch.object(app, 'time', NS(time=lambda: self.now, monotonic=time.monotonic,
+                                    strftime=time.strftime)).start()
+
+    async def run_due(self, task):
+        timer = next(handle for handle, delayed in self.queue._retry_timers.items() if delayed is task)
+        self.assertGreaterEqual(self.now, task.ready_at)
+        timer._run()
+        timer.cancel()
+        return await self.process()
+
+    async def test_private_admin_can_configure_each_target_and_edit_window(self):
+        other = TARGET + 1
+        self.bot.channel_pairs = {SOURCE: (TARGET, True, 0), SOURCE + 1: (other, True, 0)}
+        event = NS(sender_id=9, chat_id=9)
+        respond = AsyncMock()
+        with patch.object(app, 'ADMIN_IDS', [9]):
+            for args in ([str(TARGET), '5'], [str(other), '12'], ['edit', '3'], [str(other), '-1']):
+                self.assertTrue(await self.bot.run_admin_action(event, ['/syncpace', *args], respond))
+            await self.bot.run_admin_action(NS(sender_id=9, chat_id=-111), ['/syncpace', 'edit', '9'], respond)
+            await self.bot.run_admin_action(event, ['/syncpace'], respond)
+        self.journal.close()
+        self.assertEqual([self.journal.sync_pacing(t)[0] for t in (TARGET, other, 0)], [5, 12, 3])
+        self.assertIn(f'{other} · 12 秒', respond.await_args.args[0])
+
+    async def test_target_interval_is_independent_and_album_is_one_queued_write(self):
+        client = self.bot.client
+        other = TARGET + 1
+        self.journal.set_sync_interval(TARGET, 5)
+        await self.enqueue(self.event(1))
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        album = self.event(2, 3, album=8)
+        client.get_messages.return_value = album.messages
+        await self.enqueue(album)
+        task = await self.process()
+        self.assertEqual(task.status, app.TaskStatus.PENDING)
+        self.assertEqual(task.ready_at, self.now + 5)
+        self.bot.target_chat_id = other
+        await self.enqueue(self.event(4))
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual([call.args[0].id for call in client.forward.await_args_list], [[1], [4]])
+        self.now += 5
+        self.assertEqual((await self.run_due(task)).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(client.forward.await_args.args[0].id, [2, 3])
+        self.assertEqual(client.forward.await_args.args[0].to_peer.channel_id, TARGET)
+        self.assertEqual(self.journal.sync_pacing(TARGET)[1], self.now)
+
+    async def test_copy_delay_and_target_cooldown_survive_queue_restart(self):
+        self.journal.set_sync_interval(TARGET, 8)
+        await self.enqueue(self.event(1))
+        await self.process()
+        await self.enqueue(self.event(2))
+        delayed = await self.process()
+        await self.queue.stop()
+        self.queue._restore()
+        resumed, = self.queue._retry_timers.values()
+        self.assertEqual((resumed.job_id, resumed.ready_at), (delayed.job_id, self.now + 8))
+        await self.enqueue(self.event(3))
+        self.assertEqual((await self.process()).ready_at, resumed.ready_at)
+        self.bot.client.forward.assert_awaited_once()
+        self.now += 8
+        self.assertEqual((await self.run_due(resumed)).status, app.TaskStatus.COMPLETED)
+
+    async def test_continuous_edits_extend_window_and_restart_reads_latest_once(self):
+        client = self.bot.client
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {5: 86})
+        self.journal.set_sync_interval(0, 3)
+        await self.enqueue(self.event(5), edited=True)
+        timer, = self.queue._retry_timers
+        self.now += 2
+        await self.enqueue(self.event(5), edited=True)
+        self.now += 1
+        timer._run()
+        timer.cancel()
+        self.assertTrue(self.queue.queue.empty())
+        client.edit_message.assert_not_awaited()
+        task, = self.queue._retry_timers.values()
+        self.assertEqual(task.ready_at, self.now + 2)
+        self.assertEqual(len(self.journal.restore()), 1)
+        await self.queue.stop()
+        self.queue._restore()
+        resumed, = self.queue._retry_timers.values()
+        self.assertEqual(resumed.ready_at, task.ready_at)
+        client.get_messages.return_value.raw_text = 'final edit'
+        self.now += 2
+        self.assertEqual((await self.run_due(resumed)).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(client.edit_message.await_args.kwargs['text'], 'final edit')
+        client.edit_message.assert_awaited_once()
+
+    async def test_edit_arriving_during_source_read_prevents_stale_write(self):
+        client = self.bot.client
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {5: 86})
+        self.journal.set_sync_interval(0, 3)
+        await self.enqueue(self.event(5), edited=True)
+        task, = self.queue._retry_timers.values()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def read_stale(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return NS(raw_text='stale', media=None, entities=[])
+
+        self.now += 3
+        client.get_messages.side_effect = read_stale
+        processing = asyncio.create_task(self.run_due(task))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await self.enqueue(self.event(5), edited=True)
+        finally:
+            release.set()
+            await processing
+        client.edit_message.assert_not_awaited()
+        self.assertEqual(task.ready_at, self.now + 3)
+        self.assertEqual(len(self.journal.restore()), 1)
+        client.get_messages.side_effect = None
+        client.get_messages.return_value.raw_text = 'latest'
+        self.now += 3
+        self.assertEqual((await self.run_due(task)).status, app.TaskStatus.COMPLETED)
+        client.edit_message.assert_awaited_once()
+        self.assertEqual(client.edit_message.await_args.kwargs['text'], 'latest')
+
+    async def test_later_telegram_edit_deadline_is_shared_and_survives_restart(self):
+        client = self.bot.client
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {5: 86, 6: 87})
+        self.journal.set_sync_interval(TARGET, 4)
+        self.journal.set_sync_interval(0, 3)
+        await self.enqueue(self.event(5), edited=True)
+        task, = self.queue._retry_timers.values()
+        self.now += 3
+        client.edit_message.side_effect = app.errors.FloodWait(20)
+        await self.run_due(task)
+        server_until = self.now + 20
+        self.assertEqual(task.ready_at, server_until)
+        self.assertEqual(self.journal.sync_pacing(TARGET)[2], server_until)
+        await self.queue.stop()
+        self.queue._restore()
+        await self.enqueue(self.event(7))
+        self.assertEqual((await self.process()).ready_at, server_until)
+        client.forward.assert_not_awaited()
+
+    async def test_rejected_direct_retry_restores_only_original_account_and_nonce(self):
+        client = self.bot.client
+        client.account_id = 33
+        self.journal.set_sync_interval(TARGET, 4)
+        client.forward.side_effect = app.errors.SlowmodeWait(20)
+        await self.enqueue(self.event(5))
+        task = await self.process()
+        original = client.forward.await_args.args[0]
+        self.assertEqual(task.ready_at, self.now + 20)
+        await self.queue.stop()
+        self.queue._restore()
+        resumed, = self.queue._retry_timers.values()
+        self.assertEqual(resumed.ready_at, task.ready_at)
+        client.forward.side_effect = client.forward_response
+        self.now += 20
+        self.assertEqual((await self.run_due(resumed)).status, app.TaskStatus.COMPLETED)
+        retry = client.forward.await_args.args[0]
+        self.assertEqual((retry.id, retry.random_id), (original.id, original.random_id))
+
+    async def test_rejected_retry_with_changed_account_goes_to_review(self):
+        client = self.bot.client
+        client.account_id = 33
+        client.forward.side_effect = app.errors.SlowmodeWait(20)
+        await self.enqueue(self.event(5))
+        await self.process()
+        await self.queue.stop()
+        client.account_id = 34
+        self.queue._restore()
+        resumed, = self.queue._retry_timers.values()
+        self.now += 20
+        self.assertEqual((await self.run_due(resumed)).status, app.TaskStatus.UNCONFIRMED)
+        client.forward.assert_awaited_once()
+        self.assertIsNotNone(self.journal.review(resumed.job_id))
+
+    async def test_short_telegram_wait_does_not_shorten_local_interval(self):
+        self.journal.set_sync_interval(TARGET, 10)
+        self.bot.client.forward.side_effect = app.errors.SlowmodeWait(2)
+        await self.enqueue(self.event(5))
+        task = await self.process()
+        self.assertEqual(task.ready_at, self.now + 10)
+        await self.enqueue(self.event(6))
+        self.assertEqual((await self.process()).ready_at, task.ready_at)
+        self.bot.client.forward.assert_awaited_once()

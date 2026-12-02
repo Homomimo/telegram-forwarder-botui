@@ -100,7 +100,8 @@ class AdditionalAuditTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.bot.client.forward.side_effect = block
         q.queue.put_nowait(task)
         await q.start()
-        await asyncio.wait_for(entered.wait(), 2)
+        with patch.object(app.time, 'time', return_value=task.ready_at):
+            await asyncio.wait_for(entered.wait(), 2)
         self.assertEqual(states, ['sending'])
         q = await self.restart_queue()
         self.assertTrue(q.queue.empty())
