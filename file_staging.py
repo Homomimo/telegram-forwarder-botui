@@ -206,7 +206,7 @@ class FileStaging:
     def completed_job_ids(self, owner):
         with closing(self.connect()) as db:
             return tuple(job for (job,) in db.execute(
-                "SELECT id FROM jobs WHERE owner=? AND kind='download' AND state='done'", (owner,)))
+                "SELECT id FROM jobs WHERE owner=? AND kind='download' AND state='done' ORDER BY id", (owner,)))
 
     def clear_completed_jobs(self, owner, job_ids):
         scope = ("owner=? AND kind='download' AND state='done' "

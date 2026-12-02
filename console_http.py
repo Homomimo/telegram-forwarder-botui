@@ -1,6 +1,7 @@
 """Authenticated HTTP adapter; all accesses to Bot state run on its asyncio loop."""
 
 import asyncio
+import hashlib
 import hmac
 import json
 import re
@@ -18,11 +19,19 @@ import web_sessions
 
 ROOT = Path(__file__).resolve().parent
 SESSIONS = web_sessions.SESSIONS
+HISTORY_WRITE_ERRORS = {
+    '/api/clear-download-history': '下载记录暂时无法清理，请稍后重试。',
+    '/api/clear-forward-history': '转发记录暂时无法清空，请稍后重试。',
+}
 
 
 def check(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def download_history_snapshot(job_ids):
+    return hashlib.sha256(json.dumps(job_ids).encode('ascii')).hexdigest()
 
 
 def media_range(header, size):
@@ -135,6 +144,42 @@ class Console:
                 if bot.is_user_monitor_active()
                 else "仅 Bot / 用户会话未连接",
             )
+        if op in ('download-history', 'clear-download-history'):
+            check(owner is not None, '请重新登录工作台')
+            staging = getattr(bot, 'file_staging', None)
+            if op == 'download-history':
+                page = p.get('page', '1')
+                check(isinstance(page, str) and re.fullmatch(r'[1-9][0-9]{0,8}', page), '页码必须是正整数')
+                job_ids = staging.completed_job_ids(owner) if staging else ()
+                page_size, total = 20, len(job_ids)
+                pages = max(1, (total + page_size - 1) // page_size)
+                page = min(int(page), pages)
+                records = staging.completed_jobs(owner, page_size, (page - 1) * page_size) if total else ()
+                return dict(configured=staging is not None, page=page, pages=pages, total=total,
+                            snapshot=download_history_snapshot(job_ids),
+                            items=[download_row(record, False) | {'finished_at': record.finished_at}
+                                   for record in records])
+            check(not bot._stopping, 'Bot 正在停止')
+            check(staging is not None, '文件暂存区尚未配置。')
+            check(p.get('confirmed') is True, '请确认清理下载记录。')
+            check(('id' in p) != ('snapshot' in p), '请选择要清理的下载记录。')
+            if 'id' in p:
+                identifier = str(p['id'])
+                check(re.fullmatch(r'[1-9][0-9]{0,18}', identifier) and int(identifier) < 2**63,
+                      '无效的下载任务 ID')
+                job_ids = (int(identifier),)
+            else:
+                job_ids = staging.completed_job_ids(owner)
+                check(p['snapshot'] == download_history_snapshot(job_ids),
+                      '下载记录已变化，请刷新后重新确认。')
+            return {'removed': staging.clear_completed_jobs(owner, job_ids)}
+        if op == 'clear-forward-history':
+            check(owner is not None, '请重新登录工作台')
+            check(not bot._stopping, 'Bot 正在停止')
+            check(p.get('confirmed') is True, '请确认清空转发记录。')
+            if not await asyncio.to_thread(bot.forward_log.clear):
+                raise OSError('Unable to clear forward history')
+            return {'ok': True}
         if op in ('queue-task', 'download-control'):
             identifier = str(p.get('id', ''))
             valid_id = re.fullmatch(r'[1-9][0-9]{0,18}', identifier) and int(identifier) < 2**63
@@ -395,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"authenticated": bool(csrf), "csrf": csrf},
             )
         identity = None
-        if path in ("/api/state", "/api/queue-task"):
+        if path in ("/api/state", "/api/queue-task", "/api/download-history"):
             identity = self.identity()
             if not identity:
                 return self.reply(401, {"error": "请先登录工作台"})
@@ -437,6 +482,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": str(exc)})
             except (TimeoutError, sqlite3.Error, OSError):
                 return self.reply(503, {"error": "任务详情暂不可用"})
+        if path == "/api/download-history":
+            pages = parse_qs(url.query, keep_blank_values=True).get('page', ['1'])
+            try:
+                check(len(pages) == 1, '请指定一个页码')
+                return self.reply(200, self.server.console.dispatch('download-history', {'page': pages[0]},
+                                                                    owner=identity[0]))
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
+            except (TimeoutError, sqlite3.Error, OSError):
+                return self.reply(503, {"error": "下载记录暂时无法读取，请刷新重试。"})
         if path == "/api/mappings":
             pages = parse_qs(url.query, keep_blank_values=True).get("page", ["1"])
             if len(pages) != 1:
@@ -490,7 +545,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(401, {"error": "登录链接已失效，请回 Bot 获取新链接。"})
                 return self.reply(200, {"csrf": csrf}, cookie=self.make_cookie(token))
             owner = None
-            if self.path == "/api/download-control":
+            if self.path == "/api/download-control" or self.path in HISTORY_WRITE_ERRORS:
                 identity = self.identity()
                 owner, csrf = identity if identity else (None, None)
             else:
@@ -516,10 +571,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
             result = (self.server.console.dispatch(self.path[5:], p, owner=owner) if owner is not None
                       else self.server.console.dispatch(self.path[5:], p))
-            self.reply(200, result if self.path in ("/api/preview-channel", "/api/clear-mappings", "/api/channel-pair",
-                                                    "/api/download-control", "/api/sync-pacing")
+            self.reply(200, result if self.path in HISTORY_WRITE_ERRORS or self.path in (
+                "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control", "/api/sync-pacing")
                        else {"id": result})
         except (TimeoutError, sqlite3.Error, OSError):
-            self.reply(503, {"error": "服务忙或存储不可用，请刷新核对状态"})
+            self.reply(503, {"error": HISTORY_WRITE_ERRORS.get(self.path, "服务忙或存储不可用，请刷新核对状态")})
         except (ValueError, KeyError, TypeError) as e:
             self.reply(400, {"error": str(e)})

@@ -38,6 +38,16 @@ DOWNLOAD_USAGE = ('用法：/download · /download <一条或多条原帖链接>
                   '\n/download range <起始原帖链接> <结束原帖链接>'
                   '\n/download tasks · /download pause <任务ID|all> · /download resume <任务ID|all>'
                   ' · /download restart <任务ID>')
+SYNC_PACING_MAX = 3600
+SYNC_PACING_SECONDS_ERROR = '请输入 0 到 3600 之间的整数，单位是秒。'
+SYNC_PACING_HELP = (
+    '/syncpace — 打开自动同步设置\n'
+    '/syncpace <目标频道ID> <秒数> — 设置这个频道每次发送之间隔多久\n'
+    '/syncpace edit <秒数> — 设置源帖改完后等多久再同步'
+)
+SYNC_SEND_HINT = '同一个目标频道，两次自动发送或更新至少隔这么久。一个相册算一次。每个频道单独计时。'
+SYNC_EDIT_HINT = '源帖每改一次，就重新计时。等这段时间里没有再改，Bot 就同步最新版本。'
+SYNC_SETTINGS_BACK = [('返回自动同步设置', 'syncpace')]
 HOME = [[('📖 使用向导', 'help')],
         [('📥 下载暂存', 'files:downloads'), ('📡 频道管理', 'channels')],
         [('🔄 手动同步', 'input:sync'), ('📦 批量转发', 'input:export')],
@@ -78,6 +88,20 @@ DANGERS = {
 
 def return_panel_buttons():
     return [[Button.inline(BACK[0][0], RETURN_HOME)]]
+
+
+def parse_sync_pacing_seconds(value):
+    if not re.fullmatch(r'[0-9]{1,4}', value) or int(value) > SYNC_PACING_MAX:
+        raise ValueError(SYNC_PACING_SECONDS_ERROR)
+    return int(value)
+
+
+def sync_pacing_label(target):
+    return '频道发送间隔' if target else '编辑等待时间'
+
+
+def sync_pacing_value(seconds):
+    return f'{seconds} 秒' if seconds else '已关闭'
 
 
 @dataclass
@@ -165,7 +189,7 @@ class AdminPanel:
         return self.home + hint + guide_hint, [first_row, *HOME[1:]]
 
     async def open(self, uid, send, *, guide=False, history=None, mappings=None, queue=False, review=None,
-                   placeholders=False, fresh_home=False):
+                   placeholders=False, sync_pacing=False, fresh_home=False):
         if not self.allowed(uid):
             return
         async with self._lock(uid):
@@ -178,6 +202,10 @@ class AdminPanel:
                 return
             if placeholders:
                 await self._placeholder_settings(session)
+                return
+            if sync_pacing:
+                session.mid = self.journal.reusable_panel(self.bot_id, uid)
+                await self._sync_pacing_settings(session, send=send)
                 return
             if queue:
                 session.mid = self.journal.reusable_panel(self.bot_id, uid)
@@ -464,8 +492,8 @@ class AdminPanel:
     async def _navigate(self, s, event, action):
         if action == 'cancel' and s.in_channels:
             action = 'channels'
-        s.in_channels = (action in ('channels', 'monitor', 'input:target', 'input:add')
-                         or action.startswith(('pairs:', 'pair:', 'remove:', 'del:')))
+        s.in_channels = (action in ('channels', 'monitor', 'input:target', 'input:add', 'syncpace')
+                         or action.startswith(('pairs:', 'pair:', 'remove:', 'del:', 'syncpace-targets:', 'syncpace-edit:')))
         if action in ('home', 'cancel'):
             s.start_link = ''
             await self._screen(s, *self.home_view(), replace=s.result_receipt)
@@ -509,6 +537,12 @@ class AdminPanel:
             await self._screen(s, text, rows, parse_mode='html')
         elif action == 'channels':
             await self._channels_view(s)
+        elif action == 'syncpace':
+            await self._sync_pacing_settings(s)
+        elif action.startswith('syncpace-targets:'):
+            await self._sync_pacing_targets(s, int(action.split(':')[1]))
+        elif action.startswith('syncpace-edit:'):
+            await self._sync_pacing_input(s, *(int(value) for value in action.split(':')[1:]))
         elif action == 'monitor':
             text = self.bot.format_monitor_chat_ids() + '\n\n更改备注：/channelname <频道 ID> <备注>'
             controls = [] if self.bot.strict_pairs else [[('➕ 添加', 'input:add'), ('➖ 点选移除', 'remove:0')]]
@@ -557,8 +591,62 @@ class AdminPanel:
         await self._screen(s, text, [
             [('✏️ 更换默认目标', 'input:target'), ('📡 管理监听频道', 'monitor')],
             [('🔀 频道配对', 'pairs:1'), ('🔄 刷新', 'channels')],
+            [('自动同步设置', 'syncpace')],
             BACK,
         ], replace=s.result_receipt)
+
+    async def _sync_pacing_settings(self, s, *, notice='', send=None):
+        s.in_channels = True
+        window = sync_pacing_value(self.journal.sync_pacing(0)[0])
+        text = ('自动同步设置\n\n'
+                f'频道发送间隔\n{SYNC_SEND_HINT}\n\n'
+                f'编辑等待时间 {window}\n{SYNC_EDIT_HINT}')
+        if notice:
+            text += f'\n\n{notice}'
+        await self._screen(s, text, [
+            [('设置频道发送间隔', 'syncpace-targets:0')],
+            [('设置编辑等待时间', 'syncpace-edit:0:0')],
+            [('返回频道管理', 'channels')],
+        ], send=send)
+
+    async def _sync_pacing_targets(self, s, page, *, notice=''):
+        targets = self.bot.placeholder_targets()
+        page_size = 8
+        page = min(page, max(0, (len(targets) - 1) // page_size))
+        text = f'频道发送间隔\n\n{SYNC_SEND_HINT}'
+        if notice:
+            text += f'\n\n{notice}'
+        if not targets:
+            text += '\n\n尚未配置目标频道。'
+        rows = []
+        for target in targets[page * page_size:(page + 1) * page_size]:
+            seconds = sync_pacing_value(self.journal.sync_pacing(target)[0])
+            name = self.bot.channel_label(target, name_limit=28)
+            rows.append([(f'{name} · {seconds}', f'syncpace-edit:{target}:{page}')])
+        nav = []
+        if page:
+            nav.append(('上一页', f'syncpace-targets:{page - 1}'))
+        if (page + 1) * page_size < len(targets):
+            nav.append(('下一页', f'syncpace-targets:{page + 1}'))
+        await self._screen(s, text, [*rows, *([nav] if nav else []), SYNC_SETTINGS_BACK])
+
+    async def _sync_pacing_input(self, s, target, page, *, notice=''):
+        if target and target not in self.bot.placeholder_targets():
+            s.stage, s.expires = '', 0
+            await self._sync_pacing_targets(s, page, notice='请选择已配置的目标频道。')
+            return
+        s.stage, s.guard = 'syncpace-input', (target, page)
+        current = sync_pacing_value(self.journal.sync_pacing(target)[0])
+        lines = [sync_pacing_label(target)]
+        if target:
+            lines.append(self.bot.channel_label(target))
+        lines.append(f'当前 {current}')
+        if notice:
+            lines.append(notice)
+        await self._prompt_with_cancel(
+            s, PROMPT + '请回复秒数，输入 0 可关闭这项等待。', '\n'.join(lines),
+            cancel_action=f'syncpace-targets:{page}' if target else 'syncpace',
+        )
 
     async def _system_view(self, s):
         async with self._version_lock:
@@ -1467,6 +1555,20 @@ class AdminPanel:
         stage = s.stage
         if value == '取消':
             await result('已取消。', receipt_kind='command')
+            return
+        if stage == 'syncpace-input':
+            target, page = s.guard
+            try:
+                self.bot.set_sync_pacing(target, parse_sync_pacing_seconds(value))
+            except ValueError as exc:
+                await self._sync_pacing_input(s, target, page, notice=str(exc))
+            else:
+                s.stage, s.guard, s.expires = '', None, 0
+                notice = sync_pacing_label(target) + '已保存'
+                if target:
+                    await self._sync_pacing_targets(s, page, notice=notice)
+                else:
+                    await self._sync_pacing_settings(s, notice=notice)
             return
         if stage == 'review-bind':
             try:

@@ -193,6 +193,41 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bot.task_queue.queue.empty())
         self.bot.do_forward.assert_not_awaited()
 
+    async def test_sync_pacing_command_and_channel_menu_open_same_panel_and_save(self):
+        journal = self.bot.task_queue.journal
+        await self.text('/syncpace')
+        initial = self.page.raw_text
+        self.assertIn('自动同步设置', initial)
+        self.assertIn('编辑等待时间 已关闭', initial)
+        await self.click('返回频道管理')
+        await self.click('自动同步设置')
+        self.assertEqual(self.page.raw_text, initial)
+
+        await self.click('设置频道发送间隔')
+        await self.click(f'{TARGET} · 已关闭')
+        self.assertIn('请回复秒数，输入 0 可关闭这项等待。', self.session.prompt.raw_text)
+        await self.reply('3601')
+        self.assertIn('请输入 0 到 3600 之间的整数，单位是秒。',
+                      self.messages[self.session.sync_controls_mid].raw_text)
+        self.assertEqual(journal.sync_pacing(TARGET)[0], 0)
+        await self.reply('5')
+        self.assertIn('频道发送间隔已保存', self.page.raw_text)
+        self.assertTrue(self.button(f'{TARGET} · 5 秒'))
+        self.assertEqual(journal.sync_pacing(TARGET)[0], 5)
+
+        await self.click('返回自动同步设置')
+        await self.click('设置编辑等待时间')
+        await self.reply('3')
+        self.assertIn('编辑等待时间已保存', self.page.raw_text)
+        self.assertIn('编辑等待时间 3 秒', self.page.raw_text)
+        await self.text('/syncpace edit 0')
+        await self.text(f'/syncpace -100{TARGET} 8')
+        self.assertEqual((journal.sync_pacing(0)[0], journal.sync_pacing(TARGET)[0]), (0, 8))
+        await self.text('/syncpace')
+        self.assertEqual(self.page.raw_text, initial)
+        await self.click('设置频道发送间隔')
+        self.assertTrue(self.button(f'{TARGET} · 8 秒'))
+
     async def test_replayed_cancel_after_restart_never_reports_missing_prompt(self):
         await self.click('🔄 手动同步')
         prompt = self.session.prompt_id
@@ -920,7 +955,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         for label, expected in [('📡 频道管理', f'默认目标：{TARGET}\n监听频道：1 个\n自动转发：使用默认目标'),
                                 ('📋 任务队列', '队列为空'), ('📝 转发记录', '暂无转发'),
                                 ('🔗 源帖映射', '暂无已确认的源帖映射。'),
-                                ('📖 使用向导', '①'), ('⚙️ 系统管理', '系统管理')]:
+                                ('📖 使用向导', '第一次用，先转发一条试试'), ('⚙️ 系统管理', '系统管理')]:
             with self.subTest(page=label):
                 if label == '📝 转发记录':
                     self.bot.forward_log.get_all.return_value = []
@@ -937,8 +972,11 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('buttons', user.respond.await_args.kwargs)
         await self.text('/help')
         self.assertEqual(self.page.raw_text, app.HELP_MESSAGE_ADMIN)
-        self.assertIn('TDL 账号：下载文件或转发遇到明确禁转时使用', self.page.raw_text)
-        self.assertIn('Kurigram 用户会话：想用个人 Telegram 账号监听源频道时', self.page.raw_text)
+        self.assertIn('TDL 账号用于下载文件，也用于遇到禁转内容时尝试重新发布。', self.page.raw_text)
+        self.assertIn('Kurigram 用户会话用于通过你的 Telegram 账号监听频道。', self.page.raw_text)
+        self.assertIn('文件暂存区 → 下载记录', self.page.raw_text)
+        self.assertIn('9. 处理队列和限流', self.page.raw_text)
+        self.assertLessEqual(len(self.page.raw_text.encode('utf-16-le')) // 2, 4000)
         await self.click('⬅️ 返回面板')
 
     async def test_channel_management_refreshes_when_configuration_changes(self):

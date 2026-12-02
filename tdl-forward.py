@@ -1,4 +1,4 @@
-﻿import os
+import os
 import re
 import json
 import logging
@@ -32,7 +32,10 @@ import manual_forward
 import relay_delivery
 from review_placeholder import COPY_WAIT, REJECTED as DEFINITELY_REJECTED, ReviewPlaceholders, init_db as init_review_markers
 import accounts
-from admin_panel import AdminPanel, Session as PanelSession, return_panel_buttons
+from admin_panel import (
+    SYNC_PACING_HELP, SYNC_PACING_MAX, SYNC_PACING_SECONDS_ERROR, AdminPanel, Session as PanelSession,
+    parse_sync_pacing_seconds, return_panel_buttons, sync_pacing_label,
+)
 from file_staging import size_label, tdl_transfer_bytes
 from queue_view import queue_excerpt, render_queue_status
 from task_journal import SyncWriteDeferred, TaskJournal
@@ -1358,73 +1361,112 @@ START_MESSAGE_ADMIN = """🤖 消息转发助手 · 管理面板
 • 自动转发：配置监听频道和目标频道后，新帖会自动转发，原帖编辑会同步到目标帖。
 • 手动同步：点击「🔄 手动同步」后发送原帖链接，可更新已有映射的帖子，也可打开对应的待核对任务。"""
 
-HELP_MESSAGE_ADMIN = """👋 欢迎使用消息转发助手
+HELP_MESSAGE_ADMIN = """消息转发助手使用向导
 
-① 打开 WebUI 并扫码授权
-在与机器人的私聊中发送 /start，点击首页的「🌐 打开 WebUI」。打开 Bot 发来的一次性登录链接，再进入「工作台设置」。链接 2 分钟内有效。
+在与 Bot 的私聊中发送 /start 打开管理面板，发送 /help 随时查看本向导。
 
-• TDL 账号：下载文件或转发遇到明确禁转时使用。普通转发和编辑由 Kurigram 执行。
-• Kurigram 用户会话：想用个人 Telegram 账号监听源频道时，在这里单独扫码登录。如果 Bot 已能收到需要监听的频道更新，可以跳过。
+1. 第一次用，先转发一条试试
 
-② 选一个接收消息的频道
-发送 /showto 查看当前目标。还没设置？例如：
-/forwardto 1234567890
+打开「频道管理 → 更换默认目标」，选择接收消息的频道。然后把一条频道消息转发给 Bot，或直接发送原帖链接。打开「任务队列」就能看到处理进度。
 
-③ 试着转发一条消息
-把频道原帖转发给我，或直接发送消息链接：
-https://t.me/channel_name/42
-我会把它加入队列，转发到你选好的目标频道。
+• /showto 查看当前默认目标
+• /forwardto 1234567890 把这个频道设为默认目标
+• /channelname <频道ID> <备注> 给频道加备注，输入 - 可清除备注
 
-④ 想让源频道以后自动同步？
-假设源帖链接是 https://t.me/c/9876543210/42
-其中 9876543210 是源频道裸 ID，42 是消息 ID。
-发送：/monitor add 9876543210
+设置频道时，可以使用数字 ID、以 -100 开头的频道 ID、@用户名 或 t.me 链接。频道备注用来方便辨认。
 
-以后该频道发新帖时会自动复制；正文、媒体说明或支持的图片和视频有修改时，会更新原来的目标帖。
-多个源需要独立目标时，请打开「📡 频道管理 → 🔀 频道配对」，配好并启用严格一对一。手动投稿和批量转发仍使用默认目标。
+2. 想在网页上操作
 
-⑤ 有一条已经转发，但内容没更新？
-发送：/resync https://t.me/c/9876543210/42
-也可以发：/resync 9876543210 42
-已有映射的帖会原地更新。有待核对任务时会打开任务详情，等你确认下一步。
+在 Bot 首页点「打开 WebUI」，再打开 Bot 发来的一次性登录链接。链接 2 分钟内有效。
 
-⑥ 想一次转发多条历史消息？
-发送：/export_range 9876543210 100 200
-最后两个数字是起始和结束消息 ID，不是转发数量。
+进入 WebUI 后，可在「工作台设置」扫码登录所需账号。
 
-📋 频道管理
-/channelname <ID> <备注> — 设置目标或监听频道的备注；用 - 清除
-/monitor — 查看监听列表
-/monitor del <裸ID> — 移除一个监听源
+• TDL 账号用于下载文件，也用于遇到禁转内容时尝试重新发布。
+• Kurigram 用户会话用于通过你的 Telegram 账号监听频道。如果 Bot 本身就能收到所需的频道更新，可以直接用 Bot 监听。
 
-🛠 任务与维护
-/queue — 在私聊查看转发、下载和待核对任务；/queue done <任务ID> 或 /queue done all 移除普通待核对记录
-/placeholder [<目标频道ID> on|off] — 查看或设置各目标频道的自动转发占位
-/syncpace [<目标频道ID> 秒数 | edit 秒数] — 查看或设置自动同步间隔与编辑合并窗口
-/queue album <任务ID> <实际项数> — 如果源相册已发完、目标未收到，先用 /queue 查看任务 ID，再数清源相册有几项（2–10）。数量核对一致才重新入队。
-/tdlstop — 停止手动任务并清空排队、重试，不强停正在执行的自动同步
-/flog [页码] — 分页查看保留期内的转发记录
-/flog id <记录号> — 查看消息数、目标帖和诊断
-/flog clear — 清空本地转发记录；频道消息会保留
-/mappings [页码] — 在私聊中查看自动复制的源帖映射
-/restart — 重启机器人
-/start — 返回管理面板
-/help — 查看使用向导
+WebUI 和 Bot 共用设置，配置保存在 /data 数据卷中。
 
-📁 文件暂存
-「📥 下载暂存」可按原帖链接或消息 ID 范围下载，自动识别相册。
-/download — 打开下载暂存菜单
-/download <一条或多条原帖链接> — 预览单帖或相册，最多 20 条
-/download <频道名称或 ID> <起始ID-结束ID> — 预览范围内的媒体
-/download range <起始原帖链接> <结束原帖链接> — 按同一频道的起止链接预览范围
-/download tasks — 查看下载任务
-/download pause <任务ID 或 all> — 暂停下载
-/download resume <任务ID 或 all> — 恢复下载
-/download restart <任务ID> — 确认后重新下载
-在 Bot 的暂存文件列表清理文件。WebUI 的「文件暂存区」可预览已下载的图片和视频。
+3. 让源频道自动同步
 
-💡 频道设置支持裸 ID、标记 ID、@用户名和 t.me 链接。频道备注仅供显示。
-💡 网页与 Bot 共用频道配置；集成版挂载 /data 后重启仍保留。"""
+打开「频道管理 → 管理监听频道」，添加要跟踪的源频道。以后这个频道发新帖，Bot 就会把它发到目标频道。源帖正文、媒体说明或支持的图片和视频有改动时，Bot 会更新对应的目标帖。
+
+如果多个源频道要分别发往不同目标，打开「频道管理 → 频道配对」，为每个源频道选好目标，再启用「严格一对一」。手动转发和批量转发使用默认目标频道。
+
+在使用默认目标的模式下，也可以用命令管理监听频道。
+
+• /monitor 查看监听列表
+• /monitor add 9876543210 添加监听频道
+• /monitor del 9876543210 移除监听频道，填写频道的裸 ID
+
+例如，原帖链接是 https://t.me/c/9876543210/42，其中 9876543210 是频道裸 ID，42 是消息 ID。
+
+4. 调整发帖间隔和编辑等待时间
+
+在 Bot 打开「频道管理 → 自动同步设置」，或直接发送 /syncpace。网页入口在「工作台设置 → 自动同步」。
+
+• 频道发送间隔。同一个目标频道，两次自动发送或更新至少隔这么久。一个相册算一次。每个频道单独计时。
+• 编辑等待时间。源帖每改一次，就重新计时。等这段时间里没有再改，Bot 就同步最新版本。
+
+两项都以秒为单位，可填 0 到 3600 的整数。输入 0 可关闭这项等待。保存后立即生效。Telegram 要求等待更久时，以更晚的时间为准。
+
+• /syncpace 1234567890 5 将这个目标频道的发送间隔设为 5 秒
+• /syncpace edit 3 将编辑等待时间设为 3 秒
+
+5. 原帖改了，目标帖还没更新
+
+点「手动同步」，按提示发送原帖链接。也可以发下面任一条命令。
+
+• /resync https://t.me/c/9876543210/42
+• /resync 9876543210 42
+
+如果 Bot 已记录原帖对应哪条目标帖，就会更新那条目标帖。看到「待映射编辑」时，表示编辑正在等这个对应关系。常见情况是原帖刚发布就被改了，首次转发还在排队。点「任务队列 → 待映射编辑 → 详情」可以查看原帖和目标频道。建立对应关系后，Bot 会自动同步源帖的最新版本。
+
+如果看到「待核对」，请先打开详情，再到目标频道确认实际发出了哪些内容。
+
+6. 一次转发多条旧帖
+
+点「批量转发」，按提示发送同一频道的起始和结束原帖链接。也可以直接发下面这条命令。
+
+/export_range 9876543210 100 200
+
+100 和 200 分别是起始和结束消息 ID。Bot 会按这个范围处理，包含起止两条。
+
+7. 下载图片、视频和其他文件
+
+点「下载暂存」，选择按原帖链接下载，或按消息 ID 范围下载。一次最多提交 20 条原帖链接，用空格或换行分隔。相册默认整组下载。只想下载其中一项时，可以选择「只下载此项」，或在原帖链接末尾加 ?single。
+
+• /download 打开下载暂存
+• /download <原帖链接> 预览要下载的内容
+• /download <频道名称或ID> 100-120 预览这个消息范围内的文件
+• /download range <起始原帖链接> <结束原帖链接> 用同一频道的起止链接指定范围
+• /download tasks 查看下载任务
+• /download pause <任务ID或all> 暂停下载
+• /download resume <任务ID或all> 恢复下载
+• /download restart <任务ID> 确认后重新下载
+
+下载完成后，在 Bot 的「下载暂存 → 下载记录」，或 WebUI 的「文件暂存区 → 下载记录」查看来源和完成时间。下载好的文件在「文件暂存区」预览，在 Bot 的「暂存文件列表」管理。
+
+8. 查看和清理记录
+
+• 转发记录可查看发送结果、目标帖链接和失败提示。Bot 和 WebUI 都可清空管理员共用的本地转发记录。
+• 源帖映射可查看一条原帖对应哪条目标帖。
+• 下载记录可查看自己已完成的下载。可以在详情清理单条，也可以在列表清理全部。下载好的文件由暂存区单独管理。
+
+常用命令
+
+• /flog [页码] 查看转发记录
+• /flog id <记录号> [详情页码] 查看一条转发的详情
+• /flog clear 清空全部本地转发记录
+• /mappings [页码] 查看源帖映射
+
+9. 处理队列和限流
+
+• /queue 打开任务队列，查看转发、下载、待映射编辑和待核对任务。
+• /queue done <任务ID> 移除一项已核对的普通待核对记录。/queue done all 可移除全部普通待核对记录。
+• /queue album <任务ID> <实际项数> 用于已经发完、仍在等待补齐的源相册。先数清源相册的实际项数，再提交 2 到 10 之间的数字。Bot 核对一致后会重新入队。
+• /tdlstop 停止手动转发并清空等候中的转发任务。
+• /placeholder 打开转发占位设置。某个目标频道开启后，如果自动转发遇到限流、原内容确认未送达且目标频道还能发帖，Bot 可先发一条静默占位帖，等限流结束再补齐。也可以用 /placeholder <目标频道ID> on 开启，用 off 关闭。
+• /restart 重启 Bot。"""
 
 
 # ─────────────────────────── Helpers ───────────────────────────
@@ -2429,8 +2471,8 @@ class TelegramBot:
     def set_sync_pacing(self, target, seconds):
         if target != 0 and target not in self.placeholder_targets():
             raise ValueError('请填写已配置的目标频道 ID。')
-        if type(seconds) is not int or not 0 <= seconds <= 3600:
-            raise ValueError('请输入 0–3600 之间的整数秒数。')
+        if type(seconds) is not int or not 0 <= seconds <= SYNC_PACING_MAX:
+            raise ValueError(SYNC_PACING_SECONDS_ERROR)
         self.task_queue.set_sync_interval(target, seconds)
 
     def channel_label(self, chat_id: int | None, *, name_limit=None) -> str:
@@ -3694,7 +3736,7 @@ class TelegramBot:
         private = getattr(event, 'chat_id', None) == event.sender_id
 
         async def respond(text, **kwargs):
-            if parts[0] in ('/channelname', '/showto', '/forwardto', '/monitor', '/resync'):
+            if parts[0] in ('/channelname', '/showto', '/forwardto', '/monitor', '/resync', '/syncpace'):
                 kwargs.update(parse_mode=None, link_preview=False)
             if private:
                 kwargs['buttons'] = return_panel_buttons()
@@ -3729,31 +3771,20 @@ class TelegramBot:
         command = parts[0]
         if command == '/syncpace':
             if getattr(event, 'chat_id', None) != event.sender_id:
-                await respond('请在 Bot 私聊中配置自动同步节流。')
+                await respond('请在与 Bot 的私聊中打开自动同步设置。')
                 return True
-            journal = self.task_queue.journal
-            targets = self.placeholder_targets()
             if len(parts) == 1:
-                window, *_ = journal.sync_pacing(0)
-                rows = [f'编辑合并窗口 {window} 秒', '目标频道发送间隔']
-                rows.extend(f'{self.channel_label(target)} · {journal.sync_pacing(target)[0]} 秒'
-                            for target in targets)
-                if not targets:
-                    rows.append('尚未配置目标频道')
-                await respond('\n'.join(rows))
-                return True
-            if len(parts) == 3 and re.fullmatch(r'[0-9]{1,4}', parts[2]) and int(parts[2]) <= 3600:
+                await self.admin_panel.open(event.sender_id, event.respond, sync_pacing=True)
+            elif len(parts) == 3:
                 target = 0 if parts[1].lower() == 'edit' else numeric_channel(parts[1])
-                seconds = int(parts[2])
                 try:
-                    self.set_sync_pacing(target, seconds)
+                    self.set_sync_pacing(target, parse_sync_pacing_seconds(parts[2]))
                 except ValueError as exc:
                     await respond(str(exc))
                 else:
-                    label = '编辑合并窗口' if target == 0 else f'{self.channel_label(target)} 的发送间隔'
-                    await respond(f'{label}已设为 {seconds} 秒')
+                    await respond(sync_pacing_label(target) + '已保存')
             else:
-                await respond('用法 /syncpace <目标频道ID> <秒数> 或 /syncpace edit <秒数>（0–3600 秒）')
+                await respond(SYNC_PACING_HELP)
             return True
         if command == '/placeholder':
             if getattr(event, 'chat_id', None) != event.sender_id:
@@ -4303,8 +4334,9 @@ class TelegramBot:
                 match = (re.fullmatch(r"(/[A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?", parts[0])
                          if parts and not forwarded and not event.out else None)
                 command = match[1].lower() if match else None
-                # Keep recovery and download controls available while ForceReply is selected.
-                private_control = ((command in ('/start', '/download') or command == '/queue' and len(parts) == 1)
+                # Keep explicit panel entry points available while ForceReply is selected.
+                private_control = ((command in ('/start', '/download')
+                                    or command in ('/queue', '/syncpace') and len(parts) == 1)
                                    and event.chat_id == event.sender_id
                                    and event.sender_id in ADMIN_IDS)
                 if not private_control and await self.admin_panel.reply(event):
