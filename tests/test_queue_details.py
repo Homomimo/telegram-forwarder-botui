@@ -83,6 +83,62 @@ class QueueDetailsTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
     async def test_empty_notice_unchanged(self):
         self.assertEqual(await self.command('/queue'), '📋 转发队列为空，当前没有正在处理或等待中的任务。')
 
+    async def test_waiting_edit_detail_survives_restart_and_leaves_list_when_mapped(self):
+        from console_http import Console
+
+        mid = 5
+        self.bot.channel_names.update({SOURCE: '来源', TARGET: '归档'})
+        await self.enqueue(self.event(mid), edited=True)
+        first = await self.process()
+        await self.enqueue(self.event(mid), edited=True)
+        latest = await self.process()
+        self.assertNotEqual(first.job_id, latest.job_id)
+        self.bot.client.forward.assert_not_awaited()
+        self.bot.client.edit_message.assert_not_awaited()
+        await self.queue.stop()
+        self.queue._restore()
+
+        console = Console(self.bot, app, self.queue.journal.path.parent)
+        with patch.object(app, 'ADMIN_IDS', [61]):
+            normal = (await console.command('state', {}, owner=61))['tasks']
+            held = (await console.command('state', {'queue_filter': 'held'}, owner=61))['tasks']
+            self.assertEqual((normal['held_edits'], normal['counts']['waiting'], normal['total']), (1, 0, 0))
+            self.assertEqual((held['total'], held['items'][0]['id']), (1, latest.job_id))
+            detail = await console.command('queue-task', {'type': 'forward', 'id': latest.job_id}, owner=61)
+            self.assertEqual(detail, held['items'][0])
+            self.assertEqual((detail['bucket'], detail['message_id'], detail['created_at']),
+                             ('held', mid, latest.created_at))
+            self.assertEqual((detail['source'], detail['target']), (f'来源（{SOURCE}）', f'归档（{TARGET}）'))
+            self.assertEqual(detail['link'], f'https://t.me/c/{SOURCE}/{mid}')
+            self.assertEqual(detail['target_url'], f'https://t.me/c/{TARGET}')
+            self.assertIn('同步源帖最新版本', detail['reason'])
+            with self.assertRaisesRegex(ValueError, '已离开'):
+                await console.command('queue-task', {'type': 'forward', 'id': first.job_id}, owner=61)
+
+            self.bot.client.get_messages.return_value.raw_text = '最新正文'
+            await self.enqueue(self.event(mid))
+            self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+            updated = (await console.command('state', {'queue_filter': 'held'}, owner=61))['tasks']
+            self.assertEqual((updated['held_edits'], updated['items']), (0, []))
+            with self.assertRaisesRegex(ValueError, '已离开'):
+                await console.command('queue-task', {'type': 'forward', 'id': latest.job_id}, owner=61)
+            await self.process()
+            self.bot.client.edit_message.assert_awaited_once()
+            self.assertEqual(self.bot.client.edit_message.await_args.kwargs['text'], '最新正文')
+
+    async def test_held_edit_filter_paginates_recent_entries_without_loading_tasks(self):
+        from queue_view import unified_queue
+
+        for mid in (1, 2, 3):
+            await self.enqueue(self.event(mid), edited=True)
+            await self.process()
+        with patch.object(self.queue.journal, 'restore', side_effect=AssertionError('must use live queue metadata')):
+            first = unified_queue(self.bot, 61, selected='held', page_size=2)
+            last = unified_queue(self.bot, 61, selected='held', page=3, page_size=2)
+        self.assertEqual((first['total'], first['pages']), (3, 2))
+        self.assertEqual([row['message_id'] for row in first['items']], [3, 2])
+        self.assertEqual((last['page'], [row['message_id'] for row in last['items']]), (2, [1]))
+
     async def test_worker_and_fifo_details(self):
         q = self.queue
         self.bot.channel_names.update({SOURCE: '素材库', TARGET: '归档频道'})

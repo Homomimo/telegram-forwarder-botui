@@ -103,7 +103,12 @@ class Console:
             return dict(
                 mode="live",
                 version=VERSION,
-                config={"target": str(bot.target_chat_id or "")},
+                config={
+                    "target": str(bot.target_chat_id or ""),
+                    "edit_window": queue.journal.sync_pacing(0)[0],
+                    "sync_intervals": {str(target): queue.journal.sync_pacing(target)[0]
+                                       for target in bot.placeholder_targets()},
+                },
                 channel_names={
                     str(cid): name
                     for cid in channel_ids
@@ -155,6 +160,10 @@ class Console:
             return {'id': int(identifier) if action == 'pause' else result,
                     'state': result if action == 'pause' else 'pending'}
         check(queue.running and not bot._stopping, "Bot 队列尚未就绪")
+        if op == "sync-pacing":
+            target = numeric_channel(str(p["target"])) if "target" in p else 0
+            bot.set_sync_pacing(target, p.get("seconds"))
+            return {"ok": True}
         if op == "channel-pair":
             action = p.get("action")
             check(action in ("add", "edit", "toggle", "delete", "activate", "deactivate"), "无效的频道配对操作")
@@ -508,7 +517,7 @@ class Handler(BaseHTTPRequestHandler):
             result = (self.server.console.dispatch(self.path[5:], p, owner=owner) if owner is not None
                       else self.server.console.dispatch(self.path[5:], p))
             self.reply(200, result if self.path in ("/api/preview-channel", "/api/clear-mappings", "/api/channel-pair",
-                                                    "/api/download-control")
+                                                    "/api/download-control", "/api/sync-pacing")
                        else {"id": result})
         except (TimeoutError, sqlite3.Error, OSError):
             self.reply(503, {"error": "服务忙或存储不可用，请刷新核对状态"})

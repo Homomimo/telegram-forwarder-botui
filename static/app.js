@@ -59,10 +59,13 @@ function markedId(id) {
   const n = Number(id);
   return String(n > 0 ? -(1000000000000 + n) : n);
 }
+const bareChannelId = (id) => -Number(markedId(id)) - 1000000000000;
+const syncInterval = (id) => s.config.sync_intervals[bareChannelId(id)] ?? 0;
+const secondsLabel = (seconds) => seconds ? `${seconds} 秒` : "关闭";
 function channelLabel(id) {
   if (!id) return "未设置";
   const marked = markedId(id);
-  const bare = -Number(marked) - 1000000000000;
+  const bare = bareChannelId(id);
   const name = s.channel_names?.[bare] || s.channel_names?.[marked];
   const display = bare > 0 ? String(bare) : String(id);
   return name ? `${name}（${display}）` : display;
@@ -107,7 +110,7 @@ let staged = null,
 let stagedLayout = "grid";
 let queueFilter = "all", queuePage = 1, queueDetailRequest = 0;
 let stateRequest = 0;
-const queueFilters = { all: "全部", forward: "转发", download: "下载", review: "待核对" };
+const queueFilters = { all: "全部", forward: "转发", download: "下载", review: "待核对", held: "待映射编辑" };
 try {
   if (localStorage.getItem("relay-staged-layout") === "list") stagedLayout = "list";
 } catch {}
@@ -151,9 +154,11 @@ function renderQueue(view, table) {
     const review = item.bucket === "review" ? btn("resolve", "标记已核对…", "", item.id) : "";
     return `<tr><td>${esc(queueName(item))}<small class="cellSub">${esc(item.label)}</small></td><td>${tag(queueState[item.bucket] || "off", item.status)}${item.progress ? '<small class="cellSub">' + esc(item.progress) + "</small>" : ""}</td><td>${esc(source)}</td><td>${esc(item.target || "—")}</td><td><div class="actions">${detail}${review}</div></td></tr>`;
   });
-  const tabs = Object.entries(queueFilters).map(([key, label]) =>
-    `<button type="button" class="btn ${queueFilter === key ? "primary" : ""}" aria-pressed="${queueFilter === key}" data-act="queueFilter" data-id="${key}">${label}</button>`,
-  ).join("");
+  const tabs = Object.entries(queueFilters)
+    .filter(([key]) => key !== "held" || view.held_edits || queueFilter === "held")
+    .map(([key, label]) =>
+      `<button type="button" class="btn ${queueFilter === key ? "primary" : ""}" aria-pressed="${queueFilter === key}" data-act="queueFilter" data-id="${key}">${key === "held" ? `${label} ${view.held_edits} 项` : label}</button>`,
+    ).join("");
   const downloadControls = view.downloads_configured && (queueFilter === "all" || queueFilter === "download");
   const pause = downloadControls ? (view.download_paused
     ? btn("queueDownloadAll", "恢复全部下载", "", "resume-all")
@@ -161,10 +166,10 @@ function renderQueue(view, table) {
   const indicators = [];
   if (view.forward_stopping && (queueFilter === "all" || queueFilter === "forward")) indicators.push("转发队列正在停止。");
   if (view.download_paused && downloadControls) indicators.push("下载队列当前暂停。");
-  if (view.held_edits && (queueFilter === "all" || queueFilter === "forward")) indicators.push(`待映射编辑 ${view.held_edits} 项。`);
   if (view.followups && (queueFilter === "all" || queueFilter === "forward")) indicators.push(`已合并后续编辑 ${view.followups} 项。`);
   const pager = totalPages > 1 ? `<div class="actions">${queuePage > 1 ? btn("queuePage", "上一页", "", queuePage - 1) : ""}<span>第 ${queuePage}/${totalPages} 页</span>${queuePage < totalPages ? btn("queuePage", "下一页", "", queuePage + 1) : ""}</div>` : "";
-  const empty = queueFilter === "download" && !view.downloads_configured ? "文件暂存区尚未配置。" : "当前筛选下队列为空。";
+  const empty = queueFilter === "held" ? "当前没有待映射编辑。" :
+    queueFilter === "download" && !view.downloads_configured ? "文件暂存区尚未配置。" : "当前筛选下队列为空。";
   const summary = `执行中 ${counts.active} 项 · 排队 ${counts.waiting} 项 · 已暂停 ${counts.paused} 项 · 待核对 ${counts.review} 项`;
   return `<div class="actions" role="group" aria-label="任务筛选">${tabs}</div><p class="hint">${queueFilter === "all" ? "" : "队列总计 · "}${summary}</p>${indicators.length ? '<p class="note">' + indicators.map(esc).join(" ") + "</p>" : ""}${table(["任务", "状态", "来源", "目标", "操作"], rows, empty)}${pager}<div class="actions">${btn("queueRefresh", "刷新")}${pause}</div>`;
 }
@@ -190,7 +195,11 @@ async function queueDetail(key) {
     if (type === "forward") {
       content += pair("目标", item.target, telegramTaskLink(item.target_url));
       if (item.link) content += pair("原帖链接", item.link, telegramTaskLink(item.link));
-      if (item.bucket === "review") {
+      if (item.bucket === "held") {
+        content += pair("源消息 ID", item.message_id);
+        if (item.created_at) content += pair("编辑入队时间", new Date(item.created_at * 1000).toLocaleString());
+        content += `<p>${esc(item.reason)}</p>`;
+      } else if (item.bucket === "review") {
         if (item.confirmed != null) content += pair("已确认送达", `${item.confirmed}/${item.count} 条`);
         if (item.target_url) content += pair("核对位置", "打开目标频道", telegramTaskLink(item.target_url));
         content += "<p>请到目标频道核对投递结果。</p>";
@@ -298,10 +307,15 @@ function draw() {
     let modeAction = "";
     if (strict) modeAction = btn("deactivatePairs", "关闭严格一对一…");
     else if (!missing.length && rows.some((row) => row.enabled)) modeAction = btn("activatePairs", "启用严格一对一");
-    body += card(status, waiting + table(["源频道", "目标频道", "状态", "操作"], rows.map((row) =>
-      `<tr><td>${esc(channelLabel(row.source))}</td><td>${esc(channelLabel(row.target))}</td><td>${row.enabled ? "启用" : "暂停"}</td><td><div class="actions">${btn("editPair", "更改目标", "", row.source)}${btn("togglePair", row.enabled ? "暂停" : "恢复", "", row.source)}${btn("deletePair", "删除", "", row.source)}</div></td></tr>`
+    body += card(status, waiting + table(["源频道", "目标频道", "发送间隔", "状态", "操作"], rows.map((row) =>
+      `<tr><td>${esc(channelLabel(row.source))}</td><td>${esc(channelLabel(row.target))}</td><td>${btn("syncInterval", secondsLabel(syncInterval(row.target)), "", row.target)}</td><td>${row.enabled ? "启用" : "暂停"}</td><td><div class="actions">${btn("editPair", "更改目标", "", row.source)}${btn("togglePair", row.enabled ? "暂停" : "恢复", "", row.source)}${btn("deletePair", "删除", "", row.source)}</div></td></tr>`
     ), "尚未配置频道配对。"), `<div class="actions">${btn("addPair", "新增配对")}${modeAction}</div>`);
+    if (!strict && config.target && !rows.some((row) => markedId(row.target) === markedId(config.target))) {
+      body += card("默认目标频道", pair("目标频道", channelLabel(config.target)) +
+        pair("发送间隔", secondsLabel(syncInterval(config.target))), btn("syncInterval", "设置发送间隔", "", config.target));
+    }
   } else {
+    body += card("自动同步", pair("编辑合并窗口", secondsLabel(config.edit_window)), btn("editWindow", "设置编辑合并窗口"));
     body += card(
       "默认目标频道",
       pair("当前目标", channelLabel(config.target)),
@@ -727,6 +741,16 @@ function confirmPair(id, action) {
   modal(`${label}频道配对`, pair("源频道", channelLabel(row.source)) + pair("目标频道", channelLabel(row.target)),
     `确认${label}`, () => savePair(action, revision, { source: id }));
 }
+function editSyncPacing(target) {
+  const label = target ? "发送间隔" : "编辑合并窗口";
+  const value = target ? syncInterval(target) : s.config.edit_window;
+  const channel = target ? pair("目标频道", channelLabel(target)) : "";
+  const input = `<label>${label}（秒）<input type="number" name="seconds" min="0" max="3600" step="1" value="${esc(value)}" required aria-describedby="sync-pace-hint"></label>`;
+  modal(label, channel + input + `<p class="hint" id="sync-pace-hint">设为 0 可关闭${label}。</p>`, "保存", async ({ seconds }) => {
+    await act("sync-pacing", { seconds: Number(seconds), ...(target ? { target } : {}) });
+    notify(`${label}已保存`);
+  });
+}
 const handlers = {
   queueFilter: (filter) => {
     if (!Object.hasOwn(queueFilters, filter)) return;
@@ -764,6 +788,8 @@ const handlers = {
   },
   addPair: () => editPair(),
   editPair,
+  syncInterval: (id) => editSyncPacing(id),
+  editWindow: () => editSyncPacing(),
   togglePair: (id) => confirmPair(id, "toggle"),
   deletePair: (id) => confirmPair(id, "delete"),
   activatePairs: () => {

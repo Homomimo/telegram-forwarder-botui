@@ -9,13 +9,15 @@ from channel_input import numeric_channel
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
-          'flood_marker', 'edit_ready_at', 'rejected_route')
+          'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding',
+          'last_edit_at')
 
 
 class SyncWriteDeferred(Exception):
-    def __init__(self, ready_at):
+    def __init__(self, ready_at, *, forwarding=None):
         super().__init__(ready_at)
         self.ready_at = ready_at
+        self.forwarding = forwarding
 
 
 class TaskJournal:
@@ -42,7 +44,12 @@ class TaskJournal:
                 db.execute('CREATE TABLE IF NOT EXISTS review_holds(job INTEGER PRIMARY KEY)')
                 db.execute('CREATE TABLE IF NOT EXISTS sync_pacing(target INTEGER PRIMARY KEY, '
                            'seconds INTEGER NOT NULL DEFAULT 0, last_write REAL NOT NULL DEFAULT 0, '
-                           'server_until REAL NOT NULL DEFAULT 0, forward_until REAL NOT NULL DEFAULT 0)')
+                           'server_until REAL NOT NULL DEFAULT 0, forward_until REAL NOT NULL DEFAULT 0, '
+                           'rejected_at REAL NOT NULL DEFAULT 0, forward_rejected_at REAL NOT NULL DEFAULT 0)')
+                columns = {row[1] for row in db.execute('PRAGMA table_info(sync_pacing)')}
+                for column in ('rejected_at', 'forward_rejected_at'):
+                    if column not in columns:
+                        db.execute(f'ALTER TABLE sync_pacing ADD COLUMN {column} REAL NOT NULL DEFAULT 0')
             except sqlite3.Error:
                 db.close()
                 raise
@@ -52,8 +59,8 @@ class TaskJournal:
     def sync_pacing(self, target):
         # Channel IDs are positive. Row zero stores the global edit window.
         return self.open().execute(
-            'SELECT seconds,last_write,server_until,forward_until FROM sync_pacing WHERE target=?',
-            (target,)).fetchone() or (0, 0, 0, 0)
+            'SELECT seconds,last_write,server_until,forward_until,rejected_at,forward_rejected_at '
+            'FROM sync_pacing WHERE target=?', (target,)).fetchone() or (0, 0, 0, 0, 0, 0)
 
     def set_sync_interval(self, target, seconds):
         with self.open() as db:
@@ -65,11 +72,13 @@ class TaskJournal:
             db.execute('INSERT INTO sync_pacing(target,last_write) VALUES(?,?) '
                        'ON CONFLICT(target) DO UPDATE SET last_write=excluded.last_write', (target, last_write))
 
-    def save_sync_wait(self, target, until, *, forwarding=False):
-        column = 'forward_until' if forwarding else 'server_until'
+    def save_sync_wait(self, target, until, rejected_at, *, forwarding=False):
+        until_column, attempt_column = ('forward_until', 'forward_rejected_at') if forwarding else (
+            'server_until', 'rejected_at')
         with self.open() as db:
-            db.execute(f'INSERT INTO sync_pacing(target,{column}) VALUES(?,?) ON CONFLICT(target) '
-                       f'DO UPDATE SET {column}=max({column},excluded.{column})', (target, until))
+            db.execute(f'INSERT INTO sync_pacing(target,{until_column},{attempt_column}) VALUES(?,?,?) '
+                       f'ON CONFLICT(target) DO UPDATE SET {until_column}=max({until_column},excluded.{until_column}), '
+                       f'{attempt_column}=excluded.{attempt_column}', (target, until, rejected_at))
 
     def reusable_panel(self, bot, owner):
         row = self.open().execute("SELECT mid FROM admin_panels WHERE bot=? AND owner=? AND active=1 "
