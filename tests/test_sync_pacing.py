@@ -29,8 +29,8 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
     async def test_private_admin_can_configure_each_target_and_edit_window(self):
         other = TARGET + 1
         self.bot.channel_pairs = {SOURCE: (TARGET, True, 0), SOURCE + 1: (other, True, 0)}
-        event = NS(sender_id=9, chat_id=9)
-        respond = AsyncMock()
+        respond = AsyncMock(return_value=NS(id=1))
+        event = NS(sender_id=9, chat_id=9, respond=respond)
         with patch.object(app, 'ADMIN_IDS', [9]):
             for args in ([str(TARGET), '5'], [str(other), '12'], ['edit', '3'], [str(other), '-1']):
                 self.assertTrue(await self.bot.run_admin_action(event, ['/syncpace', *args], respond))
@@ -38,7 +38,7 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             await self.bot.run_admin_action(event, ['/syncpace'], respond)
         self.journal.close()
         self.assertEqual([self.journal.sync_pacing(t)[0] for t in (TARGET, other, 0)], [5, 12, 3])
-        self.assertIn(f'{other} · 12 秒', respond.await_args.args[0])
+        self.assertIn('编辑等待时间 3 秒', respond.await_args.args[0])
 
     async def test_target_interval_is_independent_and_album_is_one_queued_write(self):
         client = self.bot.client
@@ -204,7 +204,8 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.bot.channel_pairs = {SOURCE: (other, True, 0)}
         self.queue.running = True
         console = Console(self.bot, app, self.journal.path.parent)
-        event, respond = NS(sender_id=9, chat_id=9), AsyncMock()
+        respond = AsyncMock(return_value=NS(id=1))
+        event = NS(sender_id=9, chat_id=9, respond=respond)
 
         with patch.object(app, 'ADMIN_IDS', [9]):
             await self.bot.run_admin_action(event, ['/syncpace', str(TARGET), '8'], respond)
@@ -217,9 +218,9 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             await console.command('sync-pacing', {'seconds': 4}, owner=9)
             await self.bot.run_admin_action(event, ['/syncpace'], respond)
             summary = respond.await_args.args[0]
-            self.assertIn('编辑合并窗口 4 秒', summary)
-            self.assertIn(f'{other} · 12 秒', summary)
-            self.assertIn(f'{TARGET} · 8 秒', summary)
+            self.assertIn('编辑等待时间 4 秒', summary)
+            config = (await console.command('state', {}, owner=9))['config']
+            self.assertEqual(config['sync_intervals'], {str(TARGET): 8, str(other): 12})
             for payload in ({'seconds': True}, {'seconds': -1}, {'seconds': 3601}, {'seconds': 2.5},
                             {'seconds': 1, 'target': '0'}, {'seconds': 1, 'target': str(other + 1)}):
                 with self.subTest(payload=payload), self.assertRaises(ValueError):

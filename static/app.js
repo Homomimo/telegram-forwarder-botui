@@ -59,24 +59,26 @@ function markedId(id) {
   const n = Number(id);
   return String(n > 0 ? -(1000000000000 + n) : n);
 }
-const bareChannelId = (id) => -Number(markedId(id)) - 1000000000000;
-const syncInterval = (id) => s.config.sync_intervals[bareChannelId(id)] ?? 0;
-const secondsLabel = (seconds) => seconds ? `${seconds} 秒` : "关闭";
+const secondsLabel = (seconds) => seconds ? `${seconds} 秒` : "已关闭";
+const syncSendHint = "同一个目标频道，两次自动发送或更新至少隔这么久。一个相册算一次。每个频道单独计时。";
+const syncEditHint = "源帖每改一次，就重新计时。等这段时间里没有再改，Bot 就同步最新版本。";
+const syncSecondsError = "请输入 0 到 3600 之间的整数，单位是秒。";
 function channelLabel(id) {
   if (!id) return "未设置";
   const marked = markedId(id);
-  const bare = bareChannelId(id);
+  const bare = -Number(marked) - 1000000000000;
   const name = s.channel_names?.[bare] || s.channel_names?.[marked];
   const display = bare > 0 ? String(bare) : String(id);
   return name ? `${name}（${display}）` : display;
 }
-function modal(title, html, ok, fn) {
+function modal(title, html, ok, fn, back = "关闭") {
   $("#mt").textContent = title;
   $("#fields").innerHTML = html;
   $("#error").textContent = "";
   $("#submit").hidden = !fn;
   $("#submit").style.display = fn ? "" : "none";
   $("#submit").textContent = ok || "确认";
+  $("#back").textContent = back;
   callback = fn;
   if (!$("#dlg").open) $("#dlg").showModal();
 }
@@ -107,6 +109,10 @@ let mappings = null,
 let staged = null,
   stagedError = "",
   stagedRequest = 0;
+let stagedView = "files",
+  downloadHistory = null,
+  downloadHistoryError = "",
+  downloadHistoryRequest = 0;
 let stagedLayout = "grid";
 let queueFilter = "all", queuePage = 1, queueDetailRequest = 0;
 let stateRequest = 0;
@@ -126,6 +132,7 @@ const pages = {
 function go(k) {
   const enteringMappings = k === "mappings" && page !== k;
   const enteringStaged = k === "staged" && page !== k;
+  if (enteringStaged) stagedView = "files";
   page = Object.hasOwn(pages, k) ? k : "home";
   location.hash = page;
   setNavigation(false);
@@ -181,15 +188,19 @@ function telegramTaskLink(value) {
   } catch { return ""; }
 }
 
-async function queueDetail(key) {
+const downloadTimestamp = (value) => value ? new Date(value * 1000).toLocaleString() : "未记录";
+
+async function queueDetail(key, inHistory = false) {
   const [type, id] = key.split(":");
   const epoch = authEpoch, request = ++queueDetailRequest;
+  const isCurrent = () => epoch === authEpoch && request === queueDetailRequest &&
+    (inHistory ? page === "staged" && stagedView === "history" : page === "jobs");
   try {
     const response = await fetch("/api/queue-task?" + new URLSearchParams({ type, id }), { cache: "no-store" });
-    if (epoch !== authEpoch || request !== queueDetailRequest || page !== "jobs") return;
+    if (!isCurrent()) return;
     if (response.status === 401) return loginScreen("会话已过期，请重新登录");
     const item = await response.json();
-    if (epoch !== authEpoch || request !== queueDetailRequest || page !== "jobs") return;
+    if (!isCurrent()) return;
     if (!response.ok) throw Error(item.error || "任务详情暂不可用");
     let content = pair("类型", item.label) + pair("来源", item.source || "—");
     if (type === "forward") {
@@ -209,20 +220,24 @@ async function queueDetail(key) {
         content += `<p>核对相册后可在 Bot 使用 /queue album ${esc(id)} &lt;实际项数&gt;。</p>`;
       }
     } else {
-      if (item.created_at) content += pair("提交时间", new Date(item.created_at * 1000).toLocaleString());
-      if (item.finished_at) content += pair("结束时间", new Date(item.finished_at * 1000).toLocaleString());
+      if (inHistory || item.created_at) content += pair("提交时间", downloadTimestamp(item.created_at));
+      if (inHistory || item.finished_at) content += pair(inHistory ? "完成时间" : "结束时间", downloadTimestamp(item.finished_at));
       content += (item.links || []).map((url) => pair("原帖链接", url, telegramTaskLink(url))).join("");
       if (item.result && item.result !== item.progress) content += `<p>${esc(item.result)}</p>`;
       const controls = [];
-      if (["pending", "working"].includes(item.state)) controls.push(btn("queueDownload", "暂停下载", "", "pause:" + id));
-      if (["paused", "failed"].includes(item.state)) controls.push(btn("queueDownload", "恢复下载", "", "resume:" + id));
-      if (["paused", "failed", "done"].includes(item.state)) controls.push(btn("queueDownload", "重新下载…", "", "restart:" + id));
+      if (inHistory) {
+        if (item.state === "done") controls.push(btn("clearDownloadRecord", "清理这条记录…", "", id));
+      } else {
+        if (["pending", "working"].includes(item.state)) controls.push(btn("queueDownload", "暂停下载", "", "pause:" + id));
+        if (["paused", "failed"].includes(item.state)) controls.push(btn("queueDownload", "恢复下载", "", "resume:" + id));
+        if (["paused", "failed", "done"].includes(item.state)) controls.push(btn("queueDownload", "重新下载…", "", "restart:" + id));
+      }
       if (controls.length) content += `<div class="actions">${controls.join("")}</div>`;
     }
     if (item.progress) content += pair("进度", item.progress);
     modal(queueName(item) + " · " + item.status, content, null, null);
   } catch (error) {
-    if (epoch === authEpoch && request === queueDetailRequest) notify(error.message || "任务详情暂不可用");
+    if (isCurrent()) notify(error.message || "任务详情暂不可用");
   }
 }
 function draw() {
@@ -252,7 +267,7 @@ function draw() {
         (r) =>
           `<tr><td>${r.job_id ? "#" + esc(r.job_id) + " / " : ""}${esc(r.id)}<small class="cellSub">${esc({ web: "网页", bot: "Bot", monitor: "自动监听" }[r.origin] || "")}</small></td><td>${sourceCell(r.source_label, r.from)}</td><td>${esc(r.target_label)}</td><td>${esc(r.route || "旧记录")}</td><td>${tag(r.success ? "done" : r.unconfirmed ? "review" : "failed", r.success ? "已完成" : r.unconfirmed ? "待核对" : "失败")}</td><td>${btn("detail", "详情", "", r.id)}</td></tr>`,
       ),
-      "尚无转发记录。",
+      "暂无转发记录。",
     );
   let body = "";
   if (page === "home") {
@@ -270,7 +285,7 @@ function draw() {
   } else if (page === "jobs") {
     body += card(`任务队列 · ${queueFilters[queueFilter]}`, renderQueue(tasks, table));
   } else if (page === "history") {
-    body += card("最近 100 条转发记录", records(history));
+    body += card("最近 100 条转发记录", records(history), btn("clearForwardHistory", "清空转发记录…"));
   } else if (page === "mappings") {
     let content = mappingError ? `<p role="alert">${esc(mappingError)}</p>` : "";
     if (mappings) {
@@ -298,7 +313,7 @@ function draw() {
     const clear = mappings?.total && !mappingError ? btn("clearMappings", "清理全部映射…") : "";
     body += card("已确认映射", content, btn("mappingPage", "刷新", "", mappings?.page || 1) + clear);
   } else if (page === "staged") {
-    body = renderStaged();
+    body = stagedView === "history" ? renderDownloadHistory(table) : renderStaged();
   } else if (page === "pairs") {
     const { strict, rows, missing } = s.pairing;
     const status = strict ? "严格一对一已启用" : "准备切换 · 自动复制仍使用默认目标频道";
@@ -307,15 +322,19 @@ function draw() {
     let modeAction = "";
     if (strict) modeAction = btn("deactivatePairs", "关闭严格一对一…");
     else if (!missing.length && rows.some((row) => row.enabled)) modeAction = btn("activatePairs", "启用严格一对一");
-    body += card(status, waiting + table(["源频道", "目标频道", "发送间隔", "状态", "操作"], rows.map((row) =>
-      `<tr><td>${esc(channelLabel(row.source))}</td><td>${esc(channelLabel(row.target))}</td><td>${btn("syncInterval", secondsLabel(syncInterval(row.target)), "", row.target)}</td><td>${row.enabled ? "启用" : "暂停"}</td><td><div class="actions">${btn("editPair", "更改目标", "", row.source)}${btn("togglePair", row.enabled ? "暂停" : "恢复", "", row.source)}${btn("deletePair", "删除", "", row.source)}</div></td></tr>`
+    body += card(status, waiting + table(["源频道", "目标频道", "状态", "操作"], rows.map((row) =>
+      `<tr><td>${esc(channelLabel(row.source))}</td><td>${esc(channelLabel(row.target))}</td><td>${row.enabled ? "启用" : "暂停"}</td><td><div class="actions">${btn("editPair", "更改目标", "", row.source)}${btn("togglePair", row.enabled ? "暂停" : "恢复", "", row.source)}${btn("deletePair", "删除", "", row.source)}</div></td></tr>`
     ), "尚未配置频道配对。"), `<div class="actions">${btn("addPair", "新增配对")}${modeAction}</div>`);
-    if (!strict && config.target && !rows.some((row) => markedId(row.target) === markedId(config.target))) {
-      body += card("默认目标频道", pair("目标频道", channelLabel(config.target)) +
-        pair("发送间隔", secondsLabel(syncInterval(config.target))), btn("syncInterval", "设置发送间隔", "", config.target));
-    }
   } else {
-    body += card("自动同步", pair("编辑合并窗口", secondsLabel(config.edit_window)), btn("editWindow", "设置编辑合并窗口"));
+    const intervals = Object.entries(config.sync_intervals).map(([target, seconds]) =>
+      `<tr><td>${esc(channelLabel(target))}</td><td>${secondsLabel(seconds)}</td><td>${btn("syncInterval", "修改", "", target)}</td></tr>`
+    );
+    body += card("自动同步",
+      `<h3>频道发送间隔</h3><p class="hint">${syncSendHint}</p>` +
+      table(["目标频道", "发送间隔", "操作"], intervals, "尚未配置目标频道。") +
+      `<div class="pair channel"><span>编辑等待时间</span><div class="actions"><span>${secondsLabel(config.edit_window)}</span>${btn("editWindow", "修改")}</div></div>` +
+      `<p class="hint">${syncEditHint}</p><p class="hint">与 Bot 的 <code>/syncpace</code> 共用设置，保存后立即生效。Telegram 要求等待更久时，以更晚的时间为准。</p>`
+    );
     body += card(
       "默认目标频道",
       pair("当前目标", channelLabel(config.target)),
@@ -401,8 +420,32 @@ function renderStaged() {
       `<button type="button" class="btn" data-act="stagedLayout" data-id="${layout}" aria-pressed="${layout === stagedLayout}">${label}</button>`).join("")}</div>`;
     content = `<p class="hint">${total} 个文件</p><div class="staged-media" data-layout="${stagedLayout}">${renderStagedItems(staged.items)}</div>${nav}`;
   }
-  const controls = `<div class="actions">${layoutControls}${btn("stagedPage", "刷新", "", staged?.page || 1)}</div>`;
+  const controls = `<div class="actions">${layoutControls}${btn("stagedPage", "刷新", "", staged?.page || 1)}${btn("stagedHistory", "下载记录")}</div>`;
   return `<section class="card staging-panel">${head("已下载文件", controls)}${content}</section>`;
+}
+
+function renderDownloadHistory(table) {
+  const history = downloadHistory;
+  let content = '<p class="hint" role="status">正在读取下载记录…</p>';
+  if (downloadHistoryError) {
+    content = `<p class="err" role="alert">${esc(downloadHistoryError)}</p>`;
+  } else if (history && !history.configured) {
+    content = '<p class="hint">文件暂存区尚未配置。</p>';
+  } else if (history) {
+    const { page: current, pages: totalPages, items } = history;
+    const rows = items.map((item) =>
+      `<tr><td>下载 #${esc(item.id)}<small class="cellSub">${esc(item.label)}</small></td><td>${esc(item.source || item.link || "—")}</td><td>${esc(downloadTimestamp(item.finished_at))}</td><td>${btn("downloadHistoryDetail", "详情", "", item.id)}</td></tr>`
+    );
+    content = table(["下载任务", "来源", "完成时间", "操作"], rows, "暂无已完成的下载。");
+    if (totalPages > 1) {
+      const previous = current > 1 ? btn("downloadHistoryPage", "上一页", "", current - 1) : "";
+      const next = current < totalPages ? btn("downloadHistoryPage", "下一页", "", current + 1) : "";
+      content += `<div class="actions pagination">${previous}<span>第 ${current} / ${totalPages} 页</span>${next}</div>`;
+    }
+  }
+  const clear = history?.total && !downloadHistoryError ? btn("clearDownloadHistory", "清理全部记录…") : "";
+  const controls = `<div class="actions">${clear}${btn("downloadHistoryPage", "刷新", "", history?.page || 1)}${btn("stagedFiles", "返回已下载文件")}</div>`;
+  return `<section class="card staging-panel">${head("下载记录", controls)}${content}</section>`;
 }
 
 let stopStagedThumbnails = () => {};
@@ -508,7 +551,38 @@ async function loadStaged(number) {
     if (epoch !== authEpoch || request !== stagedRequest) return;
     stagedError = "文件暂存区暂不可用，请刷新重试。";
   }
-  if (page === "staged") draw();
+  if (page === "staged" && stagedView === "files") draw();
+}
+
+async function loadDownloadHistory(number) {
+  const epoch = authEpoch, request = ++downloadHistoryRequest;
+  downloadHistoryError = "";
+  try {
+    const response = await fetch("/api/download-history?" + new URLSearchParams({ page: number }), { cache: "no-store" });
+    if (epoch !== authEpoch || request !== downloadHistoryRequest) return;
+    if (response.status === 401) return loginScreen("会话已过期，请重新登录");
+    if (!response.ok) throw Error();
+    const result = await response.json();
+    if (epoch !== authEpoch || request !== downloadHistoryRequest) return;
+    downloadHistory = result;
+  } catch {
+    if (epoch !== authEpoch || request !== downloadHistoryRequest) return;
+    downloadHistoryError = "下载记录暂时无法读取，请刷新重试。";
+  }
+  if (page === "staged" && stagedView === "history") draw();
+}
+
+function confirmDownloadHistoryClear(id) {
+  const history = downloadHistory;
+  if (!id && !history?.total) return;
+  const selection = id ? { id } : { snapshot: history.snapshot };
+  const description = id ? `清理下载记录 #${esc(id)}？` : `清理你的 ${history.total} 条已完成下载记录？`;
+  modal(id ? "清理下载记录" : "清理全部下载记录",
+    `<p>${description}下载好的文件可在「文件暂存区」查看。</p>`, "确认清理", async () => {
+      const { removed } = await act("clear-download-history", { ...selection, confirmed: true });
+      await loadDownloadHistory(history?.page || 1);
+      notify(removed ? `已清理 ${removed} 条下载记录。` : "所选记录已不在下载记录中。");
+    }, "取消");
 }
 let artScript, mediaPlayer, mediaEpoch = 0;
 const mediaDialog = $("#media-dialog");
@@ -742,14 +816,17 @@ function confirmPair(id, action) {
     `确认${label}`, () => savePair(action, revision, { source: id }));
 }
 function editSyncPacing(target) {
-  const label = target ? "发送间隔" : "编辑合并窗口";
-  const value = target ? syncInterval(target) : s.config.edit_window;
+  const label = target ? "频道发送间隔" : "编辑等待时间";
+  const value = target ? s.config.sync_intervals[target] : s.config.edit_window;
   const channel = target ? pair("目标频道", channelLabel(target)) : "";
   const input = `<label>${label}（秒）<input type="number" name="seconds" min="0" max="3600" step="1" value="${esc(value)}" required aria-describedby="sync-pace-hint"></label>`;
-  modal(label, channel + input + `<p class="hint" id="sync-pace-hint">设为 0 可关闭${label}。</p>`, "保存", async ({ seconds }) => {
+  modal(label, channel + input + '<p class="hint" id="sync-pace-hint">输入 0 可关闭这项等待。</p>', "保存", async ({ seconds }) => {
     await act("sync-pacing", { seconds: Number(seconds), ...(target ? { target } : {}) });
     notify(`${label}已保存`);
   });
+  const seconds = $('#fields input[name="seconds"]');
+  seconds.oninvalid = () => { $("#error").textContent = syncSecondsError; };
+  seconds.oninput = () => { $("#error").textContent = ""; };
 }
 const handlers = {
   queueFilter: (filter) => {
@@ -780,6 +857,27 @@ const handlers = {
   },
   stagedLayout: setStagedLayout,
   stagedPage: loadStaged,
+  stagedHistory: () => {
+    stagedView = "history";
+    draw();
+    return loadDownloadHistory(1);
+  },
+  stagedFiles: () => {
+    stagedView = "files";
+    draw();
+    return loadStaged(staged?.page || 1);
+  },
+  downloadHistoryPage: loadDownloadHistory,
+  downloadHistoryDetail: (id) => queueDetail("download:" + id, true),
+  clearDownloadRecord: confirmDownloadHistoryClear,
+  clearDownloadHistory: () => confirmDownloadHistoryClear(),
+  clearForwardHistory: () =>
+    modal("清空转发记录",
+      "<p>清空所有管理员共用的转发记录？清理范围是全部本地转发记录，包括这页没有显示的记录。</p>",
+      "确认清空", async () => {
+        await act("clear-forward-history", { confirmed: true });
+        notify("已清空转发记录。");
+      }, "取消"),
   previewMedia: (id) => {
     const files = staged?.items || [];
     const file = files.find((item) => item.id === id);
@@ -1071,6 +1169,9 @@ function loginScreen(message = "") {
   mappingError = "";
   staged = null;
   stagedError = "";
+  stagedView = "files";
+  downloadHistory = null;
+  downloadHistoryError = "";
   stopStagedThumbnails();
   setNavigation(false);
   if ($("#dlg").open) $("#dlg").close();

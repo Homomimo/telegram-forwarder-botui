@@ -23,6 +23,7 @@ from telegram_client import RelayMessage
 from test_monitor_tdl_fallback import photo
 
 app, SOURCE, TARGET = fixtures.app, fixtures.SOURCE, fixtures.TARGET
+ForwardLog = app.ForwardLog
 
 
 class DataDirectoryTests(unittest.TestCase):
@@ -310,7 +311,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         handler.reply = Mock()
         handler.server = SimpleNamespace(console=Console(bot, app, bot.console_data))
 
-        def request(path, payload=None, *, session=True):
+        def request(path, payload=None, *, session=True, csrf_ok=True):
             handler.path = path
             handler.headers = Message()
             handler.headers['Host'] = '203.0.113.10'
@@ -324,7 +325,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
                 handler.headers['Content-Type'] = 'application/json'
                 handler.headers['Content-Length'] = str(len(body))
                 handler.headers['X-Relay-Request'] = '1'
-                handler.headers['X-CSRF-Token'] = csrf
+                handler.headers['X-CSRF-Token'] = csrf if csrf_ok else 'invalid'
                 handler.do_POST()
             return handler.reply.call_args.args
 
@@ -360,6 +361,85 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             self.assertEqual((status, payload['tasks']['page'], payload['tasks']['total']), (200, 1, 1))
             status, _ = await asyncio.to_thread(request, '/api/state?queue_page=1&queue_page=2')
             self.assertEqual(status, 400)
+            status, _ = await asyncio.to_thread(request, '/api/download-history', session=False)
+            self.assertEqual(status, 401)
+            status, records = await asyncio.to_thread(request, '/api/download-history')
+            self.assertEqual((status, [row['id'] for row in records['items']]), (200, [own]))
+            status, _ = await asyncio.to_thread(request, '/api/clear-download-history',
+                                                {'confirmed': True, 'id': own}, csrf_ok=False)
+            self.assertEqual(status, 403)
+            status, result = await asyncio.to_thread(request, '/api/clear-download-history',
+                                                     {'confirmed': True, 'id': own})
+            self.assertEqual((status, result), (200, {'removed': 1}))
+            status, _ = await asyncio.to_thread(request, '/api/clear-forward-history', {'confirmed': True},
+                                                csrf_ok=False)
+            self.assertEqual(status, 403)
+            bot.forward_log.clear.assert_not_called()
+
+    async def test_download_history_paginates_and_checks_bulk_confirmation_scope(self):
+        from console_http import Console
+        from file_staging import FileStaging
+
+        bot = self.bot
+        root = bot.console_data
+        staging = bot.file_staging = FileStaging(bot, root, root)
+        ids = [staging.enqueue_download(61, f'https://t.me/c/{SOURCE}/{mid}') for mid in range(1, 22)]
+        late = staging.enqueue_download(61, f'https://t.me/c/{SOURCE}/100')
+        other = staging.enqueue_download(72, f'https://t.me/c/{SOURCE}/101')
+        file_id = f'{ids[0]}-1'
+        (root / f'relay-{file_id}').write_bytes(b'file')
+        with closing(staging.connect()) as db, db:
+            for job in [*ids, other]:
+                staging.finish(db, job, 'done', '已完成')
+            db.execute('INSERT INTO files VALUES(?,?,?)',
+                       (file_id, ids[0], json.dumps({'name': 'photo.jpg', 'mime': 'image/jpeg', 'size': 4})))
+        console = Console(bot, app, root)
+        with patch.object(app, 'ADMIN_IDS', [61, 72]):
+            last = await console.command('download-history', {'page': '2'}, owner=61)
+            self.assertEqual((last['page'], last['pages'], last['total']), (2, 2, 21))
+            self.assertEqual([row['id'] for row in last['items']], [ids[0]])
+            self.assertIsNotNone(last['items'][0]['finished_at'])
+            with self.assertRaisesRegex(ValueError, '请确认'):
+                await console.command('clear-download-history', {'snapshot': last['snapshot']}, owner=61)
+            for job in (other, late):
+                self.assertEqual(await console.command('clear-download-history', {'id': job, 'confirmed': True},
+                                                       owner=61), {'removed': 0})
+            with closing(staging.connect()) as db, db:
+                staging.finish(db, late, 'done', '刚完成')
+            with self.assertRaisesRegex(ValueError, '下载记录已变化'):
+                await console.command('clear-download-history', {'snapshot': last['snapshot'], 'confirmed': True},
+                                      owner=61)
+            current = await console.command('download-history', {}, owner=61)
+            self.assertEqual(await console.command('clear-download-history',
+                                                   {'snapshot': current['snapshot'], 'confirmed': True}, owner=61),
+                             {'removed': 22})
+            self.assertEqual((await console.command('download-history', {}, owner=61))['total'], 0)
+            self.assertEqual(staging.completed_job_ids(72), (other,))
+            with staging.open_media(staging.get(file_id)) as media:
+                self.assertEqual(media.read(), b'file')
+
+    async def test_clear_forward_history_requires_confirmation_and_preserves_other_data(self):
+        from console_http import Console
+
+        bot = self.bot
+        path = bot.console_data / 'history.json'
+        bot.forward_log = ForwardLog(str(path))
+        link = f'https://t.me/c/{SOURCE}/42'
+        bot.forward_log.add(link, TARGET, True, target_message_id=101)
+        await bot.task_queue.add_task(None, link, None, 61, target_chat_id=TARGET)
+        bot.monitor_message_map().remember(SOURCE, TARGET, {42: 101})
+        console = Console(bot, app, bot.console_data)
+        with patch.object(app, 'ADMIN_IDS', [61]):
+            with self.assertRaisesRegex(ValueError, '请重新登录'):
+                await console.command('clear-forward-history', {'confirmed': True})
+            with self.assertRaisesRegex(ValueError, '请确认清空'):
+                await console.command('clear-forward-history', {}, owner=61)
+            self.assertEqual(len(bot.forward_log.get_recent()), 1)
+            self.assertEqual(await console.command('clear-forward-history', {'confirmed': True}, owner=61),
+                             {'ok': True})
+        self.assertEqual(ForwardLog(str(path)).get_all(), [])
+        self.assertEqual(bot.monitor_message_map().get(SOURCE, 42, TARGET), 101)
+        self.assertEqual(bot.task_queue.queue.qsize(), 1)
 
     async def test_web_mappings_list_only_confirmed_pairs_and_requires_session(self):
         from console_http import Console, Handler
