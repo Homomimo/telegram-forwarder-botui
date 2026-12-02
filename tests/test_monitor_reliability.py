@@ -19,7 +19,8 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         timer, task = q._retry_timers.popitem()
         timer.cancel()
         q.queue.put_nowait(task)
-        return await self.process()
+        with patch.object(app.time, 'time', return_value=task.ready_at):
+            return await self.process()
 
     async def test_bot_only_updates_and_dual_account_album(self):
         bot = self.bot.client

@@ -113,8 +113,9 @@ class FollowupAuditTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         timer, delayed = q._retry_timers.popitem()
         timer.cancel()
         self.assertIs(delayed, task)
-        q._schedule_retry(task, 0)
-        await asyncio.sleep(0.01)
+        with patch.object(app.time, 'time', return_value=task.ready_at):
+            q._schedule_retry(task, 0)
+            await asyncio.sleep(0.01)
         self.assertEqual(q.queue.qsize(), 1)
         self.assertFalse(q._retry_timers)
         self.assertEqual(await q.stop_tdl_tasks(), (False, 1))
