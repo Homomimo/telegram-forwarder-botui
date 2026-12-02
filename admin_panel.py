@@ -733,6 +733,28 @@ class AdminPanel:
             await self._file_history(s, int(args[0]))
         elif action == 'job':
             await self._file_job(s, int(args[0]))
+        elif action in ('clear-history', 'clear-record'):
+            cancel = s.queue_return
+            if action == 'clear-record':
+                job = int(args[0])
+                try:
+                    if staging.job(s.owner, job).state != 'done':
+                        raise ValueError('只能清理已完成的下载记录。')
+                except ValueError as exc:
+                    await self._file_job_list(s, f'❌ {exc}')
+                    return
+                job_ids = (job,)
+                description = f'清理已完成的下载记录 #{job}。'
+                cancel = f'files:job:{job}'
+            else:
+                job_ids = staging.completed_job_ids(s.owner)
+                if not job_ids:
+                    await self._file_job_list(s, '暂无可清理的下载记录。')
+                    return
+                description = f'清理你的 {len(job_ids)} 条已完成下载记录。'
+            await self._confirm(s, ('clear-download-history', *map(str, job_ids)),
+                                description + ' 已暂存的文件可继续在「暂存文件列表」管理。',
+                                ok_label='确认清理', cancel_action=cancel)
         elif action == 'links':
             job = int(args[0])
             try:
@@ -1136,7 +1158,11 @@ class AdminPanel:
 
     async def _file_history(self, s, page, notice=''):
         page_size = 5
-        records = self.bot.file_staging.completed_jobs(s.owner, page_size + 1, (page - 1) * page_size)
+        staging = self.bot.file_staging
+        records = staging.completed_jobs(s.owner, page_size + 1, (page - 1) * page_size)
+        if page > 1 and not records:
+            page = 1
+            records = staging.completed_jobs(s.owner, page_size + 1, 0)
         lines = ['📥 下载记录', '']
         if notice:
             lines.append(notice)
@@ -1160,6 +1186,8 @@ class AdminPanel:
             nav.append(('下一页', f'files:history:{page + 1}'))
         if nav:
             rows.append(nav)
+        if records:
+            rows.append([('清理全部记录…', 'files:clear-history')])
         s.queue_return = f'files:history:{page}'
         rows.extend([[('查看任务队列', 'queue:download:1'), ('返回下载暂存', 'files:downloads')], BACK])
         await self._screen(s, '\n'.join(lines), rows)
@@ -1189,7 +1217,7 @@ class AdminPanel:
         if record.state == 'done':
             if not s.queue_return.startswith('files:history:'):
                 s.queue_return = 'files:history:1'
-            rows.append([('🔄 重新下载…', f'files:restart:{job}')])
+            rows.append([('🔄 重新下载…', f'files:restart:{job}'), ('清理这条记录…', f'files:clear-record:{job}')])
         if record.link or record.plan.get('links') or record.plan.get('range'):
             rows.append([('查看原帖链接', f'files:links:{job}')])
         rows.append([('刷新', f'files:job:{job}'), self._file_job_back(s)])
@@ -1642,6 +1670,20 @@ class AdminPanel:
                 await result(str(exc))
             else:
                 await result(f'✅ 已清理 {removed} 条源帖映射。')
+            return
+        if cmd[0] == 'clear-download-history':
+            staging = self.bot.file_staging
+            if staging is None:
+                await result('文件暂存区尚未配置。')
+                return
+            try:
+                removed = staging.clear_completed_jobs(s.owner, tuple(map(int, cmd[1:])))
+            except (OSError, sqlite3.Error):
+                logger.warning('清理下载记录失败', exc_info=True)
+                await result('下载记录暂时无法清理，请稍后重试。')
+                return
+            notice = f'✅ 已清理 {removed} 条下载记录。' if removed else '所选记录已不在下载记录中。'
+            await self._file_job_list(s, notice)
             return
         if cmd[:2] == ('/monitor', 'add'):
             result = partial(result, receipt_kind='command')

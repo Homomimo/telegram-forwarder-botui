@@ -549,6 +549,68 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(f'下载 #{other}', self.page.raw_text)
         self.assertNotIn(f'下载 #{failed}', self.page.raw_text)
 
+    async def test_clear_one_download_record_requires_confirmation_and_keeps_files(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        job = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/15')
+        file_id = f'{job}-15'
+        (root / f'relay-{file_id}').write_bytes(b'file')
+        with closing(staging.connect()) as db, db:
+            staging.finish(db, job, 'done', '已完成')
+            db.execute('INSERT INTO files VALUES(?,?,?)',
+                       (file_id, job, json.dumps({'name': 'photo.jpg', 'mime': 'image/jpeg', 'size': 4})))
+
+        await self.click('📥 下载暂存')
+        await self.click('下载记录')
+        await self.click(f'下载 #{job} 详情')
+        await self.click('清理这条记录…')
+        self.assertEqual(staging.job(UID, job).state, 'done')
+        await self.click('取消')
+        self.assertEqual(staging.job(UID, job).state, 'done')
+        await self.click('清理这条记录…')
+        confirmation = self.button('确认清理')
+        await self.click('确认清理')
+        self.assertIn('已清理 1 条下载记录', self.page.raw_text)
+        self.assertIn('暂无已完成的下载', self.page.raw_text)
+        self.assertEqual(staging.completed_job_ids(UID), ())
+        self.assertTrue((await self.hit(confirmation)).answer.await_args.kwargs['alert'])
+        with staging.open_media(staging.get(file_id)) as media:
+            self.assertEqual(media.read(), b'file')
+
+    async def test_clear_all_download_records_uses_confirmed_owner_snapshot(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/15'
+        own = [staging.enqueue_download(UID, link) for _ in range(6)]
+        late = staging.enqueue_download(UID, link)
+        other = staging.enqueue_download(UID + 1, link)
+        failed = staging.enqueue_download(UID, link)
+        paused = staging.enqueue_download(UID, link)
+        with closing(staging.connect()) as db, db:
+            for job in [*own, other]:
+                staging.finish(db, job, 'done', '已完成')
+            staging.finish(db, failed, 'failed', '下载失败')
+            staging.finish(db, paused, 'paused', '')
+            legacy = db.execute("INSERT INTO jobs(owner,kind,state,payload) VALUES(?,'publish','done','{}')",
+                                (UID,)).lastrowid
+        self.assertEqual(staging.clear_completed_jobs(UID, (late, other, failed, paused, legacy)), 0)
+
+        await self.click('📥 下载暂存')
+        await self.click('下载记录')
+        await self.click('下一页')
+        await self.click('清理全部记录…')
+        self.assertIn('6 条已完成下载记录', self.page.raw_text)
+        with closing(staging.connect()) as db, db:
+            staging.finish(db, late, 'done', '已完成')
+        await self.click('确认清理')
+        self.assertIn('已清理 6 条下载记录', self.page.raw_text)
+        self.assertTrue(self.button(f'下载 #{late} 详情'))
+        self.assertEqual(staging.completed_job_ids(UID), (late,))
+        self.assertEqual(staging.completed_job_ids(UID + 1), (other,))
+        self.assertEqual(staging.job(UID, failed).state, 'failed')
+        self.assertEqual(staging.job(UID, paused).state, 'paused')
+        self.assertIn(legacy, [record.id for record in staging.recent(UID)])
+
     async def test_range_download_matches_name_and_id_and_confirms_album_boundary(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)
