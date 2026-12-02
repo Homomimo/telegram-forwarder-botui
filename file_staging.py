@@ -203,6 +203,19 @@ class FileStaging:
             "ORDER BY finished_at DESC,id DESC LIMIT ? OFFSET ?", (owner, limit, offset),
         )
 
+    def completed_job_ids(self, owner):
+        with closing(self.connect()) as db:
+            return tuple(job for (job,) in db.execute(
+                "SELECT id FROM jobs WHERE owner=? AND kind='download' AND state='done'", (owner,)))
+
+    def clear_completed_jobs(self, owner, job_ids):
+        scope = ("owner=? AND kind='download' AND state='done' "
+                 "AND id IN (SELECT value FROM json_each(?))")
+        params = (owner, json.dumps(job_ids))
+        with closing(self.connect()) as db, db:
+            db.execute('DELETE FROM download_parts WHERE job IN (SELECT id FROM jobs WHERE ' + scope + ')', params)
+            return db.execute('DELETE FROM jobs WHERE ' + scope, params).rowcount
+
     def job(self, owner, job):
         rows = self._jobs("WHERE owner=? AND id=? AND kind='download'", (owner, job))
         if not rows:
