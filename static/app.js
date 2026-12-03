@@ -214,6 +214,7 @@ async function queueDetail(key, inHistory = false) {
         content += pair("源消息 ID", item.message_id);
         if (item.created_at) content += pair("编辑入队时间", new Date(item.created_at * 1000).toLocaleString());
         content += `<p>${esc(item.reason)}</p>`;
+        content += btn("clearHeldEdit", "清理这条待映射编辑…", "", id);
       } else if (item.bucket === "review") {
         if (item.confirmed != null) content += pair("已确认送达", `${item.confirmed}/${item.count} 条`);
         if (item.target_url) content += pair("核对位置", "打开目标频道", telegramTaskLink(item.target_url));
@@ -315,6 +316,11 @@ function draw() {
       content = '<p class="hint" role="status">正在读取源帖映射…</p>';
     }
     const clear = mappings?.total && !mappingError ? btn("clearMappings", "清理全部映射…") : "";
+    if (mappings && !mappingError) {
+      const days = mappings.retention_days;
+      body += card("映射保留", pair("保留时间", days ? `${days} 天` : "永久保留"),
+        btn("mappingRetention", "设置映射保留天数…"));
+    }
     body += card("已确认映射", content, btn("mappingPage", "刷新", "", mappings?.page || 1) + clear);
   } else if (page === "staged") {
     body = stagedView === "history" ? renderDownloadHistory(table) : renderStaged();
@@ -910,6 +916,33 @@ const handlers = {
       "确认关闭", () => savePair("deactivate", revision));
   },
   mappingPage: (id) => loadMappings(id),
+  mappingRetention: () => {
+    if (!mappings || mappingError) return;
+    const previous = mappings.retention_days, currentPage = mappings.page;
+    modal(
+      "设置映射保留天数",
+      `<label>保留天数<input name="days" type="number" min="0" max="36500" step="1" required value="${esc(previous)}"></label>` +
+      "<p>从目标帖确认送达时计算。填 0 可永久保留。启用自动清理时，超过保留期的旧帖将无法继续同步编辑。</p>",
+      "确认保存",
+      async ({ days }) => {
+        await act("mapping-retention", { days: Number(days), previous, confirmed: true });
+        await loadMappings(currentPage);
+        notify("映射保留天数已保存");
+      },
+      "取消",
+    );
+  },
+  clearHeldEdit: (id) =>
+    modal(
+      "清理待映射编辑",
+      `<p>清理待映射编辑 #${esc(id)}？这次编辑将不再等待自动同步。</p>`,
+      "确认清理",
+      async () => {
+        await act("clear-held-edit", { id, confirmed: true });
+        notify("已清理这条待映射编辑");
+      },
+      "取消",
+    ),
   clearMappings: () =>
     modal(
       "清理全部源帖映射",

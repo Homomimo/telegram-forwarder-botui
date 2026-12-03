@@ -248,8 +248,10 @@ class AdminPanel:
     async def mappings_view(self, page):
         result = await self.bot.list_monitor_mappings(page)
         page, pages = result['page'], result['pages']
+        days = result['retention_days']
+        retention = f'{days} 天' if days else '永久保留'
         lines = ['自动复制的源帖映射', '查看已确认自动复制的源帖及其对应的目标帖。点击链接可打开对应消息。',
-                 f"第 {page}/{pages} 页 · 共 {result['total']} 条"]
+                 f'映射保留：{retention}', f"第 {page}/{pages} 页 · 共 {result['total']} 条"]
         for row in result['rows']:
             links = []
             for side, label in (('source', '源帖'), ('target', '目标帖')):
@@ -269,6 +271,7 @@ class AdminPanel:
         buttons = [navigation] if navigation else []
         if result['total']:
             buttons.append([('🗑 清理全部映射…', 'ask:mapclear')])
+        buttons.append([('设置映射保留天数…', f'mapretention:{page}')])
         buttons.append([('🔄 刷新', f'mappings:{page}'), *BACK])
         return '\n\n'.join(lines), buttons
 
@@ -524,6 +527,10 @@ class AdminPanel:
             job = action.partition(':')[2]
             await self._confirm(s, ('/queue', 'done', job),
                                 f'标记转发 #{job} 已核对。请先检查目标频道。')
+        elif action.startswith('queue-clear-held:'):
+            job = int(action.rsplit(':', 1)[1])
+            await self._confirm(s, ('clear-held-edit', job),
+                                f'清理待映射编辑 #{job}？这次编辑将不再等待自动同步。')
         elif action.startswith('repair:'):
             _, verb, job = action.split(':')
             await self._review_action(s, verb, int(job))
@@ -535,6 +542,8 @@ class AdminPanel:
         elif action.startswith('mappings:'):
             text, rows = await self.mappings_view(int(action.partition(':')[2]))
             await self._screen(s, text, rows, parse_mode='html')
+        elif action.startswith('mapretention:'):
+            await self._mapping_retention_input(s, int(action.split(':')[1]))
         elif action == 'channels':
             await self._channels_view(s)
         elif action == 'syncpace':
@@ -647,6 +656,17 @@ class AdminPanel:
             s, PROMPT + '请回复秒数，输入 0 可关闭这项等待。', '\n'.join(lines),
             cancel_action=f'syncpace-targets:{page}' if target else 'syncpace',
         )
+
+    async def _mapping_retention_input(self, s, page, *, notice=''):
+        async with self.bot._monitor_db_lock:
+            days = self.bot.monitor_mapping_retention()
+        s.stage, s.guard = 'mapping-retention', (page, days)
+        current = f'{days} 天' if days else '永久保留'
+        text = f'映射保留天数\n\n当前：{current}。从目标帖确认送达时开始计算。'
+        if notice:
+            text += '\n' + notice
+        await self._prompt_with_cancel(s, PROMPT + '请回复 0 到 36500 之间的整数，0 表示永久保留。',
+                                       text, cancel_action=f'mappings:{page}')
 
     async def _system_view(self, s):
         async with self._version_lock:
@@ -1172,6 +1192,7 @@ class AdminPanel:
             if task['created_at']:
                 lines.append(f'编辑入队时间：{self._format_timestamp(task["created_at"])}')
             lines.append(task['reason'])
+            controls.append(('清理这条待映射编辑…', f'queue-clear-held:{job}'))
         elif task['bucket'] == 'review':
             review = self.journal.review(job)
             marker = (self.bot.review_placeholders.get(job)
@@ -1556,6 +1577,17 @@ class AdminPanel:
         if value == '取消':
             await result('已取消。', receipt_kind='command')
             return
+        if stage == 'mapping-retention':
+            page, previous = s.guard
+            if not re.fullmatch(r'[0-9]{1,5}', value) or int(value) > 36500:
+                await self._mapping_retention_input(s, page, notice='请输入 0 到 36500 之间的整数。')
+                return
+            days = int(value)
+            label = f'保留 {days} 天' if days else '永久保留'
+            await self._confirm(s, ('set-mapping-retention', days, previous, page),
+                                f'将源帖映射设为{label}？启用自动清理时，超过保留期的旧帖将无法继续同步编辑。',
+                                event=event, ok_label='确认保存', cancel_action=f'mappings:{page}')
+            return
         if stage == 'syncpace-input':
             target, page = s.guard
             try:
@@ -1772,6 +1804,25 @@ class AdminPanel:
                 await result(str(exc))
             else:
                 await result(f'✅ 已清理 {removed} 条源帖映射。')
+            return
+        if cmd[0] == 'clear-held-edit':
+            try:
+                self.bot.task_queue.clear_held_edit(cmd[1])
+                notice = '✅ 已清理这条待映射编辑。'
+            except ValueError as exc:
+                notice = str(exc)
+            await self._queue_panel(s, 'held', int(s.queue_return.rsplit(':', 1)[1]), notice=notice)
+            return
+        if cmd[0] == 'set-mapping-retention':
+            days, previous, page = cmd[1:]
+            try:
+                await self.bot.set_monitor_mapping_retention(days, previous=previous)
+            except ValueError as exc:
+                await self._mapping_retention_input(s, page, notice=str(exc))
+            else:
+                s.stage, s.guard = '', None
+                text, rows = await self.mappings_view(page)
+                await self._screen(s, '✅ 映射保留天数已保存。\n\n' + text, rows, parse_mode='html')
             return
         if cmd[0] == 'clear-download-history':
             staging = self.bot.file_staging

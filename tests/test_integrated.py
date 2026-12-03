@@ -517,6 +517,63 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         handler.server.console.dispatch.assert_called_once_with('clear-mappings', {'confirmed': True})
         handler.reply.assert_called_with(200, result)
 
+    async def test_web_held_edit_clear_rejects_stale_id_and_preserves_mapping(self):
+        from console_http import Console
+
+        bot, queue = self.bot, self.bot.task_queue
+        queue.running = True
+        console = Console(bot, app, bot.console_data)
+        def hold():
+            task = app.ForwardTask(None, f'https://t.me/c/{SOURCE}/42', None, 1, TARGET,
+                                   mode='monitor_edit', source_chat_id=SOURCE, message_ids=[42])
+            queue.note_early_edit(task)
+            return task.job_id
+
+        old = hold()
+        with self.assertRaisesRegex(ValueError, '请确认'):
+            await console.command('clear-held-edit', {'id': old})
+        current = hold()
+        with self.assertRaisesRegex(ValueError, '已变化'):
+            await console.command('clear-held-edit', {'id': old, 'confirmed': True})
+        self.assertEqual(next(iter(queue.held_edits()))[1].job_id, current)
+        bot.monitor_message_map().remember(SOURCE, TARGET, {42: 542})
+        self.assertEqual(await console.command('clear-held-edit', {'id': current, 'confirmed': True}), {'ok': True})
+        self.assertEqual(list(queue.held_edits()), [])
+        self.assertEqual(queue.journal.restore(), [])
+        self.assertEqual(bot.monitor_message_map().get(SOURCE, 42, TARGET), 542)
+
+    async def test_web_mapping_retention_wakes_cleanup_and_persists(self):
+        from console_http import Console
+
+        bot = self.bot
+        bot.task_queue.running = True
+        console = Console(bot, app, bot.console_data)
+        mappings = bot.monitor_message_map()
+        mappings.remember(SOURCE, TARGET, {1: 101, 2: 102})
+        with mappings.db:
+            mappings.db.execute('UPDATE monitor_messages SET confirmed_at=confirmed_at-3*86400 WHERE source_message_id=1')
+        previous = bot.monitor_mapping_retention()
+        with self.assertRaisesRegex(ValueError, '请确认'):
+            await console.command('mapping-retention', {'days': 0, 'previous': previous})
+        await console.command('mapping-retention', {'days': 0, 'previous': previous, 'confirmed': True})
+        bot._monitor_cleanup_task = asyncio.create_task(bot.monitor_cleanup_loop())
+        await asyncio.sleep(0)
+        self.assertEqual(mappings.get(SOURCE, 1, TARGET), 101)
+        with self.assertRaisesRegex(ValueError, '已变化'):
+            await console.command('mapping-retention', {'days': 1, 'previous': 30, 'confirmed': True})
+        with self.assertRaisesRegex(ValueError, '整数'):
+            await console.command('mapping-retention', {'days': True, 'previous': 0, 'confirmed': True})
+        await console.command('mapping-retention', {'days': 1, 'previous': 0, 'confirmed': True})
+        async def wait_for_prune():
+            while mappings.get(SOURCE, 1, TARGET) is not None:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(wait_for_prune(), 3)
+        self.assertEqual(mappings.get(SOURCE, 2, TARGET), 102)
+        self.assertEqual(mappings.copy_state(SOURCE, 1, TARGET), app.TaskStatus.COMPLETED)
+        with closing(app.MonitorMessageMap(app.MONITOR_MAP_FILE)) as reopened:
+            self.assertEqual(reopened.retention_days(7), 1)
+        self.assertEqual((await console.command('mappings', {'page': '1'}))['retention_days'], 1)
+
     async def test_name_shared_between_bot_and_web_without_changing_routing(self):
         from console_http import Console
 

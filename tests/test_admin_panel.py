@@ -373,6 +373,46 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('暂无已确认的源帖映射', self.page.raw_text)
         self.assertNotIn('ask:mapclear', self.session.choices.values())
 
+    async def test_bot_saves_mapping_retention_only_after_confirmation(self):
+        await self.click('🔗 源帖映射')
+        self.assertIn('永久保留', self.page.raw_text)
+        await self.click('设置映射保留天数…')
+        await self.reply('36501')
+        self.assertEqual(self.bot.monitor_mapping_retention(), 0)
+        await self.reply('30')
+        self.assertEqual(self.bot.monitor_mapping_retention(), 0)
+        await self.click('取消')
+        self.assertIn('永久保留', self.page.raw_text)
+        await self.click('设置映射保留天数…')
+        await self.reply('30')
+        await self.click('确认保存')
+        self.assertIn('映射保留：30 天', self.page.raw_text)
+        self.assertEqual(self.bot.monitor_mapping_retention(), 30)
+
+    async def test_bot_clears_only_confirmed_held_edit(self):
+        queue = self.bot.task_queue
+        def held(mid):
+            task = app.ForwardTask(None, f'https://t.me/c/{SOURCE}/{mid}', None, UID, TARGET,
+                                   mode='monitor_edit', source_chat_id=SOURCE, message_ids=[mid])
+            queue.note_early_edit(task)
+            return task
+
+        first, other = held(51), held(52)
+        await self.text('/queue')
+        await self.click('待映射编辑 2 项')
+        await self.click(f'转发 #{first.job_id} 详情')
+        await self.click('清理这条待映射编辑…')
+        await self.click('取消')
+        self.assertEqual(len(queue.held_edits()), 2)
+        await self.text('/queue')
+        await self.click('待映射编辑 2 项')
+        await self.click(f'转发 #{first.job_id} 详情')
+        await self.click('清理这条待映射编辑…')
+        await self.click('确认执行')
+        self.assertIn('已清理这条待映射编辑', self.page.raw_text)
+        self.assertEqual([edit.job_id for _, edit in queue.held_edits()], [other.job_id])
+        self.assertEqual([(job, state) for job, state, _ in queue.journal.restore()], [(other.job_id, 'early')])
+
     async def test_bot_can_add_activate_and_pause_channel_pair(self):
         await self.click('📡 频道管理')
         await self.click('🔀 频道配对')

@@ -210,6 +210,10 @@ class TaskJournal:
             with self.open() as db:
                 db.executemany('DELETE FROM jobs WHERE id=?', ids)
 
+    def discard_held_edit(self, job_id):
+        with self.open() as db:
+            return bool(db.execute("DELETE FROM jobs WHERE id=? AND state='early'", (job_id,)).rowcount)
+
     def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=()):
         with self.open() as db:
             inactive = ' AND id IS NOT ? AND id NOT IN (SELECT value FROM json_each(?))'
