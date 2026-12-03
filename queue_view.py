@@ -60,7 +60,8 @@ def held_edit_row(bot, key, edit):
                 status=QUEUE_FILTERS['held'], bucket='held', source=bot.source_channel_label(link, source),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=link,
                 message_id=mid, created_at=edit.created_at, progress='',
-                reason='尚未建立源帖与目标帖的映射。建立映射后会自动入队，同步源帖最新版本。')
+                reason='原帖已经改过了，Bot 还不知道要更新目标频道里的哪一条帖子。'
+                       '找到对应的目标帖后，Bot 会自动同步原帖的最新内容。')
 
 
 def forward_task(bot, job):

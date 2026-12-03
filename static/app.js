@@ -59,10 +59,10 @@ function markedId(id) {
   const n = Number(id);
   return String(n > 0 ? -(1000000000000 + n) : n);
 }
-const secondsLabel = (seconds) => seconds ? `${seconds} 秒` : "已关闭";
+const secondsLabel = (seconds) => seconds ? `${seconds} 秒` : "不等待";
 const syncSendHint = "同一个目标频道，两次自动发送或更新至少隔这么久。一个相册算一次。每个频道单独计时。";
-const syncEditHint = "源帖每改一次，就重新计时。等这段时间里没有再改，Bot 就同步最新版本。";
-const syncSecondsError = "请输入 0 到 3600 之间的整数，单位是秒。";
+const syncEditHint = "原帖每改一次，就重新计时。等这段时间里没有再改，Bot 就同步最新内容。";
+const syncSecondsError = "请输入 0 到 3600 之间的整数，单位为秒。";
 function channelLabel(id) {
   if (!id) return "未设置";
   const marked = markedId(id);
@@ -179,7 +179,7 @@ function renderQueue(view, table) {
   if (view.download_paused && downloadControls) indicators.push("下载队列当前暂停。");
   if (view.followups && (queueFilter === "all" || queueFilter === "forward")) indicators.push(`已合并后续编辑 ${view.followups} 项。`);
   const pager = totalPages > 1 ? `<div class="actions">${queuePage > 1 ? btn("queuePage", "上一页", "", queuePage - 1) : ""}<span>第 ${queuePage}/${totalPages} 页</span>${queuePage < totalPages ? btn("queuePage", "下一页", "", queuePage + 1) : ""}</div>` : "";
-  const empty = queueFilter === "held" ? "当前没有待映射编辑。" :
+  const empty = queueFilter === "held" ? "目前没有等待同步的编辑。" :
     queueFilter === "download" && !view.downloads_configured ? "文件暂存区尚未配置。" : "当前筛选下队列为空。";
   const summary = `执行中 ${counts.active} 项 · 排队 ${counts.waiting} 项 · 已暂停 ${counts.paused} 项 · 待核对 ${counts.review} 项`;
   return `<div class="actions" role="group" aria-label="任务筛选">${tabs}</div><p class="hint">${queueFilter === "all" ? "" : "队列总计 · "}${summary}</p>${indicators.length ? '<p class="note">' + indicators.map(esc).join(" ") + "</p>" : ""}${table(["任务", "状态", "来源", "目标", "操作"], rows, empty)}${pager}<div class="actions">${btn("queueRefresh", "刷新")}${pause}</div>`;
@@ -208,11 +208,11 @@ async function queueDetail(key, inHistory = false) {
     if (!response.ok) throw Error(item.error || "任务详情暂不可用");
     let content = pair("类型", item.label) + pair("来源", item.source || "—");
     if (type === "forward") {
-      content += pair("目标", item.target, telegramTaskLink(item.target_url));
+      content += pair(item.bucket === "held" ? "目标频道" : "目标", item.target, telegramTaskLink(item.target_url));
       if (item.link) content += pair("原帖链接", item.link, telegramTaskLink(item.link));
       if (item.bucket === "held") {
-        content += pair("源消息 ID", item.message_id);
-        if (item.created_at) content += pair("编辑入队时间", new Date(item.created_at * 1000).toLocaleString());
+        content += pair("原帖消息 ID", item.message_id);
+        if (item.created_at) content += pair("开始等待时间", new Date(item.created_at * 1000).toLocaleString());
         content += `<p>${esc(item.reason)}</p>`;
         content += btn("clearHeldEdit", "清理这条待映射编辑…", "", id);
       } else if (item.bucket === "review") {
@@ -318,8 +318,8 @@ function draw() {
     const clear = mappings?.total && !mappingError ? btn("clearMappings", "清理全部映射…") : "";
     if (mappings && !mappingError) {
       const days = mappings.retention_days;
-      body += card("映射保留", pair("保留时间", days ? `${days} 天` : "永久保留"),
-        btn("mappingRetention", "设置映射保留天数…"));
+      body += card("映射保留时间", pair("当前设置", days ? `保留 ${days} 天` : "永久保留"),
+        btn("mappingRetention", "设置映射保留天数"));
     }
     body += card("已确认映射", content, btn("mappingPage", "刷新", "", mappings?.page || 1) + clear);
   } else if (page === "staged") {
@@ -337,13 +337,13 @@ function draw() {
     ), "尚未配置频道配对。"), `<div class="actions">${btn("addPair", "新增配对")}${modeAction}</div>`);
   } else {
     const intervals = Object.entries(config.sync_intervals).map(([target, seconds]) =>
-      `<tr><td>${esc(channelLabel(target))}</td><td>${secondsLabel(seconds)}</td><td>${btn("syncInterval", "修改", "", target)}</td></tr>`
+      `<tr><td>${esc(channelLabel(target))}</td><td>${secondsLabel(seconds)}</td><td>${btn("syncInterval", "设置间隔", "", target)}</td></tr>`
     );
     body += card("自动同步",
       `<h3>频道发送间隔</h3><p class="hint">${syncSendHint}</p>` +
-      table(["目标频道", "发送间隔", "操作"], intervals, "尚未配置目标频道。") +
-      `<div class="pair channel"><span>编辑等待时间</span><div class="actions"><span>${secondsLabel(config.edit_window)}</span>${btn("editWindow", "修改")}</div></div>` +
-      `<p class="hint">${syncEditHint}</p><p class="hint">与 Bot 的 <code>/syncpace</code> 共用设置，保存后立即生效。Telegram 要求等待更久时，以更晚的时间为准。</p>`
+      table(["目标频道", "发送间隔", "操作"], intervals, "还没有设置目标频道。配置默认目标或频道配对后，就可以在这里设置发送间隔。") +
+      `<h3>编辑等待时间</h3><div class="pair channel"><span>所有频道</span><div class="actions"><span>${secondsLabel(config.edit_window)}</span>${btn("editWindow", "设置编辑等待时间")}</div></div>` +
+      `<p class="hint">${syncEditHint}</p><p class="hint">保存后立即生效，Bot 和 WebUI 共用设置。Telegram 要求等得更久时，以 Telegram 的等待时间为准。</p>`
     );
     body += card(
       "默认目标频道",
@@ -826,14 +826,17 @@ function confirmPair(id, action) {
     `确认${label}`, () => savePair(action, revision, { source: id }));
 }
 function editSyncPacing(target) {
-  const label = target ? "频道发送间隔" : "编辑等待时间";
+  const title = target ? "设置频道发送间隔" : "设置编辑等待时间";
+  const label = target ? "发送间隔" : "编辑等待时间";
   const value = target ? s.config.sync_intervals[target] : s.config.edit_window;
-  const channel = target ? pair("目标频道", channelLabel(target)) : "";
+  const scope = target ? pair("目标频道", channelLabel(target)) : '<p class="hint">适用于所有频道</p>';
+  const hint = target ? "填 0 表示这个频道不额外等待。" : "填 0 表示收到编辑后直接安排同步。";
+  const channel = target ? s.channel_names?.[target] || target : "";
   const input = `<label>${label}（秒）<input type="number" name="seconds" min="0" max="3600" step="1" value="${esc(value)}" required aria-describedby="sync-pace-hint"></label>`;
-  modal(label, channel + input + '<p class="hint" id="sync-pace-hint">输入 0 可关闭这项等待。</p>', "保存", async ({ seconds }) => {
+  modal(title, scope + input + `<p class="hint" id="sync-pace-hint">${hint}</p>`, "保存", async ({ seconds }) => {
     await act("sync-pacing", { seconds: Number(seconds), ...(target ? { target } : {}) });
-    notify(`${label}已保存`);
-  });
+    notify(target ? `${channel}的发送间隔已保存。` : "编辑等待时间已保存。");
+  }, "取消");
   const seconds = $('#fields input[name="seconds"]');
   seconds.oninvalid = () => { $("#error").textContent = syncSecondsError; };
   seconds.oninput = () => { $("#error").textContent = ""; };
@@ -921,25 +924,29 @@ const handlers = {
     const previous = mappings.retention_days, currentPage = mappings.page;
     modal(
       "设置映射保留天数",
-      `<label>保留天数<input name="days" type="number" min="0" max="36500" step="1" required value="${esc(previous)}"></label>` +
-      "<p>从目标帖确认送达时计算。填 0 可永久保留。启用自动清理时，超过保留期的旧帖将无法继续同步编辑。</p>",
+      `<label>保留天数<input id="mappingRetentionDays" name="days" type="number" min="0" max="36500" step="1" required value="${esc(previous)}"></label>` +
+      "<p>从 Bot 确认目标帖已发出时开始算。填 0 可以永久保留。</p>" +
+      "<p>缩短保留时间后，已经超过新期限的记录会在接下来的检查中清理。帖子会保留，Bot 将无法再通过这些记录找到目标帖来同步编辑。</p>",
       "确认保存",
       async ({ days }) => {
         await act("mapping-retention", { days: Number(days), previous, confirmed: true });
         await loadMappings(currentPage);
-        notify("映射保留天数已保存");
+        notify("已保存。Bot 和 WebUI 都会使用这个设置。");
       },
       "取消",
     );
+    const input = $("#mappingRetentionDays");
+    input.oninvalid = () => input.setCustomValidity("请输入 0 到 36500 之间的整数。");
+    input.oninput = () => input.setCustomValidity("");
   },
   clearHeldEdit: (id) =>
     modal(
       "清理待映射编辑",
-      `<p>清理待映射编辑 #${esc(id)}？这次编辑将不再等待自动同步。</p>`,
+      "<p>清理这条等待记录吗？清理后，Bot 就不会再为这条记录补同步。原帖、目标帖和其他任务都会保留。</p>",
       "确认清理",
       async () => {
         await act("clear-held-edit", { id, confirmed: true });
-        notify("已清理这条待映射编辑");
+        notify("已清理这条等待记录。");
       },
       "取消",
     ),

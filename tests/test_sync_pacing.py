@@ -38,7 +38,10 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             await self.bot.run_admin_action(event, ['/syncpace'], respond)
         self.journal.close()
         self.assertEqual([self.journal.sync_pacing(t)[0] for t in (TARGET, other, 0)], [5, 12, 3])
-        self.assertIn('编辑等待时间 3 秒', respond.await_args.args[0])
+        summary = respond.await_args.args[0]
+        self.assertIn(f'{TARGET}　5 秒', summary)
+        self.assertIn(f'{other}　12 秒', summary)
+        self.assertIn('编辑等待时间\n所有频道　3 秒', summary)
 
     async def test_target_interval_is_independent_and_album_is_one_queued_write(self):
         client = self.bot.client
@@ -218,7 +221,9 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             await console.command('sync-pacing', {'seconds': 4}, owner=9)
             await self.bot.run_admin_action(event, ['/syncpace'], respond)
             summary = respond.await_args.args[0]
-            self.assertIn('编辑等待时间 4 秒', summary)
+            self.assertIn(f'{TARGET}　8 秒', summary)
+            self.assertIn(f'{other}　12 秒', summary)
+            self.assertIn('编辑等待时间\n所有频道　4 秒', summary)
             config = (await console.command('state', {}, owner=9))['config']
             self.assertEqual(config['sync_intervals'], {str(TARGET): 8, str(other): 12})
             for payload in ({'seconds': True}, {'seconds': -1}, {'seconds': 3601}, {'seconds': 2.5},

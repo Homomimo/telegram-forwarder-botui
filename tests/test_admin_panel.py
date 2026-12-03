@@ -196,16 +196,22 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sync_pacing_command_and_channel_menu_open_same_panel_and_save(self):
         journal = self.bot.task_queue.journal
+        other = TARGET + 1
+        self.bot.channel_pairs = {SOURCE: (other, True, 0)}
+        self.bot.channel_names.update({TARGET: '新闻归档', other: '图片备份'})
+        self.bot.set_sync_pacing(other, 12)
         await self.text('/syncpace')
         initial = self.page.raw_text
         self.assertIn('自动同步设置', initial)
-        self.assertIn('编辑等待时间 已关闭', initial)
+        self.assertIn(f'新闻归档（{TARGET}）　不等待', initial)
+        self.assertIn(f'图片备份（{other}）　12 秒', initial)
+        self.assertIn('编辑等待时间\n所有频道　不等待', initial)
         await self.click('返回频道管理')
         await self.click('自动同步设置')
         self.assertEqual(self.page.raw_text, initial)
 
         await self.click('设置频道发送间隔')
-        await self.click(f'{TARGET} · 已关闭')
+        await self.click(f'新闻归档（{TARGET}） · 不等待')
         self.assertIn('请回复秒数，输入 0 可关闭这项等待。', self.session.prompt.raw_text)
         await self.reply('3601')
         self.assertIn('请输入 0 到 3600 之间的整数，单位是秒。',
@@ -213,21 +219,50 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(journal.sync_pacing(TARGET)[0], 0)
         await self.reply('5')
         self.assertIn('频道发送间隔已保存', self.page.raw_text)
-        self.assertTrue(self.button(f'{TARGET} · 5 秒'))
+        self.assertTrue(self.button(f'新闻归档（{TARGET}） · 5 秒'))
         self.assertEqual(journal.sync_pacing(TARGET)[0], 5)
 
         await self.click('返回自动同步设置')
         await self.click('设置编辑等待时间')
         await self.reply('3')
         self.assertIn('编辑等待时间已保存', self.page.raw_text)
-        self.assertIn('编辑等待时间 3 秒', self.page.raw_text)
+        self.assertIn('编辑等待时间\n所有频道　3 秒', self.page.raw_text)
+        self.assertIn(f'新闻归档（{TARGET}）　5 秒', self.page.raw_text)
         await self.text('/syncpace edit 0')
         await self.text(f'/syncpace -100{TARGET} 8')
         self.assertEqual((journal.sync_pacing(0)[0], journal.sync_pacing(TARGET)[0]), (0, 8))
         await self.text('/syncpace')
-        self.assertEqual(self.page.raw_text, initial)
+        self.assertEqual(self.page.raw_text, initial.replace(f'新闻归档（{TARGET}）　不等待', f'新闻归档（{TARGET}）　8 秒'))
         await self.click('设置频道发送间隔')
-        self.assertTrue(self.button(f'{TARGET} · 8 秒'))
+        self.assertTrue(self.button(f'新闻归档（{TARGET}） · 8 秒'))
+
+    async def test_sync_pacing_displays_edit_wait_without_target_channels(self):
+        self.bot.target_chat_id = None
+        await self.text('/syncpace edit 3')
+        await self.text('/syncpace')
+        self.assertIn('频道发送间隔\n还没有设置目标频道', self.page.raw_text)
+        self.assertIn('编辑等待时间\n所有频道　3 秒', self.page.raw_text)
+        await self.click('设置编辑等待时间')
+        await self.reply('0')
+        self.assertIn('还没有设置目标频道', self.page.raw_text)
+        self.assertIn('编辑等待时间\n所有频道　不等待', self.page.raw_text)
+
+    async def test_sync_pacing_pages_large_channel_lists_without_hiding_edit_wait(self):
+        self.bot.channel_pairs = {SOURCE + i: (TARGET + i, True, 0) for i in range(1, 25)}
+        self.bot.channel_names = {TARGET + i: '新闻归档' + '📷' * 50 for i in range(25)}
+        await self.text('/syncpace')
+        self.assertIn('第 1/2 页', self.page.raw_text)
+        self.assertIn(f'（{TARGET}）　不等待', self.page.raw_text)
+        self.assertLess(len(self.page.raw_text.encode('utf-16-le')) // 2, 4096)
+        await self.click('下一页')
+        self.assertIn(f'（{TARGET + 24}）　不等待', self.page.raw_text)
+        self.assertIn('编辑等待时间\n所有频道　不等待', self.page.raw_text)
+        await self.click('设置编辑等待时间')
+        await self.reply('5')
+        self.assertIn('第 2/2 页', self.page.raw_text)
+        self.assertIn('所有频道　5 秒', self.page.raw_text)
+        await self.click('上一页')
+        self.assertIn('第 1/2 页', self.page.raw_text)
 
     async def test_replayed_cancel_after_restart_never_reports_missing_prompt(self):
         await self.click('🔄 手动同步')
@@ -377,6 +412,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('🔗 源帖映射')
         self.assertIn('永久保留', self.page.raw_text)
         await self.click('设置映射保留天数…')
+        self.assertIn('从 Bot 确认目标帖已发出时开始算',
+                      self.messages[self.session.sync_controls_mid].raw_text)
         await self.reply('36501')
         self.assertEqual(self.bot.monitor_mapping_retention(), 0)
         await self.reply('30')
@@ -385,9 +422,19 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('永久保留', self.page.raw_text)
         await self.click('设置映射保留天数…')
         await self.reply('30')
+        self.assertIn('已经超过 30 天的记录会在接下来的检查中清理', self.page.raw_text)
         await self.click('确认保存')
-        self.assertIn('映射保留：30 天', self.page.raw_text)
+        self.assertIn('当前保留 30 天', self.page.raw_text)
+        self.assertIn('Bot 和 WebUI 都会使用这个设置', self.page.raw_text)
         self.assertEqual(self.bot.monitor_mapping_retention(), 30)
+        await self.click('设置映射保留天数…')
+        await self.reply('0')
+        self.assertIn('将映射设为永久保留吗？保存后，Bot 会停止按天数自动清理映射。', self.page.raw_text)
+        self.assertNotIn('已经超过', self.page.raw_text)
+        self.assertEqual(self.bot.monitor_mapping_retention(), 30)
+        await self.click('确认保存')
+        self.assertIn('当前永久保留', self.page.raw_text)
+        self.assertEqual(self.bot.monitor_mapping_retention(), 0)
 
     async def test_bot_clears_only_confirmed_held_edit(self):
         queue = self.bot.task_queue
@@ -401,15 +448,18 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.text('/queue')
         await self.click('待映射编辑 2 项')
         await self.click(f'转发 #{first.job_id} 详情')
+        self.assertIn('首次转发可能还在排队', self.page.raw_text)
+        self.assertIn('把原帖的最新内容同步过去', self.page.raw_text)
         await self.click('清理这条待映射编辑…')
+        self.assertIn('Bot 就不会再为这条记录补同步。原帖、目标帖和其他任务都会保留。', self.page.raw_text)
         await self.click('取消')
         self.assertEqual(len(queue.held_edits()), 2)
         await self.text('/queue')
         await self.click('待映射编辑 2 项')
         await self.click(f'转发 #{first.job_id} 详情')
         await self.click('清理这条待映射编辑…')
-        await self.click('确认执行')
-        self.assertIn('已清理这条待映射编辑', self.page.raw_text)
+        await self.click('确认清理')
+        self.assertIn('已清理这条等待记录', self.page.raw_text)
         self.assertEqual([edit.job_id for _, edit in queue.held_edits()], [other.job_id])
         self.assertEqual([(job, state) for job, state, _ in queue.journal.restore()], [(other.job_id, 'early')])
 

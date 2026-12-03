@@ -111,7 +111,7 @@ class QueueDetailsTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             self.assertEqual((detail['source'], detail['target']), (f'来源（{SOURCE}）', f'归档（{TARGET}）'))
             self.assertEqual(detail['link'], f'https://t.me/c/{SOURCE}/{mid}')
             self.assertEqual(detail['target_url'], f'https://t.me/c/{TARGET}')
-            self.assertIn('同步源帖最新版本', detail['reason'])
+            self.assertIn('找到对应的目标帖后，Bot 会自动同步原帖的最新内容。', detail['reason'])
             with self.assertRaisesRegex(ValueError, '已离开'):
                 await console.command('queue-task', {'type': 'forward', 'id': first.job_id}, owner=61)
 

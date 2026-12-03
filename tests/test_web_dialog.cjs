@@ -50,6 +50,92 @@ test("a delayed channel preview cannot replace another setting", async () => {
   assert.equal(select("#fields").innerHTML, "user input");
 });
 
+test("held edit confirmation explains what clearing the record does", () => {
+  const { select, context } = loadWorkbench();
+  vm.runInContext('handlers.clearHeldEdit("42")', context);
+  const copy = select("#fields").innerHTML;
+  assert.match(copy, /Bot 就不会再为这条记录补同步/);
+  assert.match(copy, /原帖、目标帖和其他任务都会保留/);
+  assert.equal(select("#submit").textContent, "确认清理");
+});
+
+test("mapping retention explains the starting date and validates the number", () => {
+  const { select, context } = loadWorkbench();
+  vm.runInContext("mappings = { retention_days: 7, page: 1 }; handlers.mappingRetention();", context);
+  const copy = select("#fields").innerHTML;
+  assert.match(copy, /从 Bot 确认目标帖已发出时开始算/);
+  assert.match(copy, /填 0 可以永久保留/);
+  const input = select("#mappingRetentionDays");
+  const messages = [];
+  input.setCustomValidity = (message) => messages.push(message);
+  input.oninvalid();
+  input.oninput();
+  assert.deepEqual(messages, ["请输入 0 到 36500 之间的整数。", ""]);
+});
+
+test("automatic sync settings list each target interval and the global wait", () => {
+  const { select, context } = loadWorkbench();
+  vm.runInContext(`
+    page = "settings";
+    s = {
+      config: { target: "1098765432", sync_intervals: { 1098765432: 5, 1098765433: 0 }, edit_window: 3 },
+      channel_names: { 1098765432: "新闻归档", 1098765433: "图片备份" },
+      sources: [],
+    };
+    draw();
+    handlers.syncInterval("1098765432");
+  `, context);
+  const settings = select("#page").innerHTML;
+  assert.match(settings, /新闻归档（1098765432）<\/td><td>5 秒/);
+  assert.match(settings, /图片备份（1098765433）<\/td><td>不等待/);
+  assert.match(settings, /所有频道<\/span>.*3 秒.*设置编辑等待时间/);
+  assert.equal(select("#mt").textContent, "设置频道发送间隔");
+  assert.match(select("#fields").innerHTML, /填 0 表示这个频道不额外等待/);
+  assert.equal(select("#back").textContent, "取消");
+});
+
+test("global edit wait can be saved and refreshed with no target channels", async () => {
+  const state = { config: { target: "", sync_intervals: {}, edit_window: 0 }, tasks: { page: 1 }, sources: [] };
+  const requests = [];
+  const { select, context } = loadWorkbench(async (url, options) => {
+    if (url === "/api/sync-pacing") {
+      const change = JSON.parse(options.body);
+      requests.push(change);
+      state.config.edit_window = change.seconds;
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+    if (url.startsWith("/api/state?")) return { ok: true, json: async () => state };
+    return new Promise(() => {});
+  });
+  const notices = [];
+  context.URLSearchParams = URLSearchParams;
+  context.initialState = state;
+  context.recordNotice = (message) => notices.push(message);
+  context.FormData = class { *[Symbol.iterator]() { yield ["seconds", "3"]; } };
+  vm.runInContext(`
+    signedIn = true;
+    page = "settings";
+    s = initialState;
+    notify = recordNotice;
+    draw();
+    handlers.editWindow();
+  `, context);
+  const settings = select("#page").innerHTML;
+  assert.match(settings, /还没有设置目标频道/);
+  assert.match(settings, /所有频道<\/span>.*不等待.*设置编辑等待时间/);
+  assert.match(select("#fields").innerHTML, /适用于所有频道/);
+  assert.match(select("#fields").innerHTML, /填 0 表示收到编辑后直接安排同步/);
+  const input = select('#fields input[name="seconds"]');
+  input.oninvalid();
+  assert.equal(select("#error").textContent, "请输入 0 到 3600 之间的整数，单位为秒。");
+  input.oninput();
+  assert.equal(select("#error").textContent, "");
+  await select("#form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(requests, [{ seconds: 3 }]);
+  assert.deepEqual(notices, ["编辑等待时间已保存。"]);
+  assert.match(select("#page").innerHTML, /所有频道<\/span>.*3 秒/);
+});
+
 for (const succeeds of [true, false]) {
   test(`late ${succeeds ? "success" : "failure"} leaves the new dialog intact`, async () => {
     const { select, modal } = loadWorkbench();
