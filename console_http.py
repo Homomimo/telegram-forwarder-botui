@@ -228,6 +228,16 @@ class Console:
         if op == "clear-mappings":
             check(p.get("confirmed") is True, "请确认清理全部源帖映射")
             return {"removed": await bot.clear_monitor_mappings()}
+        if op == "mapping-retention":
+            check(p.get("confirmed") is True, "请确认保存映射保留天数。")
+            await bot.set_monitor_mapping_retention(p.get("days"), previous=p.get("previous"))
+            return {"ok": True}
+        if op == "clear-held-edit":
+            check(p.get("confirmed") is True, "请确认清理待映射编辑。")
+            identifier = str(p.get("id", ""))
+            check(re.fullmatch(r"[1-9][0-9]{0,18}", identifier) and int(identifier) < 2**63, "无效的任务 ID")
+            queue.clear_held_edit(int(identifier))
+            return {"ok": True}
         if op == "preview-channel":
             cid, title = await bot.resolve_channel(p.get("channel", ""))
             return {
@@ -572,7 +582,8 @@ class Handler(BaseHTTPRequestHandler):
             result = (self.server.console.dispatch(self.path[5:], p, owner=owner) if owner is not None
                       else self.server.console.dispatch(self.path[5:], p))
             self.reply(200, result if self.path in HISTORY_WRITE_ERRORS or self.path in (
-                "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control", "/api/sync-pacing")
+                "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control",
+                "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit")
                        else {"id": result})
         except (TimeoutError, sqlite3.Error, OSError):
             self.reply(503, {"error": HISTORY_WRITE_ERRORS.get(self.path, "服务忙或存储不可用，请刷新核对状态")})

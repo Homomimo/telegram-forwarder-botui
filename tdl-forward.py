@@ -92,7 +92,7 @@ BOT_MESSAGE_CACHE_SIZE = 1024
 MONITOR_ALBUM_WAIT = 1.0  # seconds from the first grouped NewMessage
 MONITOR_EARLY_EDIT_LIMIT = 4096
 USER_MONITOR_RETRY_SECONDS = 30
-MONITOR_CLEANUP_INTERVAL = 7 * 86400
+MONITOR_CLEANUP_INTERVAL = 86400
 try:
     MONITOR_MAP_RETENTION_DAYS = int(os.getenv("MONITOR_MAP_RETENTION_DAYS") or 7)
     if not 0 <= MONITOR_MAP_RETENTION_DAYS <= 36500:
@@ -796,6 +796,15 @@ class TaskQueue:
     def held_edits(self):
         return self._early_edits.items()
 
+    def clear_held_edit(self, job_id):
+        if self.bot._stopping:
+            raise ValueError('Bot 正在停止，请稍后重试。')
+        for key, edit in self._early_edits.items():
+            if edit.job_id == job_id and self.journal.discard_held_edit(job_id):
+                del self._early_edits[key]
+                return
+        raise ValueError('这条待映射编辑已变化或离开队列，请刷新后重新核对。')
+
     async def enqueue_edit(self, event, source_id: int, mid: int, target_id: int, *, admission_epoch=None) -> Optional[int]:
         return await self.add_task(event, f"https://t.me/c/{source_id}/{mid}", None, event.chat_id,
                                    mode="monitor_edit", message_ids=[mid], source_chat_id=source_id,
@@ -811,7 +820,8 @@ class TaskQueue:
                                                debounce=True)
                 if accepted is not None:
                     self.journal.discard([old.job_id])
-                    del self._early_edits[key]
+                    if self._early_edits.get(key) == old:
+                        del self._early_edits[key]
 
     def _collect_album(self, task: ForwardTask, member_only: bool) -> None:
         key = (task.source_chat_id, task.grouped_id, task.target_chat_id)
@@ -1433,6 +1443,7 @@ WebUI 和 Bot 共用设置，配置保存在 /data 数据卷中。
 • /resync 9876543210 42
 
 如果 Bot 已记录原帖对应哪条目标帖，就会更新那条目标帖。看到「待映射编辑」时，表示编辑正在等这个对应关系。常见情况是原帖刚发布就被改了，首次转发还在排队。点「任务队列 → 待映射编辑 → 详情」可以查看原帖和目标频道。建立对应关系后，Bot 会自动同步源帖的最新版本。
+人工核对后决定放弃本次等待，可在详情中选择「清理这条待映射编辑…」并确认。
 
 如果看到「待核对」，请先打开详情，再到目标频道确认实际发出了哪些内容。
 
@@ -1462,7 +1473,7 @@ WebUI 和 Bot 共用设置，配置保存在 /data 数据卷中。
 8. 查看和清理记录
 
 • 转发记录可查看发送结果、目标帖链接和失败提示。Bot 和 WebUI 都可清空管理员共用的本地转发记录。
-• 源帖映射可查看一条原帖对应哪条目标帖。
+• 源帖映射可查看一条原帖对应哪条目标帖，也可设置映射保留天数。填 0 可永久保留。
 • 下载记录可查看自己已完成的下载。可以在详情清理单条，也可以在列表清理全部。下载好的文件由暂存区单独管理。
 
 常用命令
@@ -1828,7 +1839,9 @@ class MonitorMessageMap:
                     self.db.execute('ALTER TABLE monitor_messages ADD COLUMN sender_role TEXT')
                 self.db.execute("CREATE INDEX IF NOT EXISTS monitor_confirmed_at ON monitor_messages(confirmed_at)")
                 self.db.execute("CREATE TABLE IF NOT EXISTS monitor_cleanup "
-                                "(id INTEGER PRIMARY KEY CHECK(id=1), last_run INTEGER NOT NULL)")
+                                "(id INTEGER PRIMARY KEY CHECK(id=1), last_run INTEGER NOT NULL, retention_days INTEGER)")
+                if 'retention_days' not in {row[1] for row in self.db.execute('PRAGMA table_info(monitor_cleanup)')}:
+                    self.db.execute('ALTER TABLE monitor_cleanup ADD COLUMN retention_days INTEGER')
                 self.db.execute("CREATE TABLE IF NOT EXISTS monitor_pruned_ids (source_chat_id INTEGER NOT NULL, "
                                 "source_message_id INTEGER NOT NULL, target_chat_id INTEGER NOT NULL, "
                                 "PRIMARY KEY(source_chat_id, source_message_id, target_chat_id)) WITHOUT ROWID")
@@ -1951,6 +1964,18 @@ class MonitorMessageMap:
             return TaskStatus.UNCONFIRMED
         return TaskStatus.COMPLETED
 
+    def retention_days(self, default: int) -> int:
+        row = self.db.execute('SELECT retention_days FROM monitor_cleanup WHERE id=1').fetchone()
+        return default if not row or row[0] is None else row[0]
+
+    def set_retention_days(self, days: int, *, reset_schedule: bool) -> None:
+        with self.db:
+            self.db.execute(
+                'INSERT INTO monitor_cleanup(id,last_run,retention_days) VALUES (1,0,?) '
+                'ON CONFLICT(id) DO UPDATE SET retention_days=excluded.retention_days, '
+                'last_run=CASE WHEN ? THEN 0 ELSE last_run END', (days, reset_schedule),
+            )
+
     def cleanup_if_due(self, retention_days: int) -> int:
         """原子保留确切已投递 ID，仅删除过期的目标映射。"""
         if retention_days <= 0:
@@ -1963,7 +1988,8 @@ class MonitorMessageMap:
             if last and 0 <= now - last[0] < MONITOR_CLEANUP_INTERVAL:
                 return MONITOR_CLEANUP_INTERVAL - (now - last[0])
             removed = self._prune_mappings(now - retention_days * 86400)
-            self.db.execute("INSERT OR REPLACE INTO monitor_cleanup (id, last_run) VALUES (1, ?)", (now,))
+            self.db.execute("INSERT INTO monitor_cleanup(id,last_run) VALUES (1,?) "
+                            "ON CONFLICT(id) DO UPDATE SET last_run=excluded.last_run", (now,))
         logger.info("monitor-data 清理完成：移除 %s 条已确认映射，保留期 %s 天，耗时 %.3f 秒",
                     removed, retention_days, time.monotonic() - started)
         return MONITOR_CLEANUP_INTERVAL
@@ -2413,6 +2439,7 @@ class TelegramBot:
         self._monitor_db_lock = asyncio.Lock()
         self._monitor_message_map: Optional[MonitorMessageMap] = None
         self._monitor_cleanup_task: Optional[asyncio.Task] = None
+        self._monitor_cleanup_wake = asyncio.Event()
         self._admission_alert = None
         self._admission_failures = deque(maxlen=20)
         self._admission_failure_count = 0
@@ -4322,10 +4349,26 @@ class TelegramBot:
     async def list_monitor_mappings(self, page: int) -> dict:
         async with self._monitor_db_lock:
             result = self.monitor_message_map().list_mappings(page, page_size=10)
+            result['retention_days'] = self.monitor_mapping_retention()
         for row in result['rows']:
             row['source_label'] = self.channel_label(row['source_channel'])
             row['target_label'] = self.channel_label(row['target_channel'])
         return result
+
+    def monitor_mapping_retention(self) -> int:
+        return self.monitor_message_map().retention_days(MONITOR_MAP_RETENTION_DAYS)
+
+    async def set_monitor_mapping_retention(self, days, *, previous) -> None:
+        if type(days) is not int or not 0 <= days <= 36500:
+            raise ValueError('请输入 0 到 36500 之间的整数。')
+        async with self._monitor_db_lock:
+            if self._stopping:
+                raise ValueError('Bot 正在停止，请稍后重试。')
+            current = self.monitor_mapping_retention()
+            if type(previous) is not int or previous != current:
+                raise ValueError('映射保留天数已变化，请刷新后重新设置。')
+            self.monitor_message_map().set_retention_days(days, reset_schedule=days != current)
+            self._monitor_cleanup_wake.set()
 
     async def clear_monitor_mappings(self) -> int:
         async with self._monitor_db_lock:
@@ -4342,21 +4385,30 @@ class TelegramBot:
 
     async def monitor_cleanup_loop(self) -> None:
         while True:
+            self._monitor_cleanup_wake.clear()
             try:
                 # Wait asynchronously for maintenance, never for its SQLite writer lock on the event loop.
                 async with self._monitor_db_lock:
-                    job = asyncio.create_task(asyncio.to_thread(self.cleanup_monitor_db, MONITOR_MAP_FILE,
-                                                                MONITOR_MAP_RETENTION_DAYS))
-                    try:
-                        delay = await asyncio.shield(job)
-                    except asyncio.CancelledError:
-                        # Cancelling to_thread does not stop SQLite; let its own connection close first.
-                        await asyncio.gather(job, return_exceptions=True)
-                        raise
+                    days = self.monitor_mapping_retention()
+                    if not days:
+                        delay = None
+                    elif any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
+                        delay = 60
+                    else:
+                        job = asyncio.create_task(asyncio.to_thread(self.cleanup_monitor_db, MONITOR_MAP_FILE, days))
+                        try:
+                            delay = await asyncio.shield(job)
+                        except asyncio.CancelledError:
+                            # Cancelling to_thread does not stop SQLite.
+                            await asyncio.gather(job, return_exceptions=True)
+                            raise
             except (OSError, sqlite3.Error):
                 logger.exception("monitor-data 清理失败，一小时后重试")
                 delay = 3600
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.wait_for(self._monitor_cleanup_wake.wait(), delay)
+            except TimeoutError:
+                pass
 
     def _register_bot_handlers(self) -> None:
         self.client.on(EventKind.CALLBACK)(self.admin_panel.callback)
@@ -4441,10 +4493,10 @@ class TelegramBot:
                      if AUTO_DELETE_BOT_MESSAGES else '关闭'))
         logger.info('[启动/配置] 手动转发模式=%s',
                     'Kurigram，禁转时使用 TDL Clone' if self.console_data is not None else MANUAL_FORWARD_MODE)
+        retention = self.monitor_mapping_retention()
         logger.info('[启动/存储] 编辑映射=%s；任务队列=%s；映射清理：%s',
                     MONITOR_MAP_FILE, self.task_queue.journal.path,
-                    (f'每 {MONITOR_CLEANUP_INTERVAL // 86400} 天检查，保留 {MONITOR_MAP_RETENTION_DAYS} 天'
-                     if MONITOR_MAP_RETENTION_DAYS else '关闭，永久保留'))
+                    (f'每天检查，保留 {retention} 天' if retention else '关闭，永久保留'))
         path = self.tdl.tdl_path
         if os.path.isfile(path) and os.access(path, os.X_OK):
             logger.info('[启动/TDL] %s 存在且可执行；未检查 TDL 登录状态', path)
@@ -4468,13 +4520,13 @@ class TelegramBot:
         await self.client.start(bot_token=BOT_TOKEN)
         self.client.resume_channel_updates()
         logger.info('[启动/Bot 登录] Bot 身份验证成功')
-        if MONITOR_MAP_RETENTION_DAYS and self._monitor_cleanup_task is None:
-            self._monitor_cleanup_task = asyncio.create_task(self.monitor_cleanup_loop())
         self._startup_phase = '用户监听'
         await self.start_user_monitor()
         self._startup_phase = '队列恢复'
         logger.info('[启动/队列] 正在恢复持久化任务')
         await self.task_queue.start()
+        if self._monitor_cleanup_task is None:
+            self._monitor_cleanup_task = asyncio.create_task(self.monitor_cleanup_loop())
         if self.file_staging:
             self.file_staging.start()
 
