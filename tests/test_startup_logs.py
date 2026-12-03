@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
 from telegram_client import RelayClient
@@ -72,6 +72,7 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         started.set()
         transport = SimpleNamespace(_client=SimpleNamespace(
             is_connected=True, session=SimpleNamespace(is_started=started)))
+        transport.resume_channel_updates = self.bot.client.resume_channel_updates = Mock()
         polls = 0
 
         async def poll_interval(_):
@@ -93,6 +94,7 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             await self.bot.start()
         self.assertEqual(polls, 2)
         self.assertTrue(started.is_set())
+        self.assertEqual(transport.resume_channel_updates.call_count, 2)  # Login and internal reconnect.
         self.bot.admin_panel.open.assert_awaited_once()
 
     async def test_stalled_notification_cannot_block_user_monitor_fallback(self):

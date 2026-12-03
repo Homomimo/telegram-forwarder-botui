@@ -106,7 +106,7 @@ class ReviewPlaceholders:
         self.change(record, phase, retry_at=max(record.get('retry_at', 0), retry_at))
 
     def sync_write(self, task, *, forwarding=False):
-        if task is not None and task.flood_marker == 'scheduled':
+        if task is not None and task.flood_marker in ('scheduled', 'automatic'):
             return self.bot.task_queue.sync_write(task, forwarding=forwarding)
         return nullcontext()
 
@@ -183,15 +183,35 @@ class ReviewPlaceholders:
             return None, delay
 
     async def automatic(self, task):
-        # Claim before any Telegram request so concurrent reviews see the same marker.
-        if not self.enabled(task.target_chat_id) or not self.can_create(task):
-            return None
-        record = self.claim(task)
+        record = self.get(task.job_id)
+        if record is None:
+            if not self.enabled(task.target_chat_id) or not self.can_create(task):
+                return None
+            task.flood_marker = 'automatic'
+            # A new marker has no in-flight request and may be resumed after a restart.
+            record = self.claim(task, state='wait_marker')
+        elif (record['phase'] != 'new' or not self.enabled(task.target_chat_id)
+              or self.bot.automatic_target(task.source_chat_id) != task.target_chat_id
+              or self.confirmed_members(task)):
+            self.journal.save(task, 'review')
+            return record
         try:
-            return await self.send_marker(task, record)
+            record = await self.send_marker(task, record)
+        except SyncWriteDeferred as exc:
+            task.status = type(task.status).PENDING
+            self.bot.task_queue.defer_until(task, forwarding=exc.forwarding)
+            return self.get(task.job_id)
+        except COPY_WAIT as exc:
+            if task.retries < 2:
+                task.status = type(task.status).PENDING
+                task.retries += 1
+                self.bot.task_queue.defer_until(task, time.time() + max(1, exc.seconds), forwarding=False)
+                return self.get(task.job_id)
+            logger.warning('自动占位帖 #%s 仍受 Telegram 限流，转待核对', task.job_id)
         except Exception:
             logger.warning('未能确认转发占位帖 #%s', task.job_id, exc_info=True)
-            return self.get(task.job_id)
+        self.journal.save(task, 'review')
+        return self.get(task.job_id)
 
     async def confirm_missing(self, task):
         async with self.target_lock(task):
@@ -235,9 +255,9 @@ class ReviewPlaceholders:
             with self.sync_write(task):
                 record = self.change(record, 'creating', actor=actor, role=role)
                 result = await asyncio.wait_for(client(request), 12)
-        except REJECTED:
+        except REJECTED as exc:
             self.change(record, 'new')
-            if publisher is not None:
+            if publisher is not None or (task.flood_marker == 'automatic' and isinstance(exc, COPY_WAIT)):
                 raise
             raise ValueError('Telegram 拒绝发送占位帖，请检查目标频道权限或稍后重试。') from None
         mid = receipt_pairs(result, {record['job']: record['nonce']}).get(record['job'])

@@ -29,7 +29,10 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: python3 .github/scripts/image_metadata.py
       - name: Check Web JavaScript
-        run: node --check static/app.js
+        run: |
+          node --check static/app.js
+          node --test tests/test_web_dialog.cjs
+          python3 -B -m unittest discover -s tests -p test_image_metadata.py
       - name: Build image and verify production startup
         env:
           APP_VERSION: ${{ steps.image.outputs.version }}
@@ -58,7 +61,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Prevent an older release from replacing latest
+      - name: Protect stable version tags and latest
         shell: bash
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -67,11 +70,7 @@ jobs:
           error_log="$RUNNER_TEMP/ghcr-tags-error.log"
           # Before the first release the package does not exist yet.
           if tags=$(skopeo list-tags "docker://$image" 2>"$error_log"); then
-            newest=$(jq -r '.Tags[] | select(test("^[1-9][0-9]*\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))' <<< "$tags" | sort -V | tail -n 1)
-            if [[ -n "$newest" ]] && dpkg --compare-versions "$VERSION" lt "$newest"; then
-              echo "Not publishing $VERSION: GHCR already has $newest." >&2
-              exit 1
-            fi
+            python3 .github/scripts/image_metadata.py --check-existing <<< "$tags"
           elif ! grep -Eiq '404|name unknown|name_unknown' "$error_log"; then
             cat "$error_log" >&2
             exit 1

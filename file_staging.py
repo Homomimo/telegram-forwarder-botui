@@ -153,8 +153,8 @@ class FileStaging:
                        'payload TEXT NOT NULL, PRIMARY KEY(job, mid))')
             db.execute('CREATE TABLE IF NOT EXISTS file_settings(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)')
 
-    def connect(self):
-        return sqlite3.connect(self.db_path)
+    def connect(self, *, timeout=5):
+        return sqlite3.connect(self.db_path, timeout=timeout)
 
     def has_pending(self):
         with closing(self.connect()) as db:
@@ -241,10 +241,14 @@ class FileStaging:
                                     link if isinstance(link, str) else None, created, finished, plan, completed))
             return jobs
 
+    @staticmethod
+    def _queue_paused(db):
+        row = db.execute("SELECT enabled FROM file_settings WHERE name='paused'").fetchone()
+        return bool(row and row[0])
+
     def queue_paused(self):
         with closing(self.connect()) as db:
-            row = db.execute("SELECT enabled FROM file_settings WHERE name='paused'").fetchone()
-            return bool(row and row[0])
+            return self._queue_paused(db)
 
     def set_queue_paused(self, paused):
         with closing(self.connect()) as db, db:
@@ -281,7 +285,9 @@ class FileStaging:
         with closing(self.connect()) as db, db:
             if action == 'restart':
                 db.execute('DELETE FROM download_parts WHERE job=?', (job,))
-            db.execute("UPDATE jobs SET state='pending',result='',ready=0,attempts=0,finished_at=NULL WHERE id=?", (job,))
+            db.execute("UPDATE jobs SET state='pending',result=CASE WHEN ready>? THEN result ELSE '' END,"
+                       "attempts=CASE WHEN ? THEN 0 ELSE attempts END,finished_at=NULL WHERE id=?",
+                       (time.time(), action == 'restart', job))
         self.wake.set()
         return job
 
@@ -497,8 +503,9 @@ class FileStaging:
             payload = await self.plan(link=payload['link'], single=not payload.get('album', True))
             if payload['incomplete']:
                 raise ValueError('无法确认相册的全部文件。你可以重试，或只下载当前这一项。')
-            with closing(self.connect()) as db, db:
-                db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(payload), job))
+            await self._write_download(
+                lambda db: db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(payload), job))
+            )
 
         destination = self.root / f'relay-job-{job}'
         working = self.root / f'.relay-job-{job}.work'
@@ -511,9 +518,9 @@ class FileStaging:
             # Recover a rename completed just before the catalog transaction.
             destination.rename(working)
         working.mkdir(mode=0o700, exist_ok=True)
-        with closing(self.connect()) as db:
-            finished = {mid: json.loads(item) for mid, item in db.execute(
-                'SELECT mid,payload FROM download_parts WHERE job=?', (job,))}
+        finished = dict(await self._write_download(lambda db: db.execute(
+            'SELECT mid,payload FROM download_parts WHERE job=?', (job,)
+        ).fetchall()))
         items = payload['items']
         batch = bool(payload.get('links'))
         saved = []
@@ -521,27 +528,32 @@ class FileStaging:
             # Part IDs of earlier jobs are message IDs. For a multi-link job the
             # fixed manifest order gives each file a unique slot across channels.
             part_id = index + 1 if batch else item['mid']
-            checkpoint = finished.get(part_id)
+            checkpoint = json.loads(finished[part_id]) if part_id in finished else None
             if checkpoint:
                 path = working / checkpoint['storage_name']
                 if path.is_file() and not path.is_symlink() and path.stat().st_size == checkpoint['size']:
                     saved.append(checkpoint)
                     continue
-                with closing(self.connect()) as db, db:
-                    db.execute('DELETE FROM download_parts WHERE job=? AND mid=?', (job, part_id))
+                await self._write_download(lambda db: db.execute(
+                    'DELETE FROM download_parts WHERE job=? AND mid=?', (job, part_id)
+                ))
             record = await self._download_item(job, payload, item, working, index, part_id)
-            with closing(self.connect()) as db, db:
-                db.execute('INSERT OR REPLACE INTO download_parts VALUES(?,?,?)', (job, part_id, json.dumps(record)))
+            await self._write_download(lambda db: db.execute(
+                'INSERT OR REPLACE INTO download_parts VALUES(?,?,?)', (job, part_id, json.dumps(record))
+            ))
             saved.append(record)
 
         result = f'下载完成，已暂存 {len(saved)} 项。'
         self.progress[job] = f'已完成 {len(saved)}/{len(items)} 项，正在整理暂存文件…'
         working.rename(destination)
-        with closing(self.connect()) as db, db:
+
+        def save_catalog(db):
             db.executemany('INSERT INTO files(id,job,payload) VALUES(?,?,?)',
                            [(item['id'], job, json.dumps(item)) for item in saved])
             db.execute('DELETE FROM download_parts WHERE job=?', (job,))
             self.finish(db, job, 'done', result)
+
+        await self._write_download(save_catalog)
         return result
 
     async def _download_item(self, job, payload, item, working, index, part_id):
@@ -604,19 +616,50 @@ class FileStaging:
             except Exception:
                 logger.debug('文件任务 %s 的进度未能刷新', job, exc_info=True)
 
+    @staticmethod
+    def _database_locked(exc):
+        return (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+    async def _retry_locked(self, operation):
+        delay = 0.25
+        while True:
+            try:
+                result = operation()
+            except sqlite3.OperationalError as exc:
+                if not self._database_locked(exc):
+                    raise
+                if delay == 0.25:
+                    logger.warning('下载队列数据库暂时被锁定，等待后重试')
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2)
+            else:
+                if delay != 0.25:
+                    logger.info('下载队列数据库已恢复')
+                return result
+
+    async def _write_download(self, operation):
+        def transaction():
+            with closing(self.connect(timeout=0)) as db, db:
+                return operation(db)
+        return await self._retry_locked(transaction)
+
+    def _claim_download(self):
+        with closing(self.connect(timeout=0)) as db, db:
+            if self._queue_paused(db):
+                return None, None
+            row = db.execute("SELECT id,owner,payload,attempts FROM jobs WHERE kind='download' AND state='pending' "
+                             'AND ready<=? ORDER BY id LIMIT 1', (time.time(),)).fetchone()
+            if row:
+                self.finish(db, row[0], 'working', '')
+                return row, None
+            return None, db.execute(
+                "SELECT min(ready) FROM jobs WHERE kind='download' AND state='pending'"
+            ).fetchone()[0]
+
     async def run(self):
         while True:
             self.wake.clear()
-            if self.queue_paused():
-                await self.wake.wait()
-                continue
-            with closing(self.connect()) as db, db:
-                row = db.execute("SELECT id,owner,payload,attempts FROM jobs WHERE kind='download' AND state='pending' "
-                                 'AND ready<=? ORDER BY id LIMIT 1', (time.time(),)).fetchone()
-                if row:
-                    self.finish(db, row[0], 'working', '')
-                else:
-                    next_ready = db.execute("SELECT min(ready) FROM jobs WHERE kind='download' AND state='pending'").fetchone()[0]
+            row, next_ready = await self._retry_locked(self._claim_download)
             if row is None:
                 if next_ready is None:
                     await self.wake.wait()
@@ -642,25 +685,31 @@ class FileStaging:
                 if asyncio.current_task().cancelling():
                     raise
                 completed, paused = False, True
-                with closing(self.connect()) as db, db:
-                    db.execute("UPDATE jobs SET state=CASE WHEN state='pausing' THEN 'paused' ELSE 'pending' END, "
-                               "result='' WHERE id=?", (job,))
+                await self._write_download(lambda db: db.execute(
+                    "UPDATE jobs SET state=CASE WHEN state='pausing' THEN 'paused' ELSE 'pending' END, "
+                    "result='' WHERE id=?", (job,)
+                ))
             except FLOOD_WAIT as exc:
                 completed = False
-                with closing(self.connect()) as db, db:
-                    result = f'Telegram 限流，要求等待 {exc.seconds} 秒。'
-                    if attempts < 3:
-                        db.execute("UPDATE jobs SET state='pending',ready=?,attempts=attempts+1,result=? WHERE id=?",
-                                   (time.time() + max(1, exc.seconds), result, job))
-                        retrying = True
+                result = f'Telegram 限流，要求等待 {exc.seconds} 秒。'
+                deadline = time.time() + max(1, exc.seconds)
+                retrying = attempts < 3
+
+                def save_wait(db):
+                    if retrying:
+                        db.execute("UPDATE jobs SET state=CASE WHEN state='pausing' THEN 'paused' ELSE 'pending' END,"
+                                   "ready=max(ready,?),attempts=attempts+1,result=? WHERE id=?",
+                                   (deadline, result, job))
                     else:
                         self.finish(db, job, 'failed', result)
+                        db.execute('UPDATE jobs SET ready=max(ready,?) WHERE id=?', (deadline, job))
+
+                await self._write_download(save_wait)
             except Exception as exc:
                 completed = False
                 logger.warning('文件任务 %s 未完成（%s）', job, type(exc).__name__)
-                with closing(self.connect()) as db, db:
-                    result = str(exc)[:360] if isinstance(exc, ValueError) else '下载失败，请核对账号权限和暂存空间。'
-                    self.finish(db, job, 'failed', result)
+                result = str(exc)[:360] if isinstance(exc, ValueError) else '下载失败，请核对账号权限和暂存空间。'
+                await self._write_download(lambda db: self.finish(db, job, 'failed', result))
             finally:
                 if self.active and not self.active.done():
                     if not self.active.cancelling():

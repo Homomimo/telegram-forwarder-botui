@@ -240,12 +240,13 @@ class ForwardTask:
     waiting_for_album: bool = False  # transient: restored waiters re-read the source once
     delivery_recorded: bool = False
     manual_meta: Optional[dict] = None  # Durable checkpoint; no peers, credentials or media.
+    manual_review_album: Optional[bool] = None
     refused_role: Optional[str] = None
     started_at: float = 0  # Monotonic, not journaled.
     origin: str = "bot"
     message_count: Optional[int] = None  # Verified manual source count, when available.
     copy_receipts: Optional[list[tuple[int, int]]] = None
-    flood_marker: Optional[str] = None  # 'scheduled' for held auto-fill, 'skipped' after a definite marker rejection.
+    flood_marker: Optional[str] = None  # 'scheduled' auto-fill, 'automatic' failure marker, or 'skipped'.
 
     @property
     def edit_key(self):
@@ -350,9 +351,15 @@ class TaskQueue:
             if state in ('sending', 'review') and fields.get('mode') == 'monitor_copy'
             and fields.get('copy_receipts') is None
         }
-        if legacy_copies:
+        legacy_manual = {jid for jid, state, fields in rows if state == 'review'
+                         and fields.get('mode') in ('clone', 'export_range') and not fields.get('manual_meta')
+                         and fields.get('manual_review_album') is None}
+        manual_evidence = {}
+        if legacy_copies or legacy_manual:
             for history in self.bot.forward_log.get_all(include_expired=True):
                 job = history.get('job_id')
+                if type(job) is int and job in legacy_manual and history.get('members'):
+                    manual_evidence[job, history['to']] = history
                 if history.get('origin') != 'monitor' or type(job) is not int or job not in legacy_copies:
                     continue
                 source = history.get('source_channel')
@@ -369,6 +376,8 @@ class TaskQueue:
             if fields.get('retry_ready_at') is None:
                 fields['retry_ready_at'] = fields.get('ready_at', 0)
             task = ForwardTask(event=None, job_id=jid, **fields)
+            if evidence := manual_evidence.get((jid, task.target_chat_id)):
+                self.journal.import_manual_review(task, evidence)
             if jid in legacy_copies:
                 scope = (task.source_chat_id, numeric_channel(str(task.target_chat_id)))
                 if receipts := legacy_copies[jid].get(scope):
@@ -380,6 +389,8 @@ class TaskQueue:
                 elif state == 'wait_marker':
                     if marker and marker['phase'] in ('ready', 'link_pending') and task.flood_marker == 'scheduled':
                         task.retry_ready_at = max(task.retry_ready_at, marker.get('retry_at', 0))
+                        ready.append(task)
+                    elif marker and marker['phase'] == 'new' and task.flood_marker == 'automatic':
                         ready.append(task)
                     else:
                         self.journal.save(task, 'review')
@@ -609,7 +620,7 @@ class TaskQueue:
         if forwarding is not None:
             task.sync_wait_forwarding = forwarding
         self.refresh_deadline(task)
-        if task.flood_marker == 'scheduled':
+        if task.flood_marker in ('scheduled', 'automatic'):
             state = 'wait_marker'
         else:
             state = ('retry_rejected' if task.rejected_copy is not None or task.rejected_route
@@ -1263,10 +1274,12 @@ class TaskQueue:
 
     def _finish_manual(self, task, review):
         meta, task.manual_meta = task.manual_meta, None
+        task.manual_review_album = bool(meta['album']) if review else None
         try:
             self.journal.finish_manual(task, review)
         except BaseException:
             task.manual_meta = meta
+            task.manual_review_album = None
             raise
 
     def _recover_manual(self, task):
@@ -1593,6 +1606,19 @@ class ForwardLog:
         logger.info('[启动/存储] 转发历史：%s；载入 %d 条；%s', self.log_file, len(self.logs),
                     '允许写入' if self.writable else '已停用写入以保护原件')
         self._last_id = max((int(r['id']) for r in self.logs if re.fullmatch(r'[0-9]{1,20}', str(r['id']))), default=0)
+        self.counter_file = self.log_file.with_name(self.log_file.name + '.last-id')
+        try:
+            self._saved_id = int(self.counter_file.read_text('ascii'))
+            if self._saved_id < 0:
+                raise ValueError('Invalid forward history sequence')
+        except FileNotFoundError:
+            self._saved_id = 0
+        except (OSError, ValueError):
+            self._saved_id = 0
+            self.writable = False
+            logger.exception('无法读取转发历史编号，已停用历史写入以保护记录')
+        self._last_id = max(self._last_id, self._saved_id)
+        self._counter_durable = False
         self._state_lock, self._disk_lock = threading.Lock(), threading.Lock()
         self._version = self._saved = 0
         # Recovery can load a visible replacement from a process that exited before syncing it.
@@ -1654,6 +1680,16 @@ class ForwardLog:
         tmp = None
         try:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            last_id = self._last_id
+            if last_id > self._saved_id:
+                accounts.private_write(self.counter_file, last_id)
+                self._saved_id = last_id
+                self._counter_durable = False
+            # If the new snapshot cannot recover the maximum on its own, commit the
+            # counter before replacing it. The history JSON keeps its legacy format.
+            if self._saved_id and not self._counter_durable and not any(str(row['id']) == str(last_id) for row in snapshot):
+                if not self._sync_directory():
+                    return False
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.log_file.parent,
                                              prefix=".forward-history-", delete=False) as f:
                 tmp = Path(f.name)
@@ -1678,6 +1714,7 @@ class ForwardLog:
         except OSError:
             logger.warning("转发历史已替换，但无法同步父目录：%s", self.log_file.parent, exc_info=True)
             return False
+        self._counter_durable = True
         return True
 
     def add(self, from_link: str, to_chat_id: int, success: bool, error_msg: str = "", *,
@@ -2845,6 +2882,15 @@ class TelegramBot:
             if selected():
                 await self.enqueue_monitor_post(event, event.messages)
 
+        @client.on(EventKind.RECOVERED_POST)
+        async def monitor_recovered_post(event):
+            if selected():
+                return await self.enqueue_monitor_post(
+                    event, event.messages,
+                    album_member=event.message.grouped_id is not None and len(event.messages) == 1,
+                )
+            return False
+
         @client.on(EventKind.EDITED_MESSAGE)
         async def monitor_edit(event):
             if selected():
@@ -3247,6 +3293,16 @@ class TelegramBot:
             await self.report_copy_success(task, delivery, pairs)
 
     async def process_monitor_task(self, task: ForwardTask) -> None:
+        if task.mode == 'monitor_copy' and task.flood_marker == 'automatic':
+            task.delivery_recorded = True
+            task.status = TaskStatus.FAILED
+            marker = await self.review_placeholders.automatic(task)
+            if marker and marker['mid']:
+                await self.report_monitor_status(
+                    f'⚠️ 自动复制失败，已创建占位帖：{post_url(task.target_chat_id, marker["mid"])}',
+                    failed=True,
+                )
+            return
         if task.mode == 'monitor_copy' and task.flood_marker == 'scheduled':
             await self.fill_flood_marker(task)
             return
@@ -3542,6 +3598,8 @@ class TelegramBot:
                     else:
                         if marker and marker['mid']:
                             notice += f'\n已在目标频道创建占位帖：{post_url(target_id, marker["mid"])}'
+                        elif marker and task.status == TaskStatus.PENDING:
+                            notice += '\n占位帖已排队，将按目标频道的发送间隔重试。'
                         elif marker:
                             notice += '\n尚未确认占位帖消息 ID，请在「任务队列 → 待核对」查看。'
                 await self.report_monitor_status(notice, failed=True)
@@ -3607,6 +3665,7 @@ class TelegramBot:
                 await self.notify_admins('⚠️ 用户监听会话属于 Bot，请使用用户账号重新生成；继续使用 Bot 监听。')
             elif me is not None:
                 self.user_monitor_running = True
+                client.resume_channel_updates()
                 logger.info("用户账号监听已启动：会话已授权")
                 if not initial:
                     await self.notify_admins("✅ 用户账号监听已恢复，已从仅 Bot 监听切回双账号监听。")
@@ -4407,6 +4466,7 @@ class TelegramBot:
             self._bot_handlers_registered = True
         logger.info('[启动/Bot 登录] 消息和按钮处理器已注册；正在连接 Telegram 并验证 Bot 身份')
         await self.client.start(bot_token=BOT_TOKEN)
+        self.client.resume_channel_updates()
         logger.info('[启动/Bot 登录] Bot 身份验证成功')
         if MONITOR_MAP_RETENTION_DAYS and self._monitor_cleanup_task is None:
             self._monitor_cleanup_task = asyncio.create_task(self.monitor_cleanup_loop())

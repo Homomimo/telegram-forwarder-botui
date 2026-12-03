@@ -39,6 +39,9 @@ class FakeClient:
     def watch_channels(self, predicate, journal, role):
         pass
 
+    def resume_channel_updates(self):
+        pass
+
     def on(self, builder):
         def register(handler):
             self.handlers[builder] = handler
