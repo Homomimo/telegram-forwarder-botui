@@ -46,7 +46,8 @@ SYNC_PACING_HELP = (
     '/syncpace edit <秒数> — 设置源帖改完后等多久再同步'
 )
 SYNC_SEND_HINT = '同一个目标频道，两次自动发送或更新至少隔这么久。一个相册算一次。每个频道单独计时。'
-SYNC_EDIT_HINT = '源帖每改一次，就重新计时。等这段时间里没有再改，Bot 就同步最新版本。'
+SYNC_EDIT_HINT = '原帖每改一次，就重新计时。等这段时间里没有再改，Bot 就同步最新内容。'
+SYNC_WAIT_HINT = '填 0 表示不加等待。Telegram 要求等得更久时，以 Telegram 的等待时间为准。'
 SYNC_SETTINGS_BACK = [('返回自动同步设置', 'syncpace')]
 HOME = [[('📖 使用向导', 'help')],
         [('📥 下载暂存', 'files:downloads'), ('📡 频道管理', 'channels')],
@@ -101,7 +102,7 @@ def sync_pacing_label(target):
 
 
 def sync_pacing_value(seconds):
-    return f'{seconds} 秒' if seconds else '已关闭'
+    return f'{seconds} 秒' if seconds else '不等待'
 
 
 @dataclass
@@ -249,9 +250,9 @@ class AdminPanel:
         result = await self.bot.list_monitor_mappings(page)
         page, pages = result['page'], result['pages']
         days = result['retention_days']
-        retention = f'{days} 天' if days else '永久保留'
+        retention = f'保留 {days} 天' if days else '永久保留'
         lines = ['自动复制的源帖映射', '查看已确认自动复制的源帖及其对应的目标帖。点击链接可打开对应消息。',
-                 f'映射保留：{retention}', f"第 {page}/{pages} 页 · 共 {result['total']} 条"]
+                 f'当前{retention}', f"第 {page}/{pages} 页 · 共 {result['total']} 条"]
         for row in result['rows']:
             links = []
             for side, label in (('source', '源帖'), ('target', '目标帖')):
@@ -496,7 +497,8 @@ class AdminPanel:
         if action == 'cancel' and s.in_channels:
             action = 'channels'
         s.in_channels = (action in ('channels', 'monitor', 'input:target', 'input:add', 'syncpace')
-                         or action.startswith(('pairs:', 'pair:', 'remove:', 'del:', 'syncpace-targets:', 'syncpace-edit:')))
+                         or action.startswith(('pairs:', 'pair:', 'remove:', 'del:', 'syncpace:',
+                                               'syncpace-targets:', 'syncpace-edit:')))
         if action in ('home', 'cancel'):
             s.start_link = ''
             await self._screen(s, *self.home_view(), replace=s.result_receipt)
@@ -530,7 +532,8 @@ class AdminPanel:
         elif action.startswith('queue-clear-held:'):
             job = int(action.rsplit(':', 1)[1])
             await self._confirm(s, ('clear-held-edit', job),
-                                f'清理待映射编辑 #{job}？这次编辑将不再等待自动同步。')
+                                '清理这条等待记录吗？清理后，Bot 就不会再为这条记录补同步。'
+                                '原帖、目标帖和其他任务都会保留。', ok_label='确认清理')
         elif action.startswith('repair:'):
             _, verb, job = action.split(':')
             await self._review_action(s, verb, int(job))
@@ -546,8 +549,8 @@ class AdminPanel:
             await self._mapping_retention_input(s, int(action.split(':')[1]))
         elif action == 'channels':
             await self._channels_view(s)
-        elif action == 'syncpace':
-            await self._sync_pacing_settings(s)
+        elif action == 'syncpace' or action.startswith('syncpace:'):
+            await self._sync_pacing_settings(s, int(action.partition(':')[2] or 0))
         elif action.startswith('syncpace-targets:'):
             await self._sync_pacing_targets(s, int(action.split(':')[1]))
         elif action.startswith('syncpace-edit:'):
@@ -604,17 +607,34 @@ class AdminPanel:
             BACK,
         ], replace=s.result_receipt)
 
-    async def _sync_pacing_settings(self, s, *, notice='', send=None):
+    async def _sync_pacing_settings(self, s, page=0, *, notice='', send=None):
         s.in_channels = True
+        targets = self.bot.placeholder_targets()
+        page_size = 24
+        pages = max(1, (len(targets) + page_size - 1) // page_size)
+        page = min(page, pages - 1)
+        intervals = []
+        for target in targets[page * page_size:(page + 1) * page_size]:
+            name = self.bot.channel_label(target, name_limit=28)
+            seconds = sync_pacing_value(self.journal.sync_pacing(target)[0])
+            intervals.append(f'• {name}　{seconds}')
+        lines = ['自动同步设置', '', '频道发送间隔', *(intervals or ['还没有设置目标频道'])]
+        nav = []
+        if page > 0:
+            nav.append(('上一页', f'syncpace:{page - 1}'))
+        if page + 1 < pages:
+            nav.append(('下一页', f'syncpace:{page + 1}'))
+        if nav:
+            lines.append(f'第 {page + 1}/{pages} 页')
         window = sync_pacing_value(self.journal.sync_pacing(0)[0])
-        text = ('自动同步设置\n\n'
-                f'频道发送间隔\n{SYNC_SEND_HINT}\n\n'
-                f'编辑等待时间 {window}\n{SYNC_EDIT_HINT}')
+        lines.extend(('', SYNC_SEND_HINT, '', '编辑等待时间', f'所有频道　{window}', '',
+                      SYNC_EDIT_HINT, '', SYNC_WAIT_HINT))
         if notice:
-            text += f'\n\n{notice}'
-        await self._screen(s, text, [
+            lines.extend(('', notice))
+        await self._screen(s, '\n'.join(lines), [
+            *([nav] if nav else []),
             [('设置频道发送间隔', 'syncpace-targets:0')],
-            [('设置编辑等待时间', 'syncpace-edit:0:0')],
+            [('设置编辑等待时间', f'syncpace-edit:0:{page}')],
             [('返回频道管理', 'channels')],
         ], send=send)
 
@@ -654,18 +674,21 @@ class AdminPanel:
             lines.append(notice)
         await self._prompt_with_cancel(
             s, PROMPT + '请回复秒数，输入 0 可关闭这项等待。', '\n'.join(lines),
-            cancel_action=f'syncpace-targets:{page}' if target else 'syncpace',
+            cancel_action=f'syncpace-targets:{page}' if target else f'syncpace:{page}',
         )
 
     async def _mapping_retention_input(self, s, page, *, notice=''):
         async with self.bot._monitor_db_lock:
             days = self.bot.monitor_mapping_retention()
         s.stage, s.guard = 'mapping-retention', (page, days)
-        current = f'{days} 天' if days else '永久保留'
-        text = f'映射保留天数\n\n当前：{current}。从目标帖确认送达时开始计算。'
+        current = f'保留 {days} 天' if days else '永久保留'
+        text = (f'映射保留天数\n\n当前{current}\n\n'
+                '源帖映射记录了每篇原帖对应哪一条目标帖。Bot 同步编辑时，会用这份记录找到要更新的帖子。\n\n'
+                '保留天数从 Bot 确认目标帖已发出时开始算。比如，设为 7 天，这份记录从确认送达起保留 7 天。'
+                '填 0 可以永久保留。')
         if notice:
             text += '\n' + notice
-        await self._prompt_with_cancel(s, PROMPT + '请回复 0 到 36500 之间的整数，0 表示永久保留。',
+        await self._prompt_with_cancel(s, PROMPT + '请回复这条消息，输入 0 到 36500 之间的整数。填 0 可以永久保留。',
                                        text, cancel_action=f'mappings:{page}')
 
     async def _system_view(self, s):
@@ -1137,7 +1160,7 @@ class AdminPanel:
             if task['id'] is not None:
                 rows.append([(label + ' 详情', f'queue-job:{selected}:{page}:{task["type"]}:{task["id"]}')])
         if not visible:
-            lines.append('当前没有待映射编辑。' if selected == 'held' else
+            lines.append('目前没有等待同步的编辑。' if selected == 'held' else
                          '文件暂存区尚未配置。' if selected == 'download' and not view['downloads_configured']
                          else '当前筛选下队列为空。')
         nav = []
@@ -1183,15 +1206,20 @@ class AdminPanel:
         if not task:
             await self._screen(s, '任务已离开当前队列，请返回刷新。', [back], replace=replace_panel)
             return
+        target_label = '目标频道' if task['bucket'] == 'held' else '目标'
         lines = [f'{QUEUE_ICONS[task["bucket"]]} 转发 #{job} · {task["status"]}', '',
-                 f'类型：{task["label"]}', f'来源：{task["source"]}', f'目标：{task["target"]}',
+                 f'类型：{task["label"]}', f'来源：{task["source"]}', f'{target_label}：{task["target"]}',
                  f'原帖链接：{task["link"]}']
         controls = []
         if task['bucket'] == 'held':
-            lines.append(f'源消息 ID：{task["message_id"]}')
+            lines.append(f'原帖消息 ID：{task["message_id"]}')
             if task['created_at']:
-                lines.append(f'编辑入队时间：{self._format_timestamp(task["created_at"])}')
-            lines.append(task['reason'])
+                lines.append(f'开始等待时间：{self._format_timestamp(task["created_at"])}')
+            lines.extend((
+                '', '原帖已经改过了，Bot 还在等它和目标频道里的一条帖子对应起来。'
+                    '比如，原帖刚发出就改了，首次转发可能还在排队。',
+                '', '找到对应的目标帖后，Bot 会把原帖的最新内容同步过去。',
+            ))
             controls.append(('清理这条待映射编辑…', f'queue-clear-held:{job}'))
         elif task['bucket'] == 'review':
             review = self.journal.review(job)
@@ -1583,9 +1611,12 @@ class AdminPanel:
                 await self._mapping_retention_input(s, page, notice='请输入 0 到 36500 之间的整数。')
                 return
             days = int(value)
-            label = f'保留 {days} 天' if days else '永久保留'
-            await self._confirm(s, ('set-mapping-retention', days, previous, page),
-                                f'将源帖映射设为{label}？启用自动清理时，超过保留期的旧帖将无法继续同步编辑。',
+            if days == 0:
+                detail = '将映射设为永久保留吗？保存后，Bot 会停止按天数自动清理映射。'
+            else:
+                detail = (f'将映射保留时间设为 {days} 天吗？已经超过 {days} 天的记录会在接下来的检查中清理。'
+                          '帖子会保留，Bot 将无法再通过这些记录找到目标帖来同步编辑。')
+            await self._confirm(s, ('set-mapping-retention', days, previous, page), detail,
                                 event=event, ok_label='确认保存', cancel_action=f'mappings:{page}')
             return
         if stage == 'syncpace-input':
@@ -1600,7 +1631,7 @@ class AdminPanel:
                 if target:
                     await self._sync_pacing_targets(s, page, notice=notice)
                 else:
-                    await self._sync_pacing_settings(s, notice=notice)
+                    await self._sync_pacing_settings(s, page, notice=notice)
             return
         if stage == 'review-bind':
             try:
@@ -1808,7 +1839,7 @@ class AdminPanel:
         if cmd[0] == 'clear-held-edit':
             try:
                 self.bot.task_queue.clear_held_edit(cmd[1])
-                notice = '✅ 已清理这条待映射编辑。'
+                notice = '已清理这条等待记录。'
             except ValueError as exc:
                 notice = str(exc)
             await self._queue_panel(s, 'held', int(s.queue_return.rsplit(':', 1)[1]), notice=notice)
@@ -1822,7 +1853,7 @@ class AdminPanel:
             else:
                 s.stage, s.guard = '', None
                 text, rows = await self.mappings_view(page)
-                await self._screen(s, '✅ 映射保留天数已保存。\n\n' + text, rows, parse_mode='html')
+                await self._screen(s, '已保存。Bot 和 WebUI 都会使用这个设置。\n\n' + text, rows, parse_mode='html')
             return
         if cmd[0] == 'clear-download-history':
             staging = self.bot.file_staging

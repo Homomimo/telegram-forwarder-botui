@@ -533,7 +533,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         with self.assertRaisesRegex(ValueError, '请确认'):
             await console.command('clear-held-edit', {'id': old})
         current = hold()
-        with self.assertRaisesRegex(ValueError, '已变化'):
+        with self.assertRaisesRegex(ValueError, '已更新或离开队列'):
             await console.command('clear-held-edit', {'id': old, 'confirmed': True})
         self.assertEqual(next(iter(queue.held_edits()))[1].job_id, current)
         bot.monitor_message_map().remember(SOURCE, TARGET, {42: 542})
@@ -559,7 +559,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         bot._monitor_cleanup_task = asyncio.create_task(bot.monitor_cleanup_loop())
         await asyncio.sleep(0)
         self.assertEqual(mappings.get(SOURCE, 1, TARGET), 101)
-        with self.assertRaisesRegex(ValueError, '已变化'):
+        with self.assertRaisesRegex(ValueError, '保留天数已被修改'):
             await console.command('mapping-retention', {'days': 1, 'previous': 30, 'confirmed': True})
         with self.assertRaisesRegex(ValueError, '整数'):
             await console.command('mapping-retention', {'days': True, 'previous': 0, 'confirmed': True})

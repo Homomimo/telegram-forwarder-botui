@@ -803,7 +803,7 @@ class TaskQueue:
             if edit.job_id == job_id and self.journal.discard_held_edit(job_id):
                 del self._early_edits[key]
                 return
-        raise ValueError('这条待映射编辑已变化或离开队列，请刷新后重新核对。')
+        raise ValueError('这条记录已更新或离开队列。请刷新列表后再核对。')
 
     async def enqueue_edit(self, event, source_id: int, mid: int, target_id: int, *, admission_epoch=None) -> Optional[int]:
         return await self.add_task(event, f"https://t.me/c/{source_id}/{mid}", None, event.chat_id,
@@ -4366,7 +4366,7 @@ class TelegramBot:
                 raise ValueError('Bot 正在停止，请稍后重试。')
             current = self.monitor_mapping_retention()
             if type(previous) is not int or previous != current:
-                raise ValueError('映射保留天数已变化，请刷新后重新设置。')
+                raise ValueError('保留天数已被修改。请刷新，查看当前设置后再保存。')
             self.monitor_message_map().set_retention_days(days, reset_schedule=days != current)
             self._monitor_cleanup_wake.set()
 
