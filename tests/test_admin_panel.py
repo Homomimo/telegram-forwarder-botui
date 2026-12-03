@@ -236,6 +236,26 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('设置频道发送间隔')
         self.assertTrue(self.button(f'新闻归档（{TARGET}） · 8 秒'))
 
+    async def test_sync_pacing_stale_forms_keep_newer_bot_and_web_values(self):
+        from console_http import Console
+
+        self.bot.task_queue.running = True
+        console = Console(self.bot, app, self.bot.task_queue.journal.path.parent)
+        await self.text('/syncpace')
+        await self.click('设置编辑等待时间')
+        await console.command('sync-pacing', {'seconds': 25, 'previous': 0}, owner=UID)
+        await self.reply('5')
+        self.assertIn('当前为25 秒', self.messages[self.session.sync_controls_mid].raw_text)
+        self.assertEqual(self.bot.task_queue.journal.sync_pacing(0)[0], 25)
+        await self.reply('6')
+        self.assertEqual(self.bot.task_queue.journal.sync_pacing(0)[0], 6)
+
+        await self.text(f'/syncpace {TARGET} 12')
+        for old_form in ({'previous': 0}, {}):
+            with self.assertRaises(ValueError):
+                await console.command('sync-pacing', {'target': str(TARGET), 'seconds': 5, **old_form}, owner=UID)
+        self.assertEqual(self.bot.task_queue.journal.sync_pacing(TARGET)[0], 12)
+
     async def test_sync_pacing_displays_edit_wait_without_target_channels(self):
         self.bot.target_chat_id = None
         await self.text('/syncpace edit 3')
@@ -843,7 +863,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(media.read(), b'12345678')
         staging.set_queue_paused(True)
         repeated = staging.control(UID, task.id, 'restart')
-        self.assertEqual(staging.job(UID, repeated).plan, task.plan)
+        self.assertEqual(staging.job(UID, repeated).plan, dict(task.plan, refresh_items=True))
         self.assertEqual(staging.files()[2], 3)
 
     async def test_multi_link_download_flags_invalid_links_without_submitting_valid_ones(self):
@@ -887,6 +907,42 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(staging.download.await_count, 2)
         finally:
             await staging.stop()
+
+    async def test_stalled_download_ready_notification_releases_the_worker(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        first = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/1')
+        second = staging.enqueue_download(UID + 1, f'https://t.me/c/{SOURCE}/2')
+        blocked, delivered = asyncio.Event(), asyncio.Event()
+
+        async def download(job, payload):
+            with closing(staging.connect()) as db, db:
+                staging.finish(db, job, 'done', '下载完成')
+            return '下载完成'
+
+        async def notify(owner, job, result):
+            if job == first:
+                blocked.set()
+                await asyncio.Future()
+            delivered.set()
+            return True
+
+        panel = self.bot.admin_panel
+        with (patch.object(panel, 'allowed', return_value=True),
+              patch.object(panel, 'file_download_ready', side_effect=notify),
+              patch.object(staging, 'download', side_effect=download),
+              patch('file_staging.DOWNLOAD_PANEL_TIMEOUT', 0.1),
+              self.assertLogs('file_staging', 'WARNING') as logs):
+            staging.start()
+            try:
+                await asyncio.wait_for(blocked.wait(), 2)
+                self.assertEqual(staging.job(UID, first).state, 'done')
+                self.assertEqual(staging.job(UID + 1, second).state, 'pending')
+                await asyncio.wait_for(delivered.wait(), 2)
+                self.assertEqual(staging.job(UID + 1, second).state, 'done')
+            finally:
+                await staging.stop()
+        self.assertIn(f'文件任务 {first} 的 Bot 通知未送达', logs.output[0])
 
     async def test_download_resume_preserves_telegram_wait_and_retry_count(self):
         root = Path(self.bot.task_queue.journal.path).parent
@@ -964,6 +1020,41 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         restarted.set_queue_paused(True)
         await wait_for_state(restarted, 'pending', new_job)
         self.assertEqual(restarted.files()[2], 2)
+
+    async def test_redownload_refreshes_replaced_attachment_for_the_original_message(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/99'
+        post = photo(99, group=7)
+        old_plan = dict(link=link, channel=SOURCE, title='素材库',
+                        items=[dict(mid=99, group=7, name='旧.pdf', mime='application/pdf', expected=3)])
+        original = staging.enqueue_download(UID, link, plan=old_plan)
+        with closing(staging.connect()) as db, db:
+            staging.finish(db, original, 'done', '下载完成')
+        post.media = types.MessageMediaDocument(document=types.Document(
+            id=100, access_hash=1, file_reference=b'ref', date=datetime.now(timezone.utc),
+            mime_type='text/plain', size=4, dc_id=2,
+            attributes=[types.DocumentAttributeFilename(file_name='新.txt')]))
+        self.client.get_messages.return_value = [post]
+
+        async def transfer(url, path, *, on_progress):
+            self.assertEqual(url, link)
+            Path(path).write_bytes(b'four')
+
+        job = staging.control(UID, original, 'restart')
+        with patch.object(self.bot.tdl, 'download_media', side_effect=transfer) as download:
+            await staging.download(job, staging.job(UID, job).plan)
+            download.assert_awaited_once()
+            self.assertEqual(self.client.get_messages.await_args.kwargs['ids'], [99])
+            record = staging.files()[0][0]
+            self.assertEqual((record['name'], record['mime'], record['size']), ('素材库_99_新.txt', 'text/plain', 4))
+            self.assertEqual(staging.job(UID, original).plan, old_plan)
+
+            next_job = staging.control(UID, original, 'restart')
+            post.grouped_id = 8
+            with self.assertRaisesRegex(ValueError, '相册归属已变化'):
+                await staging.download(next_job, staging.job(UID, next_job).plan)
+            download.assert_awaited_once()
 
     async def test_download_directory_conflict_logs_both_paths_and_preserves_contents(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1146,9 +1237,38 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             BytesIO(b'{"token":"anonymous"}'),
             BytesIO(b'{"tags":["latest","1.2.4","1.10.0","1.2.3","2.0.0-rc1",null]}'),
         ]
+        replies[1].headers = {}
         with patch.object(versions, 'urlopen', side_effect=replies) as open_url:
             self.assertEqual(versions.fetch_latest_image_version(), '1.10.0')
         self.assertEqual(open_url.call_args.args[0].get_header('Authorization'), 'Bearer anonymous')
+
+    def test_registry_lookup_follows_pagination_and_rejects_incomplete_results(self):
+        def first_page(next_link):
+            page = BytesIO(b'{"tags":["latest","1.1.9"]}')
+            page.headers = {'Link': f'<{next_link}>; rel="next"'}
+            return page
+
+        second = BytesIO(b'{"tags":["1.1.14","2.0.0-rc1"]}')
+        second.headers = {}
+        with patch.object(versions, '_anonymous_token', return_value='anonymous'):
+            with patch.object(versions, 'urlopen', side_effect=[first_page('?last=1.1.9'), second]) as fetch:
+                self.assertEqual(versions.fetch_latest_image_version(), '1.1.14')
+                requests = [call.args[0] for call in fetch.call_args_list]
+                self.assertEqual([req.full_url for req in requests],
+                                 [versions.TAGS_URL, versions.TAGS_URL + '?last=1.1.9'])
+                self.assertEqual([req.get_header('Authorization') for req in requests], ['Bearer anonymous'] * 2)
+
+            with patch.object(versions, 'urlopen', side_effect=[first_page('?last=1.1.9'), TimeoutError]):
+                with self.assertRaises(TimeoutError):
+                    versions.fetch_latest_image_version()
+            with patch.object(versions, 'urlopen', return_value=first_page(versions.TAGS_URL)) as fetch:
+                with self.assertRaisesRegex(ValueError, '分页链接重复'):
+                    versions.fetch_latest_image_version()
+                fetch.assert_called_once()
+            with patch.object(versions, 'urlopen', return_value=first_page('https://example.com/tags')) as fetch:
+                with self.assertRaisesRegex(ValueError, '分页链接无效'):
+                    versions.fetch_latest_image_version()
+                fetch.assert_called_once()
 
     async def test_system_update_requires_private_confirmation_and_empty_queues(self):
         self.enterContext(patch.object(admin_panel, 'VERSION', '1.0.0'))

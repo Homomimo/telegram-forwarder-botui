@@ -131,7 +131,7 @@ test("global edit wait can be saved and refreshed with no target channels", asyn
   input.oninput();
   assert.equal(select("#error").textContent, "");
   await select("#form").onsubmit({ preventDefault() {} });
-  assert.deepEqual(requests, [{ seconds: 3 }]);
+  assert.deepEqual(requests, [{ seconds: 3, previous: 0 }]);
   assert.deepEqual(notices, ["编辑等待时间已保存。"]);
   assert.match(select("#page").innerHTML, /所有频道<\/span>.*3 秒/);
 });

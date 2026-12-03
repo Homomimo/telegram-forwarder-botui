@@ -1,6 +1,7 @@
 import sqlite3
 import time
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
@@ -12,6 +13,88 @@ from test_monitor_tdl_fallback import photo, text
 
 
 class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
+    async def test_archived_target_cannot_be_rebound_after_expiry_or_clear(self):
+        maps = self.bot.monitor_message_map()
+        self.lose_native = True
+        for mid, archived in ((12, 'expiry'), (13, 'clear')):
+            target_mid = mid + 600
+            with self.subTest(archived=archived):
+                maps.remember(SOURCE, TARGET, {mid - 10: target_mid})
+                task = await self.fail_forward(text(mid))
+                self.targets[target_mid] = text(target_mid)
+                self.targets[target_mid].out = True
+                if archived == 'expiry':
+                    self.now += 2 * 86400
+                    maps.cleanup_if_due(1)
+                else:
+                    await self.bot.clear_monitor_mappings()
+                self.assertIsNone(maps.get(SOURCE, mid - 10, TARGET))
+                with self.assertRaisesRegex(ValueError, '已绑定其他'):
+                    await self.service.bind(self.bot.review_copy_task(task.job_id), target_mid)
+                self.assertIsNone(maps.get(SOURCE, mid, TARGET))
+                self.assertIsNotNone(self.bot.task_queue.journal.review(task.job_id))
+        self.client.edit_message.assert_not_awaited()
+
+        # Reopen the v1.1.14 archive layout: it has source tombstones but no target IDs.
+        with maps.db:
+            maps.db.execute('DROP TABLE monitor_pruned_targets')
+            maps.db.execute('DROP TABLE monitor_legacy_target_cutoffs')
+        maps.close()
+        self.bot._monitor_message_map = None
+        maps = self.bot.monitor_message_map()
+        task = await self.fail_forward(text(14))
+        review = self.bot.review_copy_task(task.job_id)
+        old_target = self.targets[612]
+        old_target.date = datetime.fromtimestamp(self.now - 86400, timezone.utc)
+        with self.assertRaisesRegex(ValueError, '需要本任务的送达回执'):
+            await self.service.bind(review, old_target.id)
+        self.assertIsNone(maps.get(SOURCE, 14, TARGET))
+        fresh_target = text(614)
+        fresh_target.date = datetime.fromtimestamp(self.now + 1, timezone.utc)
+        fresh_target.out = True
+        self.targets[614] = fresh_target
+        await self.service.bind(review, fresh_target.id)
+        self.assertEqual(maps.get(SOURCE, 14, TARGET), 614)
+
+    async def test_edit_received_during_manual_repair_updates_to_latest_version(self):
+        task = await self.fail_forward(text(12))
+        async def edit_during_write(*args, **kwargs):
+            self.posts[12].raw_text = '第二版'
+            await self.enqueue(self.event(12), edited=True)
+            await self.process()
+            self.assertEqual(len(self.bot.task_queue.held_edits()), 1)
+            await self.edit(*args, **kwargs)
+        self.client.edit_message.side_effect = edit_during_write
+        await self.service.repair(self.bot.review_copy_task(task.job_id))
+        self.assertEqual(self.targets[581].raw_text, 'text')
+        self.client.edit_message.side_effect = None
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.client.edit_message.await_args.args[1], 581)
+        self.assertEqual(self.client.edit_message.await_args.kwargs['text'], '第二版')
+        self.assertEqual(self.bot.task_queue.journal.restore(), [])
+
+    async def test_manual_repair_and_bind_wake_preexisting_held_edit_once(self):
+        for mid, bind in ((12, False), (13, True)):
+            with self.subTest(bind=bind):
+                await self.enqueue(self.event(mid), edited=True)
+                await self.process()
+                self.lose_native = bind
+                task = await self.fail_forward(text(mid))
+                review = self.bot.review_copy_task(task.job_id)
+                if bind:
+                    self.targets[610] = text(610)
+                    self.targets[610].out = True
+                    await self.service.bind(review, 610)
+                else:
+                    await self.service.repair(review)
+                queue = self.bot.task_queue
+                self.assertEqual(queue.held_edits(), [])
+                self.assertEqual(queue.queue.qsize(), 1)
+                with patch.object(self.client, 'edit_message', AsyncMock()) as edit:
+                    self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+                    edit.assert_awaited_once()
+                self.assertEqual(queue.journal.restore(), [])
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.service = self.bot.review_placeholders

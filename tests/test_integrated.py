@@ -796,6 +796,38 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         with self.assertRaises(ValueError):
             await submit(restored, 2)
 
+    async def test_web_range_resolution_cannot_enqueue_across_stop(self):
+        from console_http import Console
+
+        bot = self.bot
+        queue = bot.task_queue
+        queue.running = True
+        console = Console(bot, app, bot.console_data)
+        resolving, release = asyncio.Event(), asyncio.Event()
+
+        async def resolve(link):
+            resolving.set()
+            await release.wait()
+            return SOURCE, '测试频道'
+
+        payload = dict(key='1' * 32, src='https://t.me/examplefeed/7',
+                       kind='range', end='9', target=str(TARGET))
+        with patch.object(bot, 'resolve_channel', resolve):
+            submit = asyncio.create_task(console.command('submit', payload))
+            try:
+                await asyncio.wait_for(resolving.wait(), 2)
+                await queue.stop_tdl_tasks()
+                release.set()
+                with self.assertRaisesRegex(ValueError, '管理员已清空队列'):
+                    await submit
+                self.assertTrue(queue.queue.empty())
+                job = await console.command('submit', payload)
+                self.assertEqual(queue.queue.qsize(), 1)
+                self.assertIsInstance(job, int)
+            finally:
+                submit.cancel()
+                await asyncio.gather(submit, return_exceptions=True)
+
     async def test_manual_tdl_clone_reports_transferred_bytes_and_confirmed_messages(self):
         bot = self.bot
         queue = bot.task_queue
@@ -833,6 +865,63 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertIn("当前传输：12.0 MB", messages)
         self.assertNotIn("CPU:", messages)
         self.assertNotIn("Memory:", messages)
+
+    async def test_manual_tdl_nonzero_exit_uses_only_the_complete_matching_receipt(self):
+        bot = self.bot
+        queue = bot.task_queue
+        (bot.console_data / 'accounts' / 'tdl-home' / '.tdl').mkdir(parents=True)
+        self.prepare_manual_posts({7: None})
+        bot.client.forward.side_effect = app.errors.ChatForwardsRestricted(None)
+
+        for matching in (True, False):
+            with self.subTest(matching=matching):
+                async def run(args, progress):
+                    token = args[args.index('--relay-token') + 1]
+                    receipt = Path(args[args.index('--relay-receipt') + 1])
+                    row = dict(version=1, token=token if matching else 'wrong-attempt',
+                               source=7, target=701, actor=77, operation='send',
+                               **{'from': SOURCE, 'to': TARGET})
+                    receipt.write_text(json.dumps(row) + '\n', encoding='utf-8')
+                    return 1, '', ''
+
+                with patch.object(bot.tdl, '_run_command', side_effect=run) as command:
+                    await queue.add_task(None, f'https://t.me/c/{SOURCE}/7', None, 61, target_chat_id=TARGET)
+                    task = await self.process()
+                command.assert_awaited_once()
+                expected = app.TaskStatus.COMPLETED if matching else app.TaskStatus.UNCONFIRMED
+                self.assertEqual(task.status, expected)
+                delivery = bot.forward_log.add.call_args.kwargs['delivery']
+                self.assertEqual(delivery.members, {7: 701 if matching else app.UNKNOWN})
+
+    async def test_manual_slow_mode_preserves_prior_receipt_and_leaves_remaining_posts_unsent(self):
+        bot = self.bot
+        queue = bot.task_queue
+        self.prepare_manual_posts({7: None, 8: None, 9: None})
+        forward = bot.client.forward
+        send = forward.side_effect
+
+        async def slow_mode(request):
+            if request.id == [8]:
+                raise app.errors.SlowmodeWait(10)
+            return send(request)
+
+        async def export(source, first, last, path, progress):
+            Path(path).write_text(json.dumps({'id': source, 'messages': [{'id': mid} for mid in (7, 8, 9)]}))
+            return True, ''
+
+        forward.side_effect = slow_mode
+        for data in (bot.console_data, None):
+            with self.subTest(integrated=data is not None), patch.object(bot, 'console_data', data):
+                forward.reset_mock()
+                with patch.object(bot.tdl, 'export_range', side_effect=export):
+                    await queue.add_task(None, f'https://t.me/c/{SOURCE}/7', None, 61, mode='export_range',
+                                         source_chat_id=SOURCE, target_chat_id=TARGET, message_ids=[7, 9])
+                    task = await self.process()
+                self.assertEqual([call.args[0].id for call in forward.await_args_list], [[7], [8]])
+                self.assertEqual(task.status, app.TaskStatus.FAILED)
+                self.assertIn('本批未发送。请等待 10 秒', task.error_msg)
+                delivery = bot.forward_log.add.call_args.kwargs['delivery']
+                self.assertEqual(delivery.members, {7: 721, 8: app.FAILED, 9: app.FAILED})
 
     def prepare_manual_posts(self, groups):
         client = self.bot.client
@@ -971,6 +1060,41 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
+            bot.user_client = None
+
+    async def test_user_session_refresh_retries_both_stat_checks_with_current_session_intact(self):
+        from launch import refresh_account
+
+        bot = self.bot
+        old = object()
+        bot.user_client = old
+        bot._startup_phase = None
+        before, after = SimpleNamespace(st_mtime_ns=1), SimpleNamespace(st_mtime_ns=2)
+        path = SimpleNamespace(stat=Mock(side_effect=[
+            before, PermissionError(), before, after, PermissionError(), after, after,
+        ]))
+        delays = []
+        disconnect = AsyncMock()
+
+        async def sleep(delay):
+            delays.append(delay)
+            if len(delays) == 5:
+                raise asyncio.CancelledError
+            self.assertIs(bot.user_client, old)
+            disconnect.assert_not_awaited()
+
+        try:
+            with (patch('launch.asyncio.sleep', side_effect=sleep),
+                  patch.object(bot, '_disconnect_user_monitor', disconnect),
+                  patch.object(bot, 'start_user_monitor', AsyncMock()) as start,
+                  self.assertLogs('launch', 'WARNING') as logs,
+                  self.assertRaises(asyncio.CancelledError)):
+                await refresh_account(bot, path)
+            self.assertEqual(delays, [1, 2, 1, 2, 1])
+            self.assertEqual(len(logs.output), 2)
+            disconnect.assert_awaited_once_with(old)
+            start.assert_awaited_once()
+        finally:
             bot.user_client = None
 
     async def test_waiting_clone_yields_native_lane_and_runs_between_download_files(self):

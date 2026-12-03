@@ -111,7 +111,7 @@ async def publish(bot, route, ids, group, mark, *, tdl_step):
                     mark(dict.fromkeys(batch, UNKNOWN))
                     sent = await client(request)
             pairs = receipt_pairs(sent, reserved, allow_short=not isinstance(request, functions.messages.ForwardMessages))
-        except (errors.ChatWriteForbidden, errors.ChatAdminRequired, errors.ChannelPrivate,
+        except (errors.SlowmodeWait, errors.ChatWriteForbidden, errors.ChatAdminRequired, errors.ChannelPrivate,
                 errors.MessageIdInvalid, *FLOOD_WAIT, errors.ChatForwardsRestricted):
             mark(dict.fromkeys(batch, FAILED))
             raise

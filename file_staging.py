@@ -37,6 +37,7 @@ FILENAME_SEPARATORS = frozenset('/\\:*?"<>|')
 TDL_DOWNLOAD_STATS = re.compile(r'\[\s*([0-9]{1,15}(?:\.[0-9]{1,3})?) (B|KB|MB|GB|TB)(?=\s+in\s|;|\])')
 TERMINAL_ESCAPE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 PROGRESS_INTERVAL = 4
+DOWNLOAD_PANEL_TIMEOUT = 5
 
 
 class FileJob(NamedTuple):
@@ -270,7 +271,8 @@ class FileStaging:
         if action == 'restart' and row.state == 'done':
             if not row.link and not row.plan.get('items'):
                 raise ValueError('此记录缺少下载来源，无法重新下载。')
-            return self.enqueue_download(owner, row.link, plan=row.plan)
+            plan = dict(row.plan, refresh_items=True) if row.plan.get('items') else row.plan
+            return self.enqueue_download(owner, row.link, plan=plan)
         if action == 'pause':
             if row.state not in ('pending', 'working'):
                 raise ValueError('任务当前不能暂停。')
@@ -498,11 +500,36 @@ class FileStaging:
         return dict(links=links, channels=len(channels), groups=len(albums),
                     items=list(items.values())), []
 
+    async def _refresh_download_items(self, payload):
+        # Keep the confirmed selection, including the order of a multi-link download.
+        ids_by_channel = {}
+        for item in payload['items']:
+            channel = item.get('channel', payload.get('channel'))
+            ids_by_channel.setdefault(channel, []).append(item['mid'])
+
+        posts_by_channel = {}
+        for channel, ids in ids_by_channel.items():
+            _, _, posts = await self._read_source(channel, ids)
+            posts_by_channel[channel] = {post.id: post for post in posts if post}
+
+        items = []
+        for item in payload['items']:
+            channel = item.get('channel', payload.get('channel'))
+            post = posts_by_channel[channel].get(item['mid'])
+            if post is None or post.grouped_id != item['group']:
+                raise ValueError('原帖已不可用或相册归属已变化，请重新选择要下载的帖子。')
+            items.append(dict(item, **media_info(post), expected=expected_size(post)))
+        return items
+
     async def download(self, job, payload):
-        if 'items' not in payload:
-            payload = await self.plan(link=payload['link'], single=not payload.get('album', True))
-            if payload['incomplete']:
-                raise ValueError('无法确认相册的全部文件。你可以重试，或只下载当前这一项。')
+        if 'items' not in payload or payload.get('refresh_items'):
+            if 'items' not in payload:
+                payload = await self.plan(link=payload['link'], single=not payload.get('album', True))
+                if payload['incomplete']:
+                    raise ValueError('无法确认相册的全部文件。你可以重试，或只下载当前这一项。')
+            else:
+                payload = dict(payload, items=await self._refresh_download_items(payload))
+                del payload['refresh_items']
             await self._write_download(
                 lambda db: db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(payload), job))
             )
@@ -727,17 +754,23 @@ class FileStaging:
                         status = f'⏸ 下载任务 #{job} 已暂停。'
                         if total:
                             status += f'已完成 {record.completed}/{total} 项。'
-                        if not await asyncio.wait_for(self.bot.admin_panel.file_download_progress(owner, job, status), 5):
+                        if not await asyncio.wait_for(
+                            self.bot.admin_panel.file_download_progress(owner, job, status), DOWNLOAD_PANEL_TIMEOUT
+                        ):
                             await asyncio.wait_for(self.bot.client.send_message(owner, status, link_preview=False), 10)
                         continue
                     if not completed:
                         status = result + ' 将自动重试。' if retrying else '下载未完成。\n' + result
-                        if await asyncio.wait_for(self.bot.admin_panel.file_download_progress(owner, job, status), 5):
+                        if await asyncio.wait_for(
+                            self.bot.admin_panel.file_download_progress(owner, job, status), DOWNLOAD_PANEL_TIMEOUT
+                        ):
                             continue
                         if retrying:
                             continue
                     if completed:
-                        if await self.bot.admin_panel.file_download_ready(owner, job, result):
+                        if await asyncio.wait_for(
+                            self.bot.admin_panel.file_download_ready(owner, job, result), DOWNLOAD_PANEL_TIMEOUT
+                        ):
                             continue
                         result += ' 打开「📥 下载暂存」查看文件。'
                     await asyncio.wait_for(self.bot.client.send_message(

@@ -6,6 +6,9 @@ from pathlib import Path
 
 from channel_input import numeric_channel
 
+HELD_EDIT_KEY = ("json_extract(payload,'$.source_chat_id'), json_extract(payload,'$.message_ids[0]'), "
+                 "json_extract(payload,'$.target_chat_id')")
+
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
@@ -33,6 +36,7 @@ class TaskJournal:
                 db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, '
                            'state TEXT NOT NULL, payload TEXT NOT NULL)')
                 db.execute('CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state)')
+                db.execute(f"CREATE INDEX IF NOT EXISTS early_by_post ON jobs({HELD_EDIT_KEY}) WHERE state='early'")
                 db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
@@ -62,8 +66,19 @@ class TaskJournal:
             'SELECT seconds,last_write,server_until,forward_until,rejected_at,forward_rejected_at '
             'FROM sync_pacing WHERE target=?', (target,)).fetchone() or (0, 0, 0, 0, 0, 0)
 
-    def set_sync_interval(self, target, seconds):
+    def sync_intervals(self, targets):
+        return dict(self.open().execute('SELECT target,seconds FROM sync_pacing '
+                                        'WHERE target IN (SELECT value FROM json_each(?))',
+                                        (json.dumps(targets),)))
+
+    def set_sync_interval(self, target, seconds, *, previous=None):
         with self.open() as db:
+            if previous is not None:
+                db.execute('BEGIN IMMEDIATE')
+                current = self.sync_pacing(target)[0]
+                if type(previous) is not int or current != previous:
+                    value = f'{current} 秒' if current else '不等待'
+                    raise ValueError(f'设置已改变，当前为{value}。请重新打开设置，核对后再保存。')
             db.execute('INSERT INTO sync_pacing(target,seconds) VALUES(?,?) '
                        'ON CONFLICT(target) DO UPDATE SET seconds=excluded.seconds', (target, seconds))
 
@@ -213,6 +228,27 @@ class TaskJournal:
     def discard_held_edit(self, job_id):
         with self.open() as db:
             return bool(db.execute("DELETE FROM jobs WHERE id=? AND state='early'", (job_id,)).rowcount)
+
+    def held_edit(self, key):
+        return self.open().execute(
+            "SELECT id, COALESCE(NULLIF(json_extract(payload,'$.last_edit_at'),0), "
+            f"json_extract(payload,'$.created_at')) FROM jobs WHERE state='early' AND ({HELD_EDIT_KEY})=(?,?,?)",
+            key).fetchone()
+
+    def hold_edit(self, task):
+        with self.open() as db:
+            previous = self.held_edit(task.edit_key)
+            jid = self._save(db, task, 'early')
+            if previous and previous[0] != jid:
+                db.execute("DELETE FROM jobs WHERE id=? AND state='early'", (previous[0],))
+        task.job_id = jid
+        return previous is None
+
+    def held_edit_rows(self, *, job_id=None, limit=-1, offset=0):
+        query = f"SELECT {HELD_EDIT_KEY}, id, json_extract(payload,'$.created_at') FROM jobs WHERE state='early'"
+        if job_id is not None:
+            return self.open().execute(query + ' AND id=?', (job_id,)).fetchall()
+        return self.open().execute(query + ' ORDER BY id DESC LIMIT ? OFFSET ?', (limit, offset)).fetchall()
 
     def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=()):
         with self.open() as db:

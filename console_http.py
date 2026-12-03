@@ -109,14 +109,15 @@ class Console:
             ]
             total, reviews = queue.journal.reviews(limit=100)
             snapshot = queue.snapshot(limit=60)
+            targets = bot.placeholder_targets()
+            intervals = queue.journal.sync_intervals([0, *targets])
             return dict(
                 mode="live",
                 version=VERSION,
                 config={
                     "target": str(bot.target_chat_id or ""),
-                    "edit_window": queue.journal.sync_pacing(0)[0],
-                    "sync_intervals": {str(target): queue.journal.sync_pacing(target)[0]
-                                       for target in bot.placeholder_targets()},
+                    "edit_window": intervals.get(0, 0),
+                    "sync_intervals": {str(target): intervals.get(target, 0) for target in targets},
                 },
                 channel_names={
                     str(cid): name
@@ -207,7 +208,8 @@ class Console:
         check(queue.running and not bot._stopping, "Bot 队列尚未就绪")
         if op == "sync-pacing":
             target = numeric_channel(str(p["target"])) if "target" in p else 0
-            bot.set_sync_pacing(target, p.get("seconds"))
+            check(type(p.get("previous")) is int, "请重新打开自动同步设置，核对当前值后再保存。")
+            bot.set_sync_pacing(target, p.get("seconds"), previous=p["previous"])
             return {"ok": True}
         if op == "channel-pair":
             action = p.get("action")
@@ -246,6 +248,7 @@ class Console:
                 "name": bot.channel_names.get(cid, ""),
             }
         if op == "submit":
+            epoch = queue.admission_epoch
             key = p.get("key")
             check(
                 isinstance(key, str) and re.fullmatch(r"[a-f0-9-]{32,36}", key),
@@ -291,9 +294,10 @@ class Console:
                 )
             check(target == bot.target_chat_id, "目标频道已改变，请重新确认")
             job_id = await queue.add_task(
-                None, link, None, 0, target_chat_id=target, web_key=key, **opts
+                None, link, None, 0, target_chat_id=target, web_key=key,
+                admission_epoch=epoch, **opts,
             )
-            check(job_id is not None, queue.admission_error())
+            check(job_id is not None, queue.admission_error(admission_epoch=epoch))
             return job_id
         if op == "target":
             target = self.core.parse_chat_id(str(p.get("target", "")))
