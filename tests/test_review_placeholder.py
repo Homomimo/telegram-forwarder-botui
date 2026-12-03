@@ -111,6 +111,31 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(queue.journal.restore(), [])
         self.assertEqual(self.sent, ['marker', 'marker'])
 
+    async def test_automatic_failure_markers_share_target_interval_and_resume_after_restart(self):
+        queue = self.bot.task_queue
+        queue.set_sync_interval(TARGET, 90)
+        first = await self.fail_forward(text(12))
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(queue.journal.sync_pacing(TARGET)[1], self.now)
+        # Start with a second confirmed failure while the target is still waiting.
+        await self.enqueue(self.event(13))
+        task = queue.queue.get_nowait()
+        queue.queue.task_done()
+        await self.service.automatic(task)
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'new')
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(task.ready_at, self.now + 90)
+        for timer in list(queue._retry_timers):
+            timer.cancel()
+        queue._retry_timers.clear()
+        queue._loaded = False
+        queue._restore()
+        self.assertEqual((await self.run_retry()).job_id, task.job_id)
+        self.assertEqual(self.sent, ['marker', 'marker'])
+        self.assertEqual(queue.journal.sync_pacing(TARGET)[1], self.now)
+        self.assertEqual(queue.journal.reviews()[0], 2)
+        self.assertNotEqual(self.service.get(first.job_id)['mid'], self.service.get(task.job_id)['mid'])
+
     async def test_flood_during_read_can_publish_marker_without_a_copy_rpc(self):
         post = text(12)
         with patch.object(self.bot, 'monitor_route', AsyncMock(side_effect=app.errors.FloodWait(60))):

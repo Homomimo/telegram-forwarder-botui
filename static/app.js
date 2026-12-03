@@ -71,11 +71,15 @@ function channelLabel(id) {
   const display = bare > 0 ? String(bare) : String(id);
   return name ? `${name}（${display}）` : display;
 }
+let modalRevision = 0;
 function modal(title, html, ok, fn, back = "关闭") {
+  if (!$("#dlg").open) retireLogin();
+  modalRevision++;
   $("#mt").textContent = title;
   $("#fields").innerHTML = html;
   $("#error").textContent = "";
   $("#submit").hidden = !fn;
+  $("#submit").disabled = false;
   $("#submit").style.display = fn ? "" : "none";
   $("#submit").textContent = ok || "确认";
   $("#back").textContent = back;
@@ -760,9 +764,9 @@ function configureChannel(isTarget) {
       `<small>支持公开频道、私有频道和原帖链接，不接受邀请链接。</small>`,
     "识别频道",
     async (p) => {
-      const dialogGeneration = generation;
+      const dialogGeneration = modalRevision;
       const preview = await act("preview-channel", { channel: p[key] });
-      if (generation !== dialogGeneration || !$("#dlg").open) return false;
+      if (modalRevision !== dialogGeneration || !$("#dlg").open) return false;
       const id = preview.channel;
       const resolved = preview.title ? pair("频道名称", preview.title) : "";
       modal(
@@ -793,11 +797,11 @@ function editPair(id) {
   const source = row ? pair("源频道", channelLabel(row.source)) : field("源频道", "source", "频道 ID、@用户名或链接");
   modal(label, source + field("目标频道", "target", "频道 ID、@用户名或链接", row ? markedId(row.target) : ""),
     "识别频道", async (p) => {
-      const dialogGeneration = generation;
+      const dialogGeneration = modalRevision;
       const resolve = (channel) => act("preview-channel", { channel });
       const src = row ? { channel: row.source } : await resolve(p.source);
       const dst = await resolve(p.target);
-      if (generation !== dialogGeneration || !$("#dlg").open) return false;
+      if (modalRevision !== dialogGeneration || !$("#dlg").open) return false;
       const display = (info) => info.title ? `${info.title}（${info.channel}）` : channelLabel(info.channel);
       modal(label, pair("源频道", display(src)) + pair("目标频道", display(dst)) +
         '<p class="hint">请核对频道。Bot 尚未验证读写权限。</p>', "确认保存",
@@ -1008,7 +1012,7 @@ function openLogin(provider) {
       (userLogin ? "Kurigram" : "TDL") + (replace ? " 重新扫码登录" : " 扫码登录");
   const steps =
     "<p>在已登录的 Telegram 手机上打开「设置 → 设备 → 连接桌面设备」，扫描本窗口的二维码并确认。</p>";
-  const my = ++generation;
+  let my;
   const applicationFields = userLogin
     ? `<details><summary>使用其他 Telegram 应用凭据（可选）</summary>
        <p class="hint">默认使用${replace ? "当前会话保存的凭据" : "容器配置的凭据"}。如需更换，请同时填写两项。</p>
@@ -1035,13 +1039,14 @@ function openLogin(provider) {
       return false;
     },
   );
+  my = ++generation;
 }
 async function pollLogin(my, flow, title) {
   let last = "";
   while (my === generation && $("#dlg").open) {
     try {
       const v = await authPost("poll", { flow });
-      if (my !== generation) return;
+      if (my !== generation || !$("#dlg").open) return;
       if (v.phase === "scan") {
         if (last !== "scan")
           modal(
@@ -1077,6 +1082,7 @@ async function pollLogin(my, flow, title) {
           "验证",
           async (p) => {
             await authPost("password", { flow, password: p.password });
+            if (my !== generation || !$("#dlg").open) return false;
             modal(title, "<p>正在验证…</p>", null, null);
             return false;
           },
@@ -1094,7 +1100,7 @@ async function pollLogin(my, flow, title) {
       }
       last = v.phase;
     } catch (e) {
-      if (my === generation) {
+      if (my === generation && $("#dlg").open) {
         modal(title, `<p>${esc(e.message)}。关闭后重试。</p>`, null, null);
       }
       return;
@@ -1102,26 +1108,33 @@ async function pollLogin(my, flow, title) {
     await new Promise((r) => setTimeout(r, 800));
   }
 }
-$("#dlg").addEventListener("close", () => {
+function retireLogin() {
   generation++;
   if (loginTicket) {
     authPost("cancel", { flow: loginTicket }).catch(() => {});
     loginTicket = null;
   }
+}
+$("#dlg").addEventListener("close", () => {
+  if ($("#dlg").open) return;
+  modalRevision++;
+  retireLogin();
   $("#fields").replaceChildren();
   callback = null;
 });
 $("#form").onsubmit = async (e) => {
   e.preventDefault();
   if (!callback) return;
+  const revision = modalRevision;
+  const ownsDialog = () => revision === modalRevision && $("#dlg").open;
   $("#submit").disabled = true;
   try {
     const keepOpen = await callback(Object.fromEntries(new FormData(e.target)));
-    if (keepOpen !== false) $("#dlg").close();
+    if (keepOpen !== false && ownsDialog()) $("#dlg").close();
   } catch (err) {
-    $("#error").textContent = err.message;
+    if (ownsDialog()) $("#error").textContent = err.message;
   } finally {
-    $("#submit").disabled = false;
+    if (ownsDialog()) $("#submit").disabled = false;
   }
 };
 $("#back").onclick = $("#close").onclick = () => $("#dlg").close();

@@ -75,7 +75,12 @@ def forward_task(bot, job):
             } | {int(mid): dest for mid, dest in marker.get('pairs', {}).items()}
             members = [[mid, confirmed.get(mid, 0)] for mid in bot.review_placeholders.members(task)]
             return review_row(bot, review, dict(members=members, album=task.grouped_id is not None))
-        evidence = next((row for row in reversed(bot.forward_log.get_recent(100))
+        if review.get('manual_review_album') is not None:
+            return review_row(bot, review, dict(
+                members=list(queue.journal.manual_review_members(job).items()),
+                album=review['manual_review_album'],
+            ))
+        evidence = next((row for row in reversed(bot.forward_log.get_all())
                          if row.get('job_id') == job and row.get('to') == review['target_chat_id']), None)
         return review_row(bot, review, evidence)
     for key, edit in queue.held_edits():

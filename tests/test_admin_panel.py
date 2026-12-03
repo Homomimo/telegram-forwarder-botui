@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
+from time import time
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -771,6 +772,47 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.text('/download ' + ' '.join([good] * 21))
         self.assertIn('每次可提交 1–20 条', self.page.raw_text)
         self.assertFalse(staging.recent(UID))
+
+    async def test_download_worker_recovers_after_sqlite_lock(self):
+        root = Path(self.bot.task_queue.journal.path).parent
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        first = staging.enqueue_download(61, 'https://t.me/c/1012345678/1')
+        staging.download = AsyncMock(side_effect=ValueError('test download'))
+        staging.start()
+        lock = staging.connect()
+        try:
+            lock.execute('BEGIN EXCLUSIVE')
+            with self.assertLogs('file_staging', 'WARNING'):
+                await asyncio.sleep(0.3)
+            self.assertFalse(staging.worker.done())
+        finally:
+            lock.close()
+        second = staging.enqueue_download(61, 'https://t.me/c/1012345678/2')
+        async def wait_for_both():
+            while any(staging.job(61, job).state != 'failed' for job in (first, second)):
+                await asyncio.sleep(0.01)
+        try:
+            with patch.object(self.bot.admin_panel, 'allowed', return_value=True):
+                await asyncio.wait_for(wait_for_both(), 3)
+            self.assertEqual(staging.download.await_count, 2)
+        finally:
+            await staging.stop()
+
+    async def test_download_resume_preserves_telegram_wait_and_retry_count(self):
+        root = Path(self.bot.task_queue.journal.path).parent
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        job = staging.enqueue_download(UID, 'https://t.me/c/1012345678/1')
+        ready = time() + 900
+        with closing(staging.connect()) as db, db:
+            db.execute("UPDATE jobs SET ready=?,attempts=2,result='limited' WHERE id=?", (ready, job))
+        staging.control(UID, job, 'pause')
+        staging.control(UID, job, 'resume')
+        with closing(staging.connect()) as db:
+            self.assertEqual(db.execute('SELECT ready,attempts FROM jobs WHERE id=?', (job,)).fetchone(), (ready, 2))
+        self.assertEqual(staging._claim_download(), (None, ready))
+        staging.control(UID, job, 'pause')
+        staging.control(UID, job, 'restart')
+        self.assertEqual(staging._claim_download(), (None, ready))
 
     async def test_download_worker_keeps_checkpoints_across_pause_and_restart(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1560,7 +1602,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         q.queue.task_done()
         q.journal.save(task, 'review')
         self.assertEqual(task.job_id, download_id)
-        self.bot.forward_log.get_recent.return_value = [
+        self.bot.forward_log.get_all.return_value = [
             {'job_id': task.job_id, 'to': TARGET, 'members': [[42, 612], [43, 613], [44, 0]], 'album': True},
         ]
         await self.text('/queue')

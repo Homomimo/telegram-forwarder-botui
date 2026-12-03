@@ -12,6 +12,7 @@ from pyrogram.raw import functions, types
 from bot_fixture import FakeClient, MonitorHarness, SOURCE, TARGET, app
 from forward_records import counts, history_detail, history_list
 from manual_forward import read_export
+from queue_view import forward_task
 from telegram_client import RelayMessage
 
 ForwardLog = app.ForwardLog
@@ -98,6 +99,24 @@ class ManualTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['members'], again['members']], [[[10, 300]], [[10, 430]]])
         self.assertIn(f'href="https://t.me/c/{TARGET}/430"', history_list([again], 1)[0])
         self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 10, TARGET), 90)
+
+    async def test_review_receipts_survive_history_growth_clear_and_reopen(self):
+        await self.test_album_partial_reversed_receipts_and_links()
+        journal = self.q.journal
+        job = journal.reviews()[1][0]['job_id']
+        expected = forward_task(self.bot, job)
+        for _ in range(100):
+            self.bot.forward_log.add('other', TARGET, True)
+        self.assertTrue(self.bot.forward_log.clear())
+        journal.db.close()
+        journal.db = None
+        self.bot.forward_log = ForwardLog(self.history)
+        detail = forward_task(self.bot, job)
+        self.assertEqual((detail['confirmed'], detail['count']), (2, 3))
+        self.assertEqual(detail['target_posts'], expected['target_posts'])
+        self.assertEqual(len(detail['target_posts']), 2)
+        self.assertEqual(journal.resolve_reviews([job]), 1)
+        self.assertEqual(journal.manual_review_members(job), {})
 
     async def test_range_timeout_preserves_receipts_and_unsent_tail(self):
         await self.enqueue_range()
@@ -237,6 +256,20 @@ class ManualTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_record_number_continues_after_clear_expiry_and_reopen(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / 'history.json'
+        history = ForwardLog(path)
+        self.assertEqual(history.add('first', TARGET, True), '1')
+        self.assertTrue(history.clear())
+        history = ForwardLog(path)
+        self.assertEqual(history.add('second', TARGET, True), '2')
+        with patch.object(app.time, 'time', return_value=app.time.time() + 8 * 86400):
+            self.assertTrue(history.flush())
+            self.assertEqual(history.get_all(), [])
+        history = ForwardLog(path)
+        self.assertEqual(history.add('third', TARGET, True), '3')
+
     def test_clear_keeps_visible_change_and_flush_can_retry_directory_sync(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = root / 'history.json'

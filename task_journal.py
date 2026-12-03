@@ -10,7 +10,7 @@ FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'g
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
           'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding',
-          'last_edit_at')
+          'last_edit_at', 'manual_review_album')
 
 
 class SyncWriteDeferred(Exception):
@@ -89,6 +89,11 @@ class TaskJournal:
         row = self.open().execute('SELECT pts FROM channel_update_pts WHERE listener=? AND channel=?',
                                   (listener, channel)).fetchone()
         return row[0] if row else None
+
+    def channel_cursors(self, listener):
+        return self.open().execute(
+            'SELECT channel,pts FROM channel_update_pts WHERE listener=? ORDER BY channel', (listener,)
+        ).fetchall()
 
     def save_channel_pts(self, listener, channel, pts):
         with self.open() as db:
@@ -178,15 +183,25 @@ class TaskJournal:
                            ((value, task.job_id, mid) for mid, value in changes.items()))
 
     def manual_members(self, task):
+        return self.manual_review_members(task.job_id)
+
+    def manual_review_members(self, job_id):
         return dict(self.open().execute('SELECT source,result FROM manual_members WHERE job=? ORDER BY source',
-                                        (task.job_id,)))
+                                        (job_id,)))
+
+    def import_manual_review(self, task, evidence):
+        task.manual_review_album = bool(evidence.get('album'))
+        with self.open() as db:
+            db.executemany('INSERT OR IGNORE INTO manual_members VALUES(?,?,?)',
+                           ((task.job_id, mid, result) for mid, result in evidence['members']))
+            self._save(db, task, 'review')
 
     def finish_manual(self, task, review):
         with self.open() as db:
-            db.execute('DELETE FROM manual_members WHERE job=?', (task.job_id,))
             if review:
                 self._save(db, task, 'review')
             else:
+                db.execute('DELETE FROM manual_members WHERE job=?', (task.job_id,))
                 db.execute('DELETE FROM jobs WHERE id=?', (task.job_id,))
 
     def discard(self, ids):
@@ -229,13 +244,17 @@ class TaskJournal:
         skipped = []
         with self.open() as db:
             if ids is None:
-                return db.execute(delete, (current_id,)).rowcount
+                removed = db.execute(delete + ' RETURNING id', (current_id,)).fetchall()
+                db.executemany('DELETE FROM manual_members WHERE job=?', removed)
+                return len(removed)
             count = 0
             for jid in dict.fromkeys(ids):
                 deleted = db.execute(delete + ' AND id=?', (current_id, jid)).rowcount
                 count += deleted
                 if not deleted:
                     skipped.append(jid)
+                else:
+                    db.execute('DELETE FROM manual_members WHERE job=?', (jid,))
         if missing is not None:
             missing.extend(skipped)
         return count

@@ -177,9 +177,10 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
 
         async def admit(*args, **kwargs):
             nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                return False
+            if getattr(args[0], 'recovered', False):
+                attempts += 1
+                if attempts == 1:
+                    return False
             return await original_admit(*args, **kwargs)
 
         async def difference(request, **kwargs):
@@ -188,26 +189,33 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             requested.set()
             await release.wait()
             if request.pts == 40:
-                return raw.updates.ChannelDifference(pts=41, new_messages=[self.message(8, 'not observed live')],
+                return raw.updates.ChannelDifference(pts=42, new_messages=[
+                    self.message(8, 'not observed live'), self.message(9, 'also received live')],
                                                      other_updates=[self.edit(7, 'recovered', 41)],
                                                      chats=[], users=[], final=False)
-            return raw.updates.ChannelDifferenceEmpty(pts=42, final=True)
+            return raw.updates.ChannelDifferenceEmpty(pts=43, final=True)
 
         bot.enqueue_monitor_post = admit
         self.sdk.invoke = AsyncMock(side_effect=difference)
-        await self.feed(raw.UpdateChannelTooLong(channel_id=SOURCE, pts=42))
+        @self.transport.on(EventKind.NEW_MESSAGE)
+        async def copy_live(event):
+            return await bot.enqueue_monitor_post(event, event.messages)
+        await self.feed(raw.UpdateNewChannelMessage(message=self.message(9, 'also received live'), pts=42, pts_count=1))
+        await self.feed(raw.UpdateChannelTooLong(channel_id=SOURCE, pts=43))
         await asyncio.wait_for(requested.wait(), 3)
         self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 40)
         recovery = self.transport._channel_updates[self.listener, SOURCE].recovery
         release.set()
         await asyncio.wait_for(recovery, 5)
-        self.assertEqual([call.args[0].pts for call in self.sdk.invoke.await_args_list], [40, 40, 41])
-        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 42)
-        # The gap may contain new posts too. Only the edit enters the existing queue.
-        self.assertEqual(bot.task_queue.queue.qsize(), 1)
-        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual([call.args[0].pts for call in self.sdk.invoke.await_args_list], [40, 40, 42])
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 43)
+        self.assertEqual(bot.task_queue.queue.qsize(), 3)
+        bot.user_monitor_running = False  # Use the outbound test client rather than the difference stub.
+        for _ in range(3):
+            self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
         self.assertEqual(bot.client.edit_message.await_args.args[1], 457)
-        bot.client.forward.assert_not_awaited()
+        self.assertEqual([call.args[0].id for call in bot.client.forward.await_args_list], [[9], [8]])
+        bot.user_monitor_running = True
         await self.feed(self.edit(7, 'duplicate delivery', 41))
         self.assertTrue(bot.task_queue.queue.empty())
 
@@ -234,6 +242,61 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 42)
         self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
         self.assertEqual(bot.client.edit_message.await_count, 2)
+
+    async def test_difference_admits_one_album_and_respects_pair_activation(self):
+        raw = app.types
+        bot = self.bot
+        bot.strict_pairs = True
+        bot.channel_pairs[SOURCE] = (TARGET, True, 35)
+        self.journal.save_channel_pts(self.listener, SOURCE, 40)
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        album = [self.message(11, 'first'), self.message(13, 'second')]
+        for member in album:
+            member.grouped_id = 60
+        old = self.message(6, 'before pair activation')
+        old.date = 30
+        self.sdk.invoke = AsyncMock(return_value=raw.updates.ChannelDifference(
+            pts=43, new_messages=[album[1], old, album[0]], other_updates=[], chats=[], users=[], final=True,
+        ))
+        self.transport.resume_channel_updates()
+        await asyncio.wait_for(self.transport._channel_updates[self.listener, SOURCE].recovery, 3)
+        row, = self.journal.restore()
+        self.assertEqual(row[2]['message_ids'], [11, 13])
+        self.assertEqual(row[2]['album_event_ids'], [11, 13])
+        bot.user_monitor_running = False
+        bot.client.get_messages.return_value = self.event(11, 13, album=60).messages
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(bot.client.forward.await_args.args[0].id, [11, 13])
+
+    async def test_login_recovers_quiet_channel_edit_and_ignores_inactive_cursors(self):
+        raw = app.types
+        bot = self.bot
+        self.journal.save_channel_pts(self.listener, SOURCE, 40)
+        self.journal.save_channel_pts(self.listener, SOURCE + 1, 25)
+        self.journal.save_channel_pts('user:999', SOURCE, 15)
+        bot.monitor_message_map().remember(SOURCE, TARGET, {7: 457}, 'bot')
+        bot.user_monitor_running = False
+        self.sdk.connect = AsyncMock(return_value=True)
+        self.sdk.get_me = AsyncMock(return_value=NS(id=201, is_bot=False))
+        self.sdk.initialize = AsyncMock()
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+
+        async def invoke(request, **kwargs):
+            if isinstance(request, app.functions.updates.GetState):
+                return None
+            self.assertEqual((request.channel.channel_id, request.pts), (SOURCE, 40))
+            return raw.updates.ChannelDifference(pts=41, new_messages=[],
+                                                 other_updates=[self.edit(7, 'offline edit', 41)],
+                                                 chats=[], users=[], final=True)
+
+        self.sdk.invoke = AsyncMock(side_effect=invoke)
+        self.assertIsNone(await bot._connect_user_monitor(self.transport, initial=True))
+        state = self.transport._channel_updates[self.listener, SOURCE]
+        await asyncio.wait_for(state.recovery, 3)
+        self.assertEqual(self.sdk.invoke.await_count, 2)
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 41)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(bot.client.edit_message.await_args.args[1], 457)
 
 
 class DeliveryBoundaryTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
