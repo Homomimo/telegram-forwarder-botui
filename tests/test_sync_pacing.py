@@ -216,9 +216,9 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             config = (await console.command('state', {}, owner=9))['config']
             self.assertEqual(config['sync_intervals'], {str(TARGET): 8, str(other): 0})
             self.assertEqual(config['edit_window'], 3)
-            self.assertEqual(await console.command('sync-pacing', {'target': str(other), 'seconds': 12}, owner=9),
+            self.assertEqual(await console.command('sync-pacing', {'target': str(other), 'seconds': 12, 'previous': 0}, owner=9),
                              {'ok': True})
-            await console.command('sync-pacing', {'seconds': 4}, owner=9)
+            await console.command('sync-pacing', {'seconds': 4, 'previous': 3}, owner=9)
             await self.bot.run_admin_action(event, ['/syncpace'], respond)
             summary = respond.await_args.args[0]
             self.assertIn(f'{TARGET}　8 秒', summary)
@@ -229,7 +229,7 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             for payload in ({'seconds': True}, {'seconds': -1}, {'seconds': 3601}, {'seconds': 2.5},
                             {'seconds': 1, 'target': '0'}, {'seconds': 1, 'target': str(other + 1)}):
                 with self.subTest(payload=payload), self.assertRaises(ValueError):
-                    await console.command('sync-pacing', payload, owner=9)
+                    await console.command('sync-pacing', {**payload, 'previous': 4}, owner=9)
             with self.assertRaisesRegex(ValueError, '请重新登录'):
                 await console.command('sync-pacing', {'seconds': 1}, owner=10)
         self.journal.close()
@@ -239,19 +239,19 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.queue.running = True
         console = Console(self.bot, app, self.journal.path.parent)
         target = {'target': str(self.bot.target_chat_id)}
-        await console.command('sync-pacing', {**target, 'seconds': 10})
+        await console.command('sync-pacing', {**target, 'seconds': 10, 'previous': 0})
         await self.enqueue(self.event(1))
         await self.process()
         await self.enqueue(self.event(2))
         delayed = await self.process()
         first_timer, = self.queue._retry_timers
         self.assertEqual(delayed.ready_at, self.now + 10)
-        await console.command('sync-pacing', {**target, 'seconds': 20})
+        await console.command('sync-pacing', {**target, 'seconds': 20, 'previous': 10})
         self.assertTrue(first_timer.cancelled())
         self.assertEqual(delayed.ready_at, self.now + 20)
         self.bot.client.forward.assert_awaited_once()
         self.now += 1
-        await console.command('sync-pacing', {**target, 'seconds': 0})
+        await console.command('sync-pacing', {**target, 'seconds': 0, 'previous': 20})
         self.assertEqual((await self.run_due(delayed)).status, app.TaskStatus.COMPLETED)
         self.assertEqual(self.bot.client.forward.await_count, 2)
 
@@ -259,13 +259,13 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.queue.running = True
         console = Console(self.bot, app, self.journal.path.parent)
         target = {'target': str(TARGET)}
-        await console.command('sync-pacing', {**target, 'seconds': 20})
+        await console.command('sync-pacing', {**target, 'seconds': 20, 'previous': 0})
         self.bot.client.account_id = 33
         self.bot.client.forward.side_effect = app.errors.SlowmodeWait(8)
         await self.enqueue(self.event(5))
         delayed = await self.process()
         self.assertEqual(delayed.ready_at, self.now + 20)
-        await console.command('sync-pacing', {**target, 'seconds': 1})
+        await console.command('sync-pacing', {**target, 'seconds': 1, 'previous': 20})
         self.assertEqual(delayed.ready_at, self.now + 8)
         await self.queue.stop()
         self.queue._restore()
@@ -279,7 +279,7 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.queue.running = True
         console = Console(self.bot, app, self.journal.path.parent)
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {5: 86})
-        await console.command('sync-pacing', {'seconds': 8})
+        await console.command('sync-pacing', {'seconds': 8, 'previous': 0})
         await self.queue.enqueue_edit(self.event(5), SOURCE, 5, TARGET)
         await self.enqueue(self.event(5), edited=True)
         await self.process()
@@ -287,14 +287,49 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.enqueue(self.event(5), edited=True)
         delayed, = self.queue._retry_timers.values()
         self.assertEqual(delayed.ready_at, self.now + 8)
-        await console.command('sync-pacing', {'seconds': 3})
+        await console.command('sync-pacing', {'seconds': 3, 'previous': 8})
         self.assertEqual(delayed.ready_at, self.now + 3)
         self.bot.client.edit_message.assert_not_awaited()
         self.bot.client.get_messages.return_value.raw_text = 'latest'
-        await console.command('sync-pacing', {'seconds': 0})
+        await console.command('sync-pacing', {'seconds': 0, 'previous': 3})
         self.assertEqual((await self.run_due(delayed)).status, app.TaskStatus.COMPLETED)
         self.bot.client.edit_message.assert_awaited_once()
         self.assertEqual(self.bot.client.edit_message.await_args.kwargs['text'], 'latest')
+
+    async def test_held_edit_keeps_original_window_and_obeys_longer_server_wait(self):
+        self.bot.set_sync_pacing(0, 60)
+        await self.enqueue(self.event(5), edited=True)
+        held, = self.queue._retry_timers.values()
+        self.now += 60
+        await self.run_due(held)
+        await self.queue.stop()
+        self.queue._restore()
+        self.now += 240
+        await self.enqueue(self.event(5))
+        await self.process()
+        self.assertEqual(self.queue.queue.qsize(), 1)
+        self.journal.save_sync_wait(TARGET, self.now + 20, self.now)
+        waiting = await self.process()
+        self.assertEqual(waiting.ready_at, self.now + 20)
+        self.bot.client.edit_message.assert_not_awaited()
+        self.now += 20
+        self.assertEqual((await self.run_due(waiting)).status, app.TaskStatus.COMPLETED)
+        self.bot.client.edit_message.assert_awaited_once()
+
+    async def test_state_reads_intervals_for_100_channels_in_one_query(self):
+        self.bot.channel_pairs = {SOURCE + i: (TARGET + i, True, 0) for i in range(100)}
+        self.journal.set_sync_interval(TARGET + 1, 8)
+        self.journal.set_sync_interval(TARGET + 100, 17)
+        self.journal.set_sync_interval(0, 3)
+        queries = []
+        self.journal.open().set_trace_callback(queries.append)
+        config = (await Console(self.bot, app, self.journal.path.parent).command('state', {}))['config']
+        self.assertEqual(sum('FROM sync_pacing' in query for query in queries), 1)
+        self.assertEqual(len(config['sync_intervals']), 100)
+        self.assertEqual(config['edit_window'], 3)
+        self.assertEqual(config['sync_intervals'][str(TARGET)], 0)
+        self.assertEqual(config['sync_intervals'][str(TARGET + 1)], 8)
+        self.assertNotIn(str(TARGET + 100), config['sync_intervals'])
 
     async def test_v119_pacing_settings_and_unclassified_deadline_survive_upgrade(self):
         with closing(sqlite3.connect(self.journal.path)) as legacy, legacy:

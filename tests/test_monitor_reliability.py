@@ -302,9 +302,33 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         with m.db:
             m.db.execute('UPDATE monitor_messages SET confirmed_at=1')
         m.cleanup_if_due(7)
-        with patch.object(app, 'MONITOR_EARLY_EDIT_LIMIT', 2):
-            for mid in (10, 11, 12):
-                await self.enqueue(self.event(mid), edited=True); await self.process()
-            self.assertEqual(set(self.bot.task_queue._early_edits), {(SOURCE, 10, TARGET)})
-            await self.enqueue(self.event(10)); await self.process(); await self.process()
-            self.bot.client.edit_message.assert_awaited_once()
+        for mid in (10, 11, 12):
+            await self.enqueue(self.event(mid), edited=True)
+            await self.process()
+        self.assertEqual([key for key, _ in self.bot.task_queue.held_edits()], [(SOURCE, 10, TARGET)])
+        await self.enqueue(self.event(10))
+        await self.process()
+        await self.process()
+        self.bot.client.edit_message.assert_awaited_once()
+
+    async def test_oldest_of_4097_waiting_edits_survives_and_syncs(self):
+        await self.enqueue(self.event(1), edited=True)
+        oldest = await self.process()
+        queue = self.bot.task_queue
+        # Populate a backlog in one transaction using the persisted format of the first edit.
+        with queue.journal.open() as db:
+            db.executemany(
+                "INSERT INTO jobs(state,payload) SELECT state,json_set(payload,'$.message_ids[0]',?,'$.link',?) "
+                "FROM jobs WHERE id=?",
+                ((mid, f'https://t.me/c/{SOURCE}/{mid}', oldest.job_id) for mid in range(2, 4097)))
+        queue = await self.reopen()
+        await self.enqueue(self.event(4097), edited=True)
+        await self.process()
+        self.assertEqual(queue.snapshot(0)['counts']['early_edits'], 4097)
+        self.assertEqual(queue.held_edits(offset=4096, limit=1)[0][1].job_id, oldest.job_id)
+        await self.enqueue(self.event(1))
+        await self.process()
+        await self.process()
+        self.bot.client.edit_message.assert_awaited_once()
+        self.assertEqual(queue.snapshot(0)['counts']['early_edits'], 4096)
+        self.assertFalse(queue.held_edits(job_id=oldest.job_id))

@@ -90,7 +90,6 @@ MONITOR_ALERT_WINDOW = 1.0
 MANUAL_ALBUM_CACHE_SIZE = 500
 BOT_MESSAGE_CACHE_SIZE = 1024
 MONITOR_ALBUM_WAIT = 1.0  # seconds from the first grouped NewMessage
-MONITOR_EARLY_EDIT_LIMIT = 4096
 USER_MONITOR_RETRY_SECONDS = 30
 MONITOR_CLEANUP_INTERVAL = 86400
 try:
@@ -310,7 +309,7 @@ class TaskQueue:
         self._resume = asyncio.Event()
         self._resume.set()
         self._albums: dict[tuple[int, int, int], tuple[ForwardTask, asyncio.TimerHandle]] = {}
-        self._early_edits: dict[tuple[int, int, int], HeldEdit] = {}
+        self._early_edit_count = 0  # Snapshot only; the journal owns the waiting records.
         self._retry_timers: dict[asyncio.TimerHandle, ForwardTask] = {}
         self._edits: dict[tuple[int, int, int], ForwardTask] = {}
         self._sync_writes = set()
@@ -434,11 +433,13 @@ class TaskQueue:
                 if m.get(*task.edit_key) is None:
                     if m.can_await_mapping(*task.edit_key):
                         if old := early.get(task.edit_key):
-                            self.journal.discard([old.job_id])
-                        early[task.edit_key] = HeldEdit(jid, task.created_at)
+                            self.journal.discard([old])
+                        early[task.edit_key] = jid
                     else:
                         self.journal.discard([jid])
                     continue
+                if not task.last_edit_at:
+                    task.last_edit_at = task.created_at  # Older held edits only stored the arrival time.
                 self.journal.save(task)
             if task.mode == 'monitor_edit':
                 if task.edit_key in edits:
@@ -458,7 +459,7 @@ class TaskQueue:
         for task in ready:
             self.refresh_deadline(task)
         self._edits.update(edits)
-        self._early_edits.update(early)
+        self._early_edit_count = len(early)
         delayed = 0
         for task in ready:
             if task.ready_at > time.time():
@@ -593,8 +594,8 @@ class TaskQueue:
             write_at, _ = self.sync_write_at(task.target_chat_id, forwarding=task.sync_wait_forwarding)
             task.ready_at = max(task.ready_at, write_at)
 
-    def set_sync_interval(self, target, seconds):
-        self.journal.set_sync_interval(target, seconds)
+    def set_sync_interval(self, target, seconds, *, previous=None):
+        self.journal.set_sync_interval(target, seconds, previous=previous)
         # These timers use durable inputs and are also recalculated on restart.
         now = time.time()
         for timer, task in list(self._retry_timers.items()):
@@ -683,7 +684,7 @@ class TaskQueue:
             timer.cancel()
             pending.append(task)
         self._albums.clear()
-        self._early_edits.clear()
+        self._early_edit_count = 0
         for timer in self._retry_timers:
             timer.cancel()
         self._retry_timers.clear()
@@ -697,7 +698,7 @@ class TaskQueue:
 
     def _held_edit_count(self) -> int:
         # Neither early edits nor a running edit's follow-up have a slot in the FIFO.
-        return len(self._early_edits) + sum(task.followup is not None for task in self.active_tasks())
+        return self._early_edit_count + sum(task.followup is not None for task in self.active_tasks())
 
     def active_tasks(self):
         return tuple(self._running.values()) or ((self.current_task,) if self.current_task else ())
@@ -783,26 +784,21 @@ class TaskQueue:
 
     def note_early_edit(self, task: ForwardTask) -> None:
         # Keep queue metadata only. No copy RPC is triggered by an unmapped edit.
-        key = task.edit_key
-        self.journal.save(task, 'early')
-        old = self._early_edits.pop(key, None)
-        if old and old.job_id != task.job_id:
-            self.journal.discard([old.job_id])
-        self._early_edits[key] = HeldEdit(task.job_id, task.created_at)
-        if len(self._early_edits) > MONITOR_EARLY_EDIT_LIMIT:
-            oldest = self._early_edits.pop(next(iter(self._early_edits)))
-            self.journal.discard([oldest.job_id])
+        if self.journal.hold_edit(task):
+            self._early_edit_count += 1
+        task.delivery_recorded = True  # Keep the early row when this worker returns.
 
-    def held_edits(self):
-        return self._early_edits.items()
+    def held_edits(self, *, job_id=None, limit=-1, offset=0):
+        return [((source, mid, target), HeldEdit(jid, created_at))
+                for source, mid, target, jid, created_at in self.journal.held_edit_rows(
+                    job_id=job_id, limit=limit, offset=offset)]
 
     def clear_held_edit(self, job_id):
         if self.bot._stopping:
             raise ValueError('Bot 正在停止，请稍后重试。')
-        for key, edit in self._early_edits.items():
-            if edit.job_id == job_id and self.journal.discard_held_edit(job_id):
-                del self._early_edits[key]
-                return
+        if self.journal.discard_held_edit(job_id):
+            self._early_edit_count -= 1
+            return
         raise ValueError('这条记录已更新或离开队列。请刷新列表后再核对。')
 
     async def enqueue_edit(self, event, source_id: int, mid: int, target_id: int, *, admission_epoch=None) -> Optional[int]:
@@ -813,15 +809,14 @@ class TaskQueue:
     async def reconcile_early_edits(self, task: ForwardTask, confirmed: dict[int, int]) -> None:
         for mid in confirmed:
             key = (task.source_chat_id, mid, task.target_chat_id)
-            if old := self._early_edits.get(key):
+            if held := self.journal.held_edit(key):
+                job_id, last_edit_at = held
                 accepted = await self.add_task(task.event, f'https://t.me/c/{task.source_chat_id}/{mid}', None,
                                                task.chat_id, mode='monitor_edit', message_ids=[mid],
                                                source_chat_id=task.source_chat_id, target_chat_id=task.target_chat_id,
-                                               debounce=True)
-                if accepted is not None:
-                    self.journal.discard([old.job_id])
-                    if self._early_edits.get(key) == old:
-                        del self._early_edits[key]
+                                               last_edit_at=last_edit_at)
+                if accepted is not None and self.journal.discard_held_edit(job_id):
+                    self._early_edit_count -= 1
 
     def _collect_album(self, task: ForwardTask, member_only: bool) -> None:
         key = (task.source_chat_id, task.grouped_id, task.target_chat_id)
@@ -856,13 +851,13 @@ class TaskQueue:
                        message_ids: Optional[list[int]] = None, source_chat_id: Optional[int] = None,
                        status_client: Optional[RelayClient] = None, *, target_chat_id: int,
                        album_member: bool = False, admission_epoch: Optional[int] = None, web_key=None,
-                       debounce=False) -> Optional[int]:
+                       last_edit_at=0) -> Optional[int]:
         if self.bot._stopping or (admission_epoch is not None and admission_epoch != self.admission_epoch):
             return None  # The queue may already be drained and its worker gone.
         try:
             self._restore()
             return self._admit(event, link, status_msg_id, chat_id, grouped_id, mode, message_ids,
-                               source_chat_id, status_client, target_chat_id, album_member, web_key, debounce)
+                               source_chat_id, status_client, target_chat_id, album_member, web_key, last_edit_at)
         except (sqlite3.Error, OSError):
             logger.exception('未能保存入队记录：%s → %s', link, target_chat_id)
             return None
@@ -875,7 +870,7 @@ class TaskQueue:
         return f'⚠️ 无法保存队列记录，{result}。请检查数据卷空间和写入权限。'
 
     def _admit(self, event, link, status_msg_id, chat_id, grouped_id, mode, message_ids,
-               source_chat_id, status_client, target_chat_id, album_member, web_key=None, debounce=False):
+               source_chat_id, status_client, target_chat_id, album_member, web_key=None, last_edit_at=0):
         observer = None
         if (mode in ('monitor_copy', 'monitor_edit') and event is not None and source_chat_id
                 and getattr(event, 'chat_id', None) == utils.get_peer_id(types.PeerChannel(channel_id=source_chat_id))):
@@ -928,8 +923,8 @@ class TaskQueue:
                 self.queue.put_nowait(task)
             return job_id
         if mode == "monitor_edit":
-            if debounce:
-                task.last_edit_at = task.created_at
+            if last_edit_at:
+                task.last_edit_at = last_edit_at
                 self.refresh_deadline(task)
             existing = self._edits.get(task.edit_key)
             if existing is not None:
@@ -1063,9 +1058,7 @@ class TaskQueue:
             else:
                 self.journal.save(task, 'review')
         elif task.status != TaskStatus.PENDING:
-            held = self._early_edits.get(task.edit_key) if task.mode == 'monitor_edit' else None
-            if not held or held.job_id != task.job_id:
-                self.journal.discard([task.job_id])
+            self.journal.discard([task.job_id])
 
     async def _deliver(self, task: ForwardTask):
         if task.mode == "monitor_edit":
@@ -1244,6 +1237,8 @@ class TaskQueue:
             raise
         except Exception as exc:
             output = str(exc) or type(exc).__name__
+            if isinstance(exc, errors.SlowmodeWait):
+                output = f'目标频道开启了慢速模式，本批未发送。请等待 {exc.seconds} 秒后再试。'
             unknown_size_pending = d.members is None and task.send_started
             logger.warning('手动任务停止：%s：%s', task.link, output)
 
@@ -1356,7 +1351,7 @@ class TaskQueue:
         current_info = self.describe_task('current_task', current) if current is not None else None
         counts = dict(queued=self.queue.qsize(), retry=len(self._retry_timers), albums=len(self._albums),
                       peer=len(self._peer_wait), store=len(self._store_wait),
-                      early_edits=len(self._early_edits), followup=int(bool(current_info and current_info['followup'])))
+                      early_edits=self._early_edit_count, followup=int(bool(current_info and current_info['followup'])))
         del groups['current_task']
         return dict(running=self.running, stopping=not self._resume.is_set(), counts=counts,
                     current_task=current_info, tdl_count=len(self._tdl_steps), tdl_running=len(self._tdl_running),
@@ -1845,12 +1840,24 @@ class MonitorMessageMap:
                 self.db.execute("CREATE TABLE IF NOT EXISTS monitor_pruned_ids (source_chat_id INTEGER NOT NULL, "
                                 "source_message_id INTEGER NOT NULL, target_chat_id INTEGER NOT NULL, "
                                 "PRIMARY KEY(source_chat_id, source_message_id, target_chat_id)) WITHOUT ROWID")
+                self.db.execute("CREATE TABLE IF NOT EXISTS monitor_pruned_targets (target_chat_id INTEGER NOT NULL, "
+                                "target_message_id INTEGER NOT NULL, PRIMARY KEY(target_chat_id, target_message_id)) "
+                                "WITHOUT ROWID")
                 self.db.execute("""
                     CREATE TABLE IF NOT EXISTS monitor_pruned_through (
                         source_chat_id INTEGER NOT NULL, target_chat_id INTEGER NOT NULL,
                         last_id INTEGER NOT NULL, PRIMARY KEY (source_chat_id, target_chat_id)
                     )
                 """)
+                # Old archives retained source IDs only. A matching caption cannot establish
+                # ownership of a pre-upgrade target in one of these channels.
+                if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                       "AND name='monitor_legacy_target_cutoffs'").fetchone():
+                    self.db.execute("CREATE TABLE monitor_legacy_target_cutoffs "
+                                    "(target INTEGER PRIMARY KEY, migrated_at INTEGER NOT NULL)")
+                    self.db.execute("INSERT INTO monitor_legacy_target_cutoffs SELECT target_chat_id, ? FROM "
+                                    "(SELECT target_chat_id FROM monitor_pruned_ids UNION "
+                                    "SELECT target_chat_id FROM monitor_pruned_through)", (int(time.time()),))
                 if 'cloned_media_key' not in columns:
                     self.db.execute('ALTER TABLE monitor_messages ADD COLUMN cloned_media_key TEXT')
                 if 'target_media_key' not in columns:
@@ -1933,7 +1940,12 @@ class MonitorMessageMap:
 
     def can_await_mapping(self, source_id, mid, target_id):
         # An explicitly rate-limited native copy still owns a live reservation and can acquire a mapping.
-        # A pruned receipt, legacy watermark or external copy can never supply one.
+        # A pending marker repair/binding can also produce an exact target receipt.
+        if self.db.execute("SELECT 1 FROM review_markers WHERE source=? AND target=? "
+                           "AND phase NOT IN ('done','link_pending') "
+                           "AND EXISTS (SELECT 1 FROM json_each(payload,'$.members') WHERE value=?)",
+                           (source_id, target_id, mid)).fetchone():
+            return True
         return (self.copy_state(source_id, mid, target_id) == TaskStatus.PENDING or
                 bool(self.db.execute('SELECT 1 FROM monitor_copy_intents WHERE source_chat_id=? AND '
                                      "source_message_id=? AND target_chat_id=? AND transport IN ('telegram','tdl_upload')",
@@ -1997,6 +2009,9 @@ class MonitorMessageMap:
     def _prune_mappings(self, cutoff=None) -> int:
         # The caller holds a write transaction so deduplication and removal are committed together.
         where, args = ('', ()) if cutoff is None else (' WHERE confirmed_at <= ?', (cutoff,))
+        self.db.execute(
+            'INSERT OR IGNORE INTO monitor_pruned_targets (target_chat_id, target_message_id) '
+            'SELECT target_chat_id, target_message_id FROM monitor_messages' + where, args)
         self.db.execute(
             'INSERT OR IGNORE INTO monitor_pruned_ids (source_chat_id, source_message_id, target_chat_id) '
             'SELECT source_chat_id, source_message_id, target_chat_id FROM monitor_messages' + where, args)
@@ -2532,12 +2547,12 @@ class TelegramBot:
             targets.add(self.normalize_source_chat_id(self.target_chat_id))
         return sorted(targets)
 
-    def set_sync_pacing(self, target, seconds):
+    def set_sync_pacing(self, target, seconds, *, previous=None):
         if target != 0 and target not in self.placeholder_targets():
             raise ValueError('请填写已配置的目标频道 ID。')
         if type(seconds) is not int or not 0 <= seconds <= SYNC_PACING_MAX:
             raise ValueError(SYNC_PACING_SECONDS_ERROR)
-        self.task_queue.set_sync_interval(target, seconds)
+        self.task_queue.set_sync_interval(target, seconds, previous=previous)
 
     def channel_label(self, chat_id: int | None, *, name_limit=None) -> str:
         if not chat_id:
@@ -2816,6 +2831,7 @@ class TelegramBot:
         queue = self.task_queue
         epoch = queue.admission_epoch
         link = f'https://t.me/c/{source}/{ids[0]}'
+        last_edit_at = time.time() if mode == 'monitor_edit' else 0
         for delay in (0, *MONITOR_ADMISSION_DELAYS):
             if delay:
                 await asyncio.sleep(delay)
@@ -2824,7 +2840,7 @@ class TelegramBot:
             position = await queue.add_task(event, link, None, event.chat_id, mode=mode, message_ids=ids,
                                             source_chat_id=source, target_chat_id=target, grouped_id=grouped_id,
                                             album_member=album_member, admission_epoch=epoch,
-                                            debounce=mode == 'monitor_edit')
+                                            last_edit_at=last_edit_at)
             if position is not None:
                 return True
         self._admission_failures.append(f'{mode}：{source}/{",".join(map(str, ids))} → {target}')

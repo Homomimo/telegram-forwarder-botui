@@ -1,5 +1,6 @@
 """Album-aware publication used by both front ends in the integrated deployment."""
 
+import logging
 import secrets
 from collections import defaultdict
 from types import SimpleNamespace
@@ -15,6 +16,9 @@ from clone_receipts import prepare_clone, read_receipts, Uncertain
 from forward_records import FAILED, TDL_CLONE_FALLBACK_LABEL, UNKNOWN
 from manual_forward import select_route
 from monitor_clone import read_members, receipt_pairs
+
+
+logger = logging.getLogger(__name__)
 
 
 def album_batches(by_id, first, last, *, is_range, single, low, high):
@@ -90,9 +94,10 @@ async def clone(bot, task, channel, ids, target=None, actor=None, *, progress=No
         code, _, _ = await bot.tdl._run_command([*args, "--disable-progress-ps"], progress)
     else:
         code, _, _ = await bot.tdl._run_command(args)
+    pairs = read_receipts(receipt, token, channel, dest, ids, target, actor)
     if code:
-        raise Uncertain("TDL clone 未获完整回执，请核对目标频道；不自动重发")
-    return read_receipts(receipt, token, channel, dest, ids, target, actor)
+        logger.warning("TDL clone 任务 %s 退出码为 %s，已按完整回执确认投递", task.job_id, code)
+    return pairs
 
 
 async def publish(bot, task, route, channel, batches, mark, delivery, *, progress=None):
@@ -117,6 +122,7 @@ async def publish(bot, task, route, channel, batches, mark, delivery, *, progres
             )  # Explicit rejection: safe to switch this batch only.
         except (
             *FLOOD_WAIT,
+            errors.SlowmodeWait,
             errors.ChatWriteForbidden,
             errors.ChatAdminRequired,
             errors.ChannelPrivate,

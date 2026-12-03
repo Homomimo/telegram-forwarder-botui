@@ -66,23 +66,39 @@ def lock_instance(data):
 async def refresh_account(bot, path):
     # start_user_monitor reads the saved credentials. A replacement only takes effect
     # between tasks; do not disconnect an account while it is publishing an album.
+    unavailable = object()
+    delay = 1
+
     def stamp():
+        nonlocal delay
         try:
             return path.stat().st_mtime_ns
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            delay = min(delay * 2, 30)
+            logger.warning("暂时无法检查用户账号文件（%s），%s 秒后重试", type(exc).__name__, delay)
+            return unavailable
 
     previous = stamp()
     while True:
-        await asyncio.sleep(1)
+        await asyncio.sleep(delay)
         current = stamp()
+        if current is unavailable:
+            continue
         if current == previous or bot._startup_phase:
+            delay = 1
             continue
         async with bot.task_queue.between_tasks():
             if not accounts.runtime_lock.acquire(False):
                 continue
             try:
                 current = stamp()
+                if current is unavailable:
+                    continue
+                delay = 1
+                if current == previous:
+                    continue
                 if bot._user_monitor_watch:
                     bot._user_monitor_watch.cancel()
                     await asyncio.gather(bot._user_monitor_watch, return_exceptions=True)

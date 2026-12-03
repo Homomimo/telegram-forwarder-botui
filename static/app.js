@@ -834,7 +834,7 @@ function editSyncPacing(target) {
   const channel = target ? s.channel_names?.[target] || target : "";
   const input = `<label>${label}（秒）<input type="number" name="seconds" min="0" max="3600" step="1" value="${esc(value)}" required aria-describedby="sync-pace-hint"></label>`;
   modal(title, scope + input + `<p class="hint" id="sync-pace-hint">${hint}</p>`, "保存", async ({ seconds }) => {
-    await act("sync-pacing", { seconds: Number(seconds), ...(target ? { target } : {}) });
+    await act("sync-pacing", { seconds: Number(seconds), previous: value, ...(target ? { target } : {}) });
     notify(target ? `${channel}的发送间隔已保存。` : "编辑等待时间已保存。");
   }, "取消");
   const seconds = $('#fields input[name="seconds"]');

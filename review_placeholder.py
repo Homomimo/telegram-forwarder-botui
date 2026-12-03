@@ -283,7 +283,7 @@ class ReviewPlaceholders:
             raise ValueError('源相册成员已变化，请重新核对任务。')
         return peer, posts
 
-    def finish(self, record, pairs, role, *, source_keys=None, target_keys=None):
+    async def finish(self, task, record, pairs, role, *, source_keys=None, target_keys=None):
         maps = self.bot.monitor_message_map()
         if len(set(pairs.values())) != len(pairs):
             raise ValueError('多个源消息对应同一目标帖，未建立映射。')
@@ -291,11 +291,12 @@ class ReviewPlaceholders:
         for source_mid, target_mid in pairs.items():
             other = maps.db.execute(
                 'SELECT 1 FROM monitor_messages WHERE target_chat_id=? AND target_message_id=? '
-                'AND (source_chat_id!=? OR source_message_id!=?)',
-                (record['target'], target_mid, record['source'], source_mid),
+                'AND (source_chat_id!=? OR source_message_id!=?) '
+                'UNION ALL SELECT 1 FROM monitor_pruned_targets WHERE target_chat_id=? AND target_message_id=?',
+                (record['target'], target_mid, record['source'], source_mid, record['target'], target_mid),
             ).fetchone()
             if other:
-                raise ValueError('目标帖已绑定其他源消息，未覆盖已有映射。')
+                raise ValueError('目标帖已绑定其他源消息或已随旧映射归档。请核对目标帖链接。')
             actual = maps.get(record['source'], source_mid, record['target'])
             if actual is None:
                 if maps.copy_state(record['source'], source_mid, record['target']).value == 'completed':
@@ -306,6 +307,7 @@ class ReviewPlaceholders:
         phase = 'link_pending' if record['mid'] and (record['album'] or record['mid'] not in pairs.values()) else 'done'
         maps.remember(record['source'], record['target'], pending, role, source_keys, target_keys,
                       album_member=record['album'], repair=(record['job'], record['phase'], phase, pairs))
+        await self.bot.task_queue.reconcile_early_edits(task, pairs)
         if phase == 'done':
             self.journal.finish_held_review(record['job'])
         return self.get(record['job'])
@@ -349,7 +351,7 @@ class ReviewPlaceholders:
             if not current:
                 raise ValueError('占位帖已删除或不可读。')
             if record['phase'] == 'editing':
-                return self.confirm_edit(record, current)
+                return await self.confirm_edit(task, record, current)
             if current.raw_text != marker_text(record['job']) or media_key(current) != 'text':
                 raise ValueError('占位帖已被修改，未覆盖已有内容。')
             if self.confirmed_members(task) or any(
@@ -362,14 +364,14 @@ class ReviewPlaceholders:
             post, = posts
             return await self.repair_single(task, record, client, source, target, post)
 
-    def confirm_edit(self, record, current):
+    async def confirm_edit(self, task, record, current):
         if not current or fingerprint(current, media_key(current)) != record['fingerprint']:
             raise ValueError('原地编辑结果尚未核实，请核对占位帖。')
         source_mid, = record['members']
         pairs = {source_mid: record['mid']}
         role = f'{record["role"]}:{record["actor"]}' if self.bot.console_data is not None else record['role']
-        self.finish(record, pairs, role, source_keys={source_mid: record['source_key']},
-                    target_keys={source_mid: record['target_key']})
+        await self.finish(task, record, pairs, role, source_keys={source_mid: record['source_key']},
+                          target_keys={source_mid: record['target_key']})
         return post_url(record['target'], record['mid'])
 
     async def edit_single(self, task, record, client, target, post, file, source_key, target_key):
@@ -385,7 +387,7 @@ class ReviewPlaceholders:
         except REJECTED as exc:
             self.reject_write(record, 'ready', exc)
             raise
-        return self.confirm_edit(record, await client.get_messages(target, ids=record['mid']))
+        return await self.confirm_edit(task, record, await client.get_messages(target, ids=record['mid']))
 
     async def repair_single(self, task, record, client, source, target, post):
         key = media_key(post)
@@ -442,7 +444,7 @@ class ReviewPlaceholders:
         record = self.change(record, 'publishing', confirmed=pairs)
         if set(pairs) != set(reserved):
             raise ValueError('相册送达结果不完整，请到目标频道核对并绑定已有相册。')
-        record = self.finish(record, pairs, role)
+        record = await self.finish(task, record, pairs, role)
         return await self.update_marker_link(record, task)
 
     async def bind(self, task, target_mid):
@@ -484,6 +486,14 @@ class ReviewPlaceholders:
                 for mid, confirmed in proven.items():
                     if pairs.get(mid) != confirmed:
                         raise ValueError('目标帖与已取得的成员回执不一致。')
+                cutoff = self.db.execute('SELECT migrated_at FROM monitor_legacy_target_cutoffs WHERE target=?',
+                                         (task.target_chat_id,)).fetchone()
+                if cutoff:
+                    for original, candidate in zip(sources, targets):
+                        date = getattr(candidate, 'date', None)
+                        if original.id not in proven and (date is None or date.timestamp() <= cutoff[0]):
+                            raise ValueError('这个频道有旧版本清理过的映射，无法确认该目标帖当时是否已被占用。'
+                                             '绑定升级前的帖子需要本任务的送达回执。')
                 source_keys, target_keys = {}, {}
                 for original, candidate in zip(sources, targets):
                     source_key, target_key = media_key(original), media_key(candidate)
@@ -498,7 +508,7 @@ class ReviewPlaceholders:
                     if record is None:
                         record = self.claim(task, 'binding')
                     role = self.bot.monitor_publisher(client)
-                    record = self.finish(record, pairs, role, source_keys=source_keys, target_keys=target_keys)
+                    record = await self.finish(task, record, pairs, role, source_keys=source_keys, target_keys=target_keys)
                     if record['phase'] == 'link_pending':
                         await self.update_marker_link(record)
                     return '已绑定已有目标帖并保存正式映射。'

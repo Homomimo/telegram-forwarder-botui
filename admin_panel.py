@@ -664,8 +664,9 @@ class AdminPanel:
             s.stage, s.expires = '', 0
             await self._sync_pacing_targets(s, page, notice='请选择已配置的目标频道。')
             return
-        s.stage, s.guard = 'syncpace-input', (target, page)
-        current = sync_pacing_value(self.journal.sync_pacing(target)[0])
+        previous = self.journal.sync_pacing(target)[0]
+        s.stage, s.guard = 'syncpace-input', (target, page, previous)
+        current = sync_pacing_value(previous)
         lines = [sync_pacing_label(target)]
         if target:
             lines.append(self.bot.channel_label(target))
@@ -1620,9 +1621,9 @@ class AdminPanel:
                                 event=event, ok_label='确认保存', cancel_action=f'mappings:{page}')
             return
         if stage == 'syncpace-input':
-            target, page = s.guard
+            target, page, previous = s.guard
             try:
-                self.bot.set_sync_pacing(target, parse_sync_pacing_seconds(value))
+                self.bot.set_sync_pacing(target, parse_sync_pacing_seconds(value), previous=previous)
             except ValueError as exc:
                 await self._sync_pacing_input(s, target, page, notice=str(exc))
             else:
