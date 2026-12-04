@@ -162,7 +162,7 @@ function renderQueue(view, table) {
   const rows = view.items.map((item) => {
     const source = item.source || item.link || "—";
     const detail = item.id == null ? "" : btn("queueDetail", "详情", "", item.type + ":" + item.id);
-    const review = item.bucket === "review" ? btn("resolve", "标记已核对…", "", item.id) : "";
+    const review = item.can_resolve ? btn("resolve", "标记已核对…", "", item.id) : "";
     return `<tr><td>${esc(queueName(item))}<small class="cellSub">${esc(item.label)}</small></td><td>${tag(queueState[item.bucket] || "off", item.status)}${item.progress ? '<small class="cellSub">' + esc(item.progress) + "</small>" : ""}</td><td>${esc(source)}</td><td>${esc(item.target || "—")}</td><td><div class="actions">${detail}${review}</div></td></tr>`;
   });
   const tabs = Object.entries(queueFilters)
@@ -177,6 +177,7 @@ function renderQueue(view, table) {
   const indicators = [];
   if (view.forward_stopping && (queueFilter === "all" || queueFilter === "forward")) indicators.push("转发队列正在停止。");
   if (view.download_paused && downloadControls) indicators.push("下载队列当前暂停。");
+  if (view.download_storage_warning && downloadControls) indicators.push(view.download_storage_warning);
   if (view.followups && (queueFilter === "all" || queueFilter === "forward")) indicators.push(`已合并后续编辑 ${view.followups} 项。`);
   const pager = totalPages > 1 ? `<div class="actions">${queuePage > 1 ? btn("queuePage", "上一页", "", queuePage - 1) : ""}<span>第 ${queuePage}/${totalPages} 页</span>${queuePage < totalPages ? btn("queuePage", "下一页", "", queuePage + 1) : ""}</div>` : "";
   const empty = queueFilter === "held" ? "目前没有等待同步的编辑。" :
@@ -220,7 +221,8 @@ async function queueDetail(key, inHistory = false) {
         if (item.target_url) content += pair("核对位置", "打开目标频道", telegramTaskLink(item.target_url));
         content += "<p>请到目标频道核对投递结果。</p>";
         content += (item.target_posts || []).map((url) => pair("已确认目标帖", url, telegramTaskLink(url))).join("");
-        content += btn("resolve", "标记已核对…", "", id);
+        if (item.resolution_hint) content += `<p>${esc(item.resolution_hint)}</p>`;
+        if (item.can_resolve) content += btn("resolve", "标记已核对…", "", id);
       } else if (item.status === "等待相册补齐") {
         content += `<p>核对相册后可在 Bot 使用 /queue album ${esc(id)} &lt;实际项数&gt;。</p>`;
       }
@@ -236,6 +238,7 @@ async function queueDetail(key, inHistory = false) {
         if (["pending", "working"].includes(item.state)) controls.push(btn("queueDownload", "暂停下载", "", "pause:" + id));
         if (["paused", "failed"].includes(item.state)) controls.push(btn("queueDownload", "恢复下载", "", "resume:" + id));
         if (["paused", "failed", "done"].includes(item.state)) controls.push(btn("queueDownload", "重新下载…", "", "restart:" + id));
+        if (["paused", "failed"].includes(item.state)) controls.push(btn("queueDownload", "放弃任务并清理…", "", "discard:" + id));
       }
       if (controls.length) content += `<div class="actions">${controls.join("")}</div>`;
     }
@@ -857,6 +860,13 @@ const handlers = {
   },
   queueDownload: (key) => {
     const [action, id] = key.split(":");
+    if (action === "discard") {
+      return modal("放弃下载任务 #" + id, "<p>将删除这个任务的临时文件和下载进度。确认后无法继续此任务。</p>",
+        "确认放弃并清理", async () => {
+          await act("download-control", { action, id, confirmed: true });
+          notify("已放弃下载任务并清理临时文件。");
+        });
+    }
     if (action === "restart") {
       const finished = s.tasks.items.find((item) => item.type === "download" && String(item.id) === id)?.state === "done";
       return modal(

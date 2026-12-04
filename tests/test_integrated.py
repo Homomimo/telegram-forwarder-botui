@@ -2,7 +2,9 @@
 import asyncio
 
 import json
+import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from datetime import datetime, timezone
@@ -16,7 +18,7 @@ from itertools import count
 from pyrogram.raw import types
 
 import bot_fixture as fixtures
-from clone_receipts import Delivered
+from clone_receipts import Delivered, prepare_clone
 from launch import prepare_data
 from relay_delivery import album_batches
 from telegram_client import RelayMessage
@@ -76,11 +78,107 @@ class VpsIpTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'RELAY_VPS_IP'):
                 vps_https.resolve_ip(None)
 
+    def test_expired_web_certificate_is_replaced_atomically_using_the_existing_key(self):
+        import vps_https
+
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ip = '192.0.2.12'
+        dest = data / 'tls' / ip
+        dest.mkdir(parents=True)
+        key, cert = dest / 'key.pem', dest / 'cert.pem'
+        key.write_bytes(b'existing key')
+        cert.write_bytes(b'expired certificate')
+        now = 1_800_000_000
+        renewed = now + 365 * 86400
+
+        def expiry(path):
+            return renewed if path.read_bytes() == b'renewed certificate' else now - 1
+
+        def issue(address, replacement, private_key):
+            self.assertEqual(address, ip)
+            self.assertEqual(private_key, key)
+            replacement.write_bytes(b'renewed certificate')
+
+        context = Mock()
+        with patch.object(vps_https.time, 'time', return_value=now), patch.object(
+                vps_https, 'certificate_expiry', side_effect=expiry), patch.object(
+                vps_https, 'issue_certificate', side_effect=issue) as generate, patch.object(
+                vps_https.ssl, 'SSLContext', return_value=context):
+            context.load_cert_chain.side_effect = OSError('could not validate replacement')
+            with self.assertRaises(OSError):
+                vps_https.tls_context(data, ip)
+            self.assertEqual(cert.read_bytes(), b'expired certificate')
+            context.load_cert_chain.side_effect = None
+            self.assertIs(vps_https.tls_context(data, ip), context)
+            self.assertEqual(cert.read_bytes(), b'renewed certificate')
+            self.assertEqual(key.read_bytes(), b'existing key')
+            self.assertIs(vps_https.tls_context(data, ip), context)
+            self.assertEqual(generate.call_count, 2)
+
 
 class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.bot.console_data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    async def test_channel_pair_change_cancels_only_unadmitted_tasks_for_that_source(self):
+        bot = self.bot
+        secondary = SOURCE + 1
+        bot.update_channels(strict_pairs=True, pairs={SOURCE: (TARGET, True, 0),
+                                                    secondary: (TARGET + 1, True, 0)})
+        queue = bot.task_queue
+        await self.enqueue(self.event(7))
+        save = queue.journal.save
+        attempted = asyncio.Event()
+
+        def fail_first_write(task, *args, **kwargs):
+            if not attempted.is_set():
+                attempted.set()
+                raise OSError('queue volume briefly unavailable')
+            return save(task, *args, **kwargs)
+
+        for source, mid, expected_target in ((SOURCE, 8, None), (secondary, 9, TARGET + 1)):
+            with self.subTest(source=source):
+                attempted.clear()
+                event = self.event(mid, channel=source)
+                with patch.object(app, 'MONITOR_ADMISSION_DELAYS', (0.01,)), patch.object(
+                        queue.journal, 'save', side_effect=fail_first_write):
+                    admission = asyncio.create_task(bot.enqueue_monitor_post(event, event.messages))
+                    await asyncio.wait_for(attempted.wait(), 1)
+                    target = TARGET + 2 if source == SOURCE else TARGET
+                    bot.change_channel_pair('edit', SOURCE, target, expected=bot.pairing_revision)
+                    self.assertTrue(await admission)
+                if source == SOURCE:
+                    accepted = await self.process()
+                    self.assertEqual((accepted.message_ids, accepted.target_chat_id), ([7], TARGET))
+                    self.assertTrue(queue.queue.empty())
+                else:
+                    accepted = await self.process()
+                    self.assertEqual((accepted.message_ids, accepted.target_chat_id), ([mid], expected_target))
+        sent = [call.args[0].id for call in bot.client.forward.await_args_list]
+        self.assertEqual(sent, [[7], [9]])
+
+    async def test_channel_pair_change_treats_boundary_second_as_history(self):
+        bot = self.bot
+        bot.update_channels(strict_pairs=True, pairs={SOURCE: (TARGET, True, 0)})
+        with patch.object(app, 'time', SimpleNamespace(time=lambda: 1000.9)):
+            bot.change_channel_pair('edit', SOURCE, TARGET + 1, expected=bot.pairing_revision)
+        for mid, timestamp in ((8, 999), (9, 1000), (10, 1001)):
+            event = self.event(mid)
+            event.message.date = datetime.fromtimestamp(timestamp, timezone.utc)
+            await self.enqueue(event)
+        self.assertEqual(bot.task_queue.queue.qsize(), 1)
+        await self.process()
+        sent = bot.client.forward.await_args.args[0]
+        self.assertEqual((sent.id, sent.to_peer.channel_id), ([10], TARGET + 1))
+
+        bot.monitor_message_map().remember(SOURCE, TARGET + 1, {9: 702})
+        edit = self.event(9)
+        edit.message.date = datetime.fromtimestamp(1000, timezone.utc)
+        await self.enqueue(edit, edited=True)
+        task = bot.task_queue.queue.get_nowait()
+        bot.task_queue.queue.task_done()
+        self.assertEqual((task.mode, task.message_ids, task.target_chat_id), ('monitor_edit', [9], TARGET + 1))
 
     async def test_channel_pairs_stage_activate_and_keep_manual_default_and_queued_targets(self):
         from console_http import Console
@@ -440,6 +538,69 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(ForwardLog(str(path)).get_all(), [])
         self.assertEqual(bot.monitor_message_map().get(SOURCE, 42, TARGET), 101)
         self.assertEqual(bot.task_queue.queue.qsize(), 1)
+
+    async def test_clear_forward_history_with_concurrent_receipt_update_keeps_only_new_records(self):
+        path = self.bot.console_data / 'history.json'
+        log = ForwardLog(str(path))
+        link = f'https://t.me/c/{SOURCE}/22'
+        pending = log.add(link, TARGET, False, app.UnconfirmedReceipt('unknown'),
+                          delivery=app.Delivery('手动转发', 'TDL', {22: app.UNKNOWN}), operation_key='receipt')
+        log.add(f'https://t.me/c/{SOURCE}/23', TARGET, True)
+        self.assertTrue(await asyncio.to_thread(log.flush))
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        save = log._save
+
+        def hold_clear(rows):
+            if not rows:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise RuntimeError('history clear was not released')
+            return save(rows)
+
+        with patch.object(log, '_save', side_effect=hold_clear):
+            clearing = asyncio.create_task(asyncio.to_thread(log.clear))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                recovered = log.add(link, TARGET, True, delivery=app.Delivery('手动转发', 'TDL', {22: 702}),
+                                    operation_key='receipt', replay=True)
+                self.assertEqual(recovered, pending)
+                new = log.add(f'https://t.me/c/{SOURCE}/24', TARGET, True)
+            finally:
+                release.set()
+                self.assertTrue(await clearing)
+        self.assertEqual([row['id'] for row in log.get_all()], [new])
+        self.assertTrue(await asyncio.to_thread(log.flush))
+        self.assertEqual([row['id'] for row in ForwardLog(str(path)).get_all()], [new])
+
+    async def test_web_review_actions_distinguish_placeholder_and_ordinary_review(self):
+        from console_http import Console
+
+        bot = self.bot
+        queue = bot.task_queue
+        queue.running = True
+        await self.enqueue(self.event(24))
+        held = queue.queue.get_nowait()
+        queue.queue.task_done()
+        markers = bot.review_placeholders
+        markers.change(markers.claim(held), 'ready', mid=701, role='bot', actor=100)
+        await queue.add_task(None, f'https://t.me/c/{SOURCE}/25', None, 61, target_chat_id=TARGET)
+        ordinary = queue.queue.get_nowait()
+        queue.queue.task_done()
+        queue.journal.save(ordinary, 'review')
+        console = Console(bot, app, bot.console_data)
+        view = await console.command('state', {'queue_filter': 'review'})
+        items = {item['id']: item for item in view['tasks']['items']}
+        self.assertTrue(items[ordinary.job_id]['can_resolve'])
+        self.assertFalse(items[held.job_id]['can_resolve'])
+        detail = await console.command('queue-task', {'type': 'forward', 'id': str(held.job_id)})
+        self.assertFalse(detail['can_resolve'])
+        self.assertIn('Telegram Bot', detail['resolution_hint'])
+        with self.assertRaisesRegex(ValueError, '补齐占位帖'):
+            await console.command('resolve', {'id': str(held.job_id)})
+        await console.command('resolve', {'id': str(ordinary.job_id)})
+        self.assertIsNone(queue.journal.review(ordinary.job_id))
+        self.assertIsNotNone(queue.journal.review(held.job_id))
 
     async def test_web_mappings_list_only_confirmed_pairs_and_requires_session(self):
         from console_http import Console, Handler
@@ -893,6 +1054,93 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
                 delivery = bot.forward_log.add.call_args.kwargs['delivery']
                 self.assertEqual(delivery.members, {7: 701 if matching else app.UNKNOWN})
 
+    async def test_manual_restart_recovers_a_durable_tdl_receipt_without_resending(self):
+        class Interrupted(BaseException):
+            pass
+
+        bot = self.bot
+        (bot.console_data / 'accounts' / 'tdl-home' / '.tdl').mkdir(parents=True)
+        self.prepare_manual_posts({7: None})
+        bot.client.forward.side_effect = app.errors.ChatForwardsRestricted(None)
+
+        for matching in (True, False):
+            with self.subTest(matching=matching):
+                queue = bot.task_queue
+
+                async def run(args, progress):
+                    token = args[args.index('--relay-token') + 1]
+                    receipt = Path(args[args.index('--relay-receipt') + 1])
+                    row = {'version': 1, 'token': token if matching else 'wrong-attempt',
+                           'source': 7, 'target': 701, 'actor': 77, 'operation': 'send',
+                           'from': SOURCE, 'to': TARGET}
+                    receipt.write_text(json.dumps(row) + '\n', encoding='utf-8')
+                    raise Interrupted()
+
+                with patch.object(bot.tdl, '_run_command', side_effect=run) as command:
+                    await queue.add_task(None, f'https://t.me/c/{SOURCE}/7', None, 61, target_chat_id=TARGET)
+                    task = queue.queue.get_nowait()
+                    queue.queue.task_done()
+                    with self.assertRaises(Interrupted):
+                        await queue._deliver(task)
+                    self.assertEqual(queue.journal.manual_members(task), {7: app.UNKNOWN})
+                    queue.journal.close()
+                    restored = bot.task_queue = app.TaskQueue(bot)
+                    restored._restore()
+                    command.assert_awaited_once()
+                self.assertTrue(restored.queue.empty())
+                delivery = bot.forward_log.add.call_args.kwargs['delivery']
+                self.assertEqual(delivery.members, {7: 701 if matching else app.UNKNOWN})
+                if matching:
+                    self.assertIsNone(restored.journal.review(task.job_id))
+                else:
+                    self.assertIsNotNone(restored.journal.review(task.job_id))
+
+    async def test_temporary_receipt_read_error_preserves_evidence_and_retries_without_sending(self):
+        bot, queue = self.bot, self.bot.task_queue
+        bot.forward_log = ForwardLog(bot.console_data / 'history.json')
+        (bot.console_data / 'accounts' / 'tdl-home' / '.tdl').mkdir(parents=True)
+        await queue.add_task(None, f'https://t.me/c/{SOURCE}/7', None, 61, target_chat_id=TARGET)
+        task = queue.queue.get_nowait()
+        queue.queue.task_done()
+        request = SimpleNamespace(channel=SOURCE, ids=[7], grouped=False, target=None, actor=None)
+        _, receipt, token = prepare_clone(bot.console_data, bot.tdl.tdl_path,
+                                          {'id': task.job_id, 'dest': str(TARGET)}, request)
+        evidence = {'version': 1, 'token': token, 'from': SOURCE, 'to': TARGET, 'source': 7,
+                    'target': 701, 'actor': 77, 'operation': 'send'}
+        receipt.write_text(json.dumps(evidence) + '\n', encoding='utf-8')
+        attempt = dict(directory=receipt.parent.name, token=token, members=[7], source=SOURCE, dest=str(TARGET))
+        task.manual_meta = dict(key='recovery-test', kind='手动转发', route='TDL', album=False,
+                                known=True, source=SOURCE, tdl_attempt=attempt)
+        queue.journal.prepare_manual(task, {7: app.UNKNOWN})
+        queue.journal.close()
+
+        restored = bot.task_queue = app.TaskQueue(bot)
+        read_text = Path.read_text
+
+        def temporarily_unreadable(path, *args, **kwargs):
+            if path == receipt:
+                raise PermissionError('temporarily unavailable')
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', temporarily_unreadable):
+            restored._restore()
+        original, = bot.forward_log.get_all()
+        self.assertTrue(original['unconfirmed'])
+        review = restored.journal.review(task.job_id)
+        self.assertEqual(review['manual_meta']['tdl_attempt'], attempt)
+        self.assertIsNotNone(restored._manual_receipt_timer)
+
+        restored._manual_receipt_timer.cancel()
+        restored._retry_manual_receipts()
+        confirmed, = bot.forward_log.get_all()
+        self.assertEqual(confirmed['id'], original['id'])
+        self.assertTrue(confirmed['success'])
+        self.assertNotIn('unconfirmed', confirmed)
+        self.assertEqual(dict(confirmed['members']), {7: 701})
+        self.assertIsNone(restored.journal.review(task.job_id))
+        self.assertTrue(restored.queue.empty())
+        bot.client.forward.assert_not_awaited()
+
     async def test_manual_slow_mode_preserves_prior_receipt_and_leaves_remaining_posts_unsent(self):
         bot = self.bot
         queue = bot.task_queue
@@ -1018,7 +1266,10 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
 
         bot = self.bot
         queue = bot.task_queue
-        old, replacement = object(), object()
+        old = object()
+        replacement = SimpleNamespace(connect=AsyncMock(return_value=True),
+                                      get_me=AsyncMock(return_value=SimpleNamespace(is_bot=False)),
+                                      resume_channel_updates=Mock(), disconnected=asyncio.Future())
         bot.user_client = old
         bot._startup_phase = None
         bot._disconnect_user_monitor = AsyncMock()
@@ -1032,9 +1283,6 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
                 stamp_read.set()
             return SimpleNamespace(st_mtime_ns=value)
 
-        async def start_user():
-            bot.user_client = replacement
-
         async def run(task):
             seen.append(bot.user_client)
             if len(seen) == 1:
@@ -1043,14 +1291,20 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             else:
                 next_started.set()
 
-        bot.start_user_monitor = AsyncMock(side_effect=start_user)
-        watcher = asyncio.create_task(refresh_account(bot, SimpleNamespace(stat=stat)))
+        bot.prepare_user_monitor = Mock(return_value=replacement)
+        credentials = dict(api_id=1, api_hash='a' * 32, session='fixture')
+        path = SimpleNamespace(stat=stat, read_text=Mock(return_value=json.dumps(credentials)))
+        watcher = asyncio.create_task(refresh_account(bot, path))
         try:
             with patch.object(queue, '_process_task', side_effect=run):
                 await queue.add_task(None, f'https://t.me/c/{SOURCE}/1', None, 61, target_chat_id=TARGET)
                 await queue.start()
                 await asyncio.wait_for(first_started.wait(), 3)
                 await asyncio.wait_for(stamp_read.wait(), 3)
+                async def wait_for_handoff():
+                    while not queue._account_admission.locked():
+                        await asyncio.sleep(0)
+                await asyncio.wait_for(wait_for_handoff(), 3)
                 bot._disconnect_user_monitor.assert_not_awaited()
                 await queue.add_task(None, f'https://t.me/c/{SOURCE}/2', None, 61, target_chat_id=TARGET)
                 release.set()
@@ -1070,9 +1324,10 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         bot.user_client = old
         bot._startup_phase = None
         before, after = SimpleNamespace(st_mtime_ns=1), SimpleNamespace(st_mtime_ns=2)
+        credentials = dict(api_id=1, api_hash='a' * 32, session='fixture')
         path = SimpleNamespace(stat=Mock(side_effect=[
             before, PermissionError(), before, after, PermissionError(), after, after,
-        ]))
+        ]), read_text=Mock(return_value=json.dumps(credentials)))
         delays = []
         disconnect = AsyncMock()
 
@@ -1086,16 +1341,139 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         try:
             with (patch('launch.asyncio.sleep', side_effect=sleep),
                   patch.object(bot, '_disconnect_user_monitor', disconnect),
-                  patch.object(bot, 'start_user_monitor', AsyncMock()) as start,
+                  patch.object(bot, 'prepare_user_monitor', return_value=None) as prepare,
                   self.assertLogs('launch', 'WARNING') as logs,
                   self.assertRaises(asyncio.CancelledError)):
                 await refresh_account(bot, path)
             self.assertEqual(delays, [1, 2, 1, 2, 1])
             self.assertEqual(len(logs.output), 2)
             disconnect.assert_awaited_once_with(old)
-            start.assert_awaited_once()
+            self.assertEqual(prepare.call_count, 2)
         finally:
             bot.user_client = None
+
+    async def test_user_session_content_failure_preserves_the_old_session_and_retries_same_stamp(self):
+        from launch import refresh_account
+
+        bot = self.bot
+        bot._startup_phase = None
+        bot.user_client = old = object()
+        bot.user_monitor_running = True
+        replacement = (1, 'a' * 32, 'fixture')
+        payload = json.dumps(dict(zip(('api_id', 'api_hash', 'session'), replacement)))
+        path = SimpleNamespace(
+            stat=Mock(side_effect=[SimpleNamespace(st_mtime_ns=value) for value in (1, 2, 2, 2, 2)]),
+            read_text=Mock(side_effect=[PermissionError(), payload]),
+        )
+        sleeps = []
+        disconnect = AsyncMock()
+
+        async def sleep(delay):
+            sleeps.append(delay)
+            if len(sleeps) == 3:
+                raise asyncio.CancelledError
+            self.assertTrue(bot.user_monitor_running)
+            self.assertIs(bot.user_client, old)
+            disconnect.assert_not_awaited()
+
+        try:
+            with (patch('launch.asyncio.sleep', side_effect=sleep),
+                  patch.object(bot, '_disconnect_user_monitor', disconnect),
+                  patch.object(bot, 'prepare_user_monitor', return_value=None) as prepare,
+                  self.assertLogs('launch', 'WARNING'), self.assertRaises(asyncio.CancelledError)):
+                await refresh_account(bot, path)
+            self.assertEqual(sleeps, [1, 2, 1])
+            self.assertEqual(path.read_text.call_count, 2)
+            disconnect.assert_awaited_once_with(old)
+            prepare.assert_called_once_with(saved_credentials=replacement)
+        finally:
+            bot.user_client = None
+
+    async def test_slow_user_monitor_verification_keeps_the_native_queue_available(self):
+        from launch import refresh_account
+
+        bot, queue = self.bot, self.bot.task_queue
+        bot._startup_phase = None
+        bot.user_client = old = object()
+        bot.user_monitor_running = True
+        connecting, allow_connect, processed, switched = (asyncio.Event() for _ in range(4))
+        stamps = iter((1, 2))
+        path = SimpleNamespace(stat=lambda: SimpleNamespace(st_mtime_ns=next(stamps, 2)),
+                               read_text=lambda _: json.dumps(dict(api_id=1, api_hash='a' * 32, session='fixture')))
+
+        async def connect():
+            connecting.set()
+            await allow_connect.wait()
+            return True
+
+        async def run(task):
+            self.assertIs(bot.user_client, old)
+            processed.set()
+
+        replacement = SimpleNamespace(connect=connect, get_me=AsyncMock(return_value=SimpleNamespace(is_bot=False)),
+                                      resume_channel_updates=switched.set, disconnected=asyncio.Future())
+        with (patch.object(bot, 'prepare_user_monitor', return_value=replacement),
+              patch.object(bot, '_disconnect_user_monitor', AsyncMock()) as disconnect,
+              patch.object(queue, '_process_task', side_effect=run)):
+            await queue.start()
+            watcher = asyncio.create_task(refresh_account(bot, path))
+            try:
+                await asyncio.wait_for(connecting.wait(), 3)
+                await queue.add_task(None, f'https://t.me/c/{SOURCE}/7', None, 61, target_chat_id=TARGET)
+                await asyncio.wait_for(processed.wait(), 2)
+                disconnect.assert_not_awaited()
+                allow_connect.set()
+                await asyncio.wait_for(switched.wait(), 2)
+                self.assertIs(bot.user_client, replacement)
+                disconnect.assert_awaited_once_with(old)
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+                bot.user_client = None
+
+    async def test_bot_and_webui_start_while_download_database_is_readonly(self):
+        from console_http import Console
+        from file_staging import FileStaging
+
+        bot = self.bot
+        staging = bot.file_staging = FileStaging(bot, bot.console_data, bot.console_data)
+        link = f'https://t.me/c/{SOURCE}/7'
+        download_job = staging.enqueue_download(61, link)
+        writable = False
+        original_connect = staging.connect
+        finished = asyncio.Event()
+
+        def connect(*, timeout=5):
+            if writable:
+                return original_connect(timeout=timeout)
+            return sqlite3.connect(staging.db_path.as_uri() + '?mode=ro', uri=True, timeout=timeout)
+
+        async def simulate_download(job, payload):
+            with closing(original_connect()) as db, db:
+                staging.finish(db, job, 'done', '下载完成')
+            finished.set()
+            return '下载完成'
+
+        async def wait_for_storage():
+            while not staging.storage_warning:
+                await asyncio.sleep(0)
+
+        with (patch.object(staging, 'connect', side_effect=connect),
+              patch.object(staging, 'download', side_effect=simulate_download),
+              patch.object(bot.admin_panel, 'allowed', return_value=True),
+              self.assertLogs('file_staging', 'WARNING')):
+            await asyncio.wait_for(bot.start(), 3)
+            await asyncio.wait_for(wait_for_storage(), 2)
+            self.assertIsNone(bot._startup_phase)
+            self.assertTrue(bot.task_queue.running)
+            console = Console(bot, app, bot.console_data)
+            state = await console.command('state', {'queue_filter': 'download'}, owner=61)
+            self.assertIn('数据盘', state['tasks']['download_storage_warning'])
+            self.assertFalse(staging.worker.done())
+            writable = True
+            await asyncio.wait_for(finished.wait(), 3)
+            self.assertEqual(staging.job(61, download_job).state, 'done')
+            self.assertEqual(staging.storage_warning, '')
 
     async def test_waiting_clone_yields_native_lane_and_runs_between_download_files(self):
         from file_staging import FileStaging

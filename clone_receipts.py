@@ -9,6 +9,10 @@ class Uncertain(Exception):
     """A publication may already have reached Telegram."""
 
 
+class ReceiptUnavailable(Uncertain):
+    """The receipt could not be read because of a filesystem error."""
+
+
 class Delivered(dict):
     engine = "tdl"
 
@@ -50,7 +54,11 @@ def read_receipts(path, token, channel, dest, members, target=None, actor=None):
         if set(result) != set(members) or not result:
             raise ValueError
         return Delivered(result, sender)
-    except (OSError, ValueError, TypeError, KeyError) as e:
+    except OSError as e:
+        if not isinstance(e, FileNotFoundError):
+            raise ReceiptUnavailable("TDL 回执暂时无法读取，请勿直接重发") from e
+        raise Uncertain("未找到 TDL 回执，请核对目标频道，勿直接重发") from e
+    except (ValueError, TypeError, KeyError) as e:
         raise Uncertain("TDL 回执不完整或不匹配；请核对目标频道，勿直接重发") from e
 
 

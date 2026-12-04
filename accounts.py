@@ -49,6 +49,18 @@ def summary(data):
     }
 
 
+def read_kurigram_credentials(path):
+    credentials = json.loads(path.read_text('utf-8'))
+    if not isinstance(credentials, dict):
+        raise ValueError('无效的 Kurigram 会话文件')
+    api_id, api_hash, session = (credentials[key] for key in ('api_id', 'api_hash', 'session'))
+    if (type(api_id) is not int or not 0 < api_id < 2**31
+            or not isinstance(api_hash, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', api_hash)
+            or not isinstance(session, str) or not session):
+        raise ValueError('无效的 Kurigram 会话文件')
+    return api_id, api_hash, session
+
+
 class ParentDirectorySyncError(OSError):
     """The replacement is visible, but its directory entry may not be durable."""
 

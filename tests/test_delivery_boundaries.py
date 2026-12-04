@@ -123,6 +123,128 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
     async def feed(self, *updates):
         await self.sdk.handle_updates(app.types.Updates(updates=list(updates), users=[], chats=[], date=45, seq=1))
 
+    async def test_cancelled_album_duplicates_stay_cancelled_after_listener_rebuild(self):
+        queue = self.bot.task_queue
+
+        @self.transport.on(EventKind.NEW_MESSAGE)
+        async def on_post(event):
+            return await self.bot.enqueue_monitor_post(event, event.messages, album_member=True)
+
+        def album(first, group, cursor):
+            for offset in (0, 1):
+                post = self.message(first + offset, 'album member')
+                post.grouped_id = group
+                yield app.types.UpdateNewChannelMessage(message=post, pts=cursor + offset, pts_count=1)
+
+        await self.feed(*album(7, 731, 41))
+        self.assertIn((SOURCE, 731), self.transport._albums)
+        await queue.stop_tdl_tasks()
+        self.assertEqual(self.journal.channel_stop_pts(self.listener, SOURCE), 42)
+        self.assertEqual(self.journal.restore(), [])
+        # A fresh RelayClient loads the same journal without any of the original in-memory state.
+        self.transport._channel_updates.clear()
+        with patch('telegram_client._ALBUM_QUIET_SECONDS', 0):
+            await self.feed(*album(7, 731, 41))
+            self.assertNotIn((SOURCE, 731), self.transport._albums)
+            self.assertEqual(self.journal.restore(), [])
+            await self.feed(*album(9, 732, 43))
+            await asyncio.gather(*self.transport._album_tasks, return_exceptions=True)
+        members = {mid for _, _, row in self.journal.restore() for mid in row['message_ids']}
+        self.assertEqual(members, {9, 10})
+
+    async def test_stopping_after_old_updates_preserves_the_higher_durable_cursor(self):
+        self.journal.save_channel_pts(self.listener, SOURCE, 100)
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {7: 701}, 'bot')
+        await self.feed(self.edit(7, 'older update', 80))
+        state = self.transport._channel_updates[self.listener, SOURCE]
+        self.assertEqual((state.pts, state.through), (100, 80))
+
+        await self.bot.task_queue.stop_tdl_tasks()
+        await self.feed(self.edit(7, 'another old update', 81))
+        self.assertEqual((state.pts, self.journal.channel_pts(self.listener, SOURCE)), (100, 100))
+        self.assertTrue(self.bot.task_queue.queue.empty())
+        await self.feed(self.edit(7, 'new update', 101))
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.bot.client.edit_message.assert_awaited_once()
+
+    async def test_reconnect_retries_cursor_listing_on_a_quiet_channel(self):
+        raw = app.types
+        self.journal.save_channel_pts(self.listener, SOURCE, 40)
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {7: 701}, 'bot')
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        self.sdk.invoke = AsyncMock(return_value=raw.updates.ChannelDifference(
+            pts=41, new_messages=[], other_updates=[self.edit(7, 'offline edit', 41)], chats=[], users=[], final=True))
+        cursors = self.journal.channel_cursors(self.listener)
+        with (patch.object(self.journal, 'channel_cursors', side_effect=[sqlite3.OperationalError('locked'), cursors]) as read,
+              self.assertLogs('telegram_client', 'ERROR')):
+            self.transport.resume_channel_updates()
+            retry = self.transport._cursor_restore
+            self.transport.resume_channel_updates()
+            self.assertIs(self.transport._cursor_restore, retry)
+            await asyncio.wait_for(retry, 3)
+            read.assert_called_with(self.listener)
+            self.assertEqual(read.call_count, 2)
+        state = self.transport._channel_updates[self.listener, SOURCE]
+        if state.recovery is not None:
+            await asyncio.wait_for(state.recovery, 2)
+        self.assertEqual(self.sdk.invoke.await_args.args[0].pts, 40)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+
+    async def test_stop_consumes_a_failed_live_admission_without_replaying_it(self):
+        bot, raw = self.bot, app.types
+        queue = bot.task_queue
+        self.journal.save_channel_pts(self.listener, SOURCE, 40)
+        bot.monitor_message_map().remember(SOURCE, TARGET, {7: 701, 8: 702}, 'bot')
+        old_edit = self.edit(7, 'before stop', 41)
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        self.sdk.invoke = AsyncMock(return_value=raw.updates.ChannelDifference(
+            pts=41, new_messages=[], other_updates=[old_edit], chats=[], users=[], final=True))
+        attempted = asyncio.Event()
+        save = self.journal.save
+
+        def fail_once(*args, **kwargs):
+            if not attempted.is_set():
+                attempted.set()
+                raise OSError('temporary queue write failure')
+            return save(*args, **kwargs)
+
+        with (patch.object(app, 'MONITOR_ADMISSION_DELAYS', (0.15,)),
+              patch.object(self.journal, 'save', side_effect=fail_once), self.assertLogs(app.logger, 'ERROR')):
+            live = asyncio.create_task(self.feed(old_edit))
+            await asyncio.wait_for(attempted.wait(), 2)
+            await queue.stop_tdl_tasks()
+            self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 41)
+            await asyncio.wait_for(live, 2)
+        self.assertTrue(queue.queue.empty())
+        self.sdk.invoke.assert_not_awaited()
+        await self.feed(self.edit(8, 'after stop', 42))
+        self.assertEqual((await self.process()).message_ids, [8])
+        self.assertEqual(bot.client.edit_message.await_args.args[1], 702)
+
+    async def test_first_cursor_read_failure_recovers_the_earliest_edit(self):
+        bot, raw = self.bot, app.types
+        bot.monitor_message_map().remember(SOURCE, TARGET, {7: 701, 8: 702}, 'bot')
+        first, next_edit = self.edit(7, 'first', 41), self.edit(8, 'second', 42)
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        self.sdk.invoke = AsyncMock(return_value=raw.updates.ChannelDifference(
+            pts=42, new_messages=[], other_updates=[first, next_edit], chats=[], users=[], final=True))
+        original = self.journal.channel_pts
+        reads = iter([OSError('temporary cursor read failure')])
+
+        def read(listener, channel):
+            if error := next(reads, None):
+                raise error
+            return original(listener, channel)
+
+        with patch.object(self.journal, 'channel_pts', side_effect=read), self.assertLogs('telegram_client', 'ERROR'):
+            await self.feed(first, next_edit)
+            state = self.transport._channel_updates[self.listener, SOURCE]
+            if state.recovery is not None:
+                await asyncio.wait_for(state.recovery, 2)
+        self.assertEqual(self.sdk.invoke.await_args.args[0].pts, 40)
+        self.assertEqual(original(self.listener, SOURCE), 42)
+        self.assertEqual(sorted(row[2]['message_ids'] for row in self.journal.restore()), [[7], [8]])
+
     async def test_live_user_edit_before_and_after_forward_receipt(self):
         bot = self.bot
         started, release, first_edit, second_edit = (asyncio.Event() for _ in range(4))

@@ -42,6 +42,12 @@ class FakeClient:
     def resume_channel_updates(self):
         pass
 
+    def observed_channel_cursors(self):
+        return []
+
+    def cancel_channel_updates(self, cursors):
+        pass
+
     def on(self, builder):
         def register(handler):
             self.handlers[builder] = handler

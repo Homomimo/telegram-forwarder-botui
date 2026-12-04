@@ -908,6 +908,48 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await staging.stop()
 
+    async def test_download_worker_resumes_when_database_becomes_writable(self):
+        from queue_view import unified_queue
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        first = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/1')
+        connected = staging.connect
+        restored = False
+        finished = asyncio.Event()
+
+        def connect(*, timeout=5):
+            if restored:
+                return connected(timeout=timeout)
+            return sqlite3.connect(staging.db_path.as_uri() + '?mode=ro', uri=True, timeout=timeout)
+
+        async def download(job, payload):
+            with closing(connected()) as db, db:
+                staging.finish(db, job, 'done', '下载完成')
+            if job != first:
+                finished.set()
+            return '下载完成'
+
+        async def wait_for_warning():
+            while not staging.storage_warning:
+                await asyncio.sleep(0)
+
+        staging.start()
+        with (patch.object(staging, 'connect', side_effect=connect),
+              patch.object(staging, 'download', side_effect=download) as transfer,
+              self.assertLogs('file_staging', 'WARNING')):
+            try:
+                await asyncio.wait_for(wait_for_warning(), 2)
+                self.assertIn('数据盘', unified_queue(self.bot, UID)['download_storage_warning'])
+                self.assertFalse(staging.worker.done())
+                restored = True
+                second = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/2')
+                await asyncio.wait_for(finished.wait(), 2)
+                self.assertEqual([call.args[0] for call in transfer.await_args_list], [first, second])
+                self.assertEqual(staging.storage_warning, '')
+            finally:
+                await staging.stop()
+
     async def test_stalled_download_ready_notification_releases_the_worker(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = FileStaging(self.bot, root, root)
@@ -1070,6 +1112,102 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(str(path), logs.output[0])
             self.assertEqual((path / 'keep').read_text('utf-8'), path.name)
 
+    async def test_discard_failed_download_cleans_checkpoints_after_bot_and_web_confirmation(self):
+        from console_http import Console
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        plan = dict(link=link, channel=SOURCE, title='素材',
+                    items=[dict(mid=mid, group=1, name='test.bin', mime='application/octet-stream', expected=4)
+                           for mid in (7, 8)])
+
+        async def transfer(url, path, *, on_progress):
+            Path(path).write_bytes(b'full' if url.endswith('/7') else b'ab')
+
+        async def failed_job():
+            job = staging.enqueue_download(UID, link, plan=plan)
+            with (patch.object(self.bot.tdl, 'download_media', side_effect=transfer),
+                  self.assertRaisesRegex(ValueError, '下载文件不完整')):
+                await staging.download(job, plan)
+            with closing(staging.connect()) as db, db:
+                staging.finish(db, job, 'failed', '下载文件不完整')
+            working = root / f'.relay-job-{job}.work'
+            self.assertEqual(sorted(path.stat().st_size for path in working.iterdir()), [2, 4])
+            self.assertEqual(staging.job(UID, job).completed, 1)
+            return job, working
+
+        bot_job, bot_files = await failed_job()
+        await self.text('/download tasks')
+        await self.click(f'下载 #{bot_job} 详情')
+        await self.click('放弃任务并清理…')
+        self.assertTrue(bot_files.is_dir())
+        await self.click('确认放弃并清理')
+        self.assertFalse(bot_files.exists())
+
+        web_job, web_files = await failed_job()
+        console = Console(self.bot, app, root)
+        payload = dict(action='discard', id=web_job)
+        with self.assertRaisesRegex(ValueError, '请确认'):
+            await console.command('download-control', payload, owner=UID)
+        self.assertTrue(web_files.is_dir())
+        unexpected = root / f'relay-job-{web_job}'
+        unexpected.mkdir()
+        (unexpected / 'keep').write_bytes(b'external')
+        with self.assertRaisesRegex(ValueError, '目录与任务记录不匹配'):
+            await console.command('download-control', dict(payload, confirmed=True), owner=UID)
+        self.assertEqual((unexpected / 'keep').read_bytes(), b'external')
+        self.assertTrue(web_files.is_dir())
+        (unexpected / 'keep').unlink()
+        unexpected.rmdir()
+        self.assertEqual(await console.command('download-control', dict(payload, confirmed=True), owner=UID),
+                         {'id': web_job, 'state': 'discarded'})
+        self.assertFalse(web_files.exists())
+        with closing(staging.connect()) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM download_parts').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 0)
+
+    async def test_file_cleanup_keeps_file_until_intent_is_saved_and_recovers_after_unlink(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        file_id = '1-7'
+        media = root / f'relay-{file_id}'
+        media.write_bytes(b'fixture')
+        with closing(staging.connect()) as db, db:
+            db.execute('INSERT INTO files VALUES(?,?,?)', (file_id, 1, json.dumps({'size': 7})))
+
+        with closing(staging.connect(timeout=0)) as lock:
+            lock.execute('BEGIN IMMEDIATE')
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                staging.clean({file_id})
+            self.assertTrue(media.is_file())
+            self.assertIsNotNone(staging.get(file_id))
+            lock.rollback()
+            unlink = Path.unlink
+
+            def unlink_then_lock(path, *args, **kwargs):
+                unlink(path, *args, **kwargs)
+                if path == media:
+                    lock.execute('BEGIN IMMEDIATE')
+
+            with patch.object(Path, 'unlink', unlink_then_lock):
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    staging.clean({file_id})
+            self.assertFalse(media.exists())
+            self.assertIsNone(staging.get(file_id))
+            self.assertEqual(staging.files()[2], 0)
+            lock.rollback()
+
+        restarted = FileStaging(self.bot, root, root)
+        restarted.start()
+        try:
+            await asyncio.sleep(0)
+            with closing(restarted.connect()) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM file_cleanup').fetchone()[0], 0)
+                self.assertEqual(db.execute('SELECT count(*) FROM files').fetchone()[0], 0)
+        finally:
+            await restarted.stop()
+
     async def test_protected_album_download_preserves_filenames_and_channel_prefix(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)
@@ -1142,8 +1280,10 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                            [(UID, kind, state) for kind, state in [
                                ('publish', 'pending'), ('publish', 'working'), ('publish', 'sending'),
                                ('publish', 'done'), ('download', 'working')]])
+        staging.set_queue_paused(True)
         staging.start()
         try:
+            await asyncio.sleep(0)
             jobs = [(job.kind, job.state) for job in reversed(staging.recent(UID))]
             self.assertEqual(jobs, [('publish', 'failed'), ('publish', 'failed'), ('publish', 'review'),
                                     ('publish', 'done'), ('download', 'pending')])

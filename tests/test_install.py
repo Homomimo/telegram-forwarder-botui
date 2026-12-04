@@ -69,6 +69,7 @@ class InstallerTests(unittest.TestCase):
         self.downloads.mkdir()
         self.docker = self.enterContext(patch.object(self.app, 'docker'))
         self.inspect = self.enterContext(patch.object(self.app, 'inspect'))
+        self.wait_ready = self.app.wait_ready
         self.ready = self.enterContext(patch.object(self.app, 'wait_ready'))
         self.systemctl = self.enterContext(patch.object(self.app, 'systemctl'))
         self.enterContext(redirect_stdout(StringIO()))
@@ -157,7 +158,7 @@ class InstallerTests(unittest.TestCase):
         data_file = self.data / 'preserve'
         data_file.write_bytes(b'existing data')
 
-        def inspect_container(kind, cid):
+        def inspect_container(kind, cid, **kwargs):
             if kind == 'image':
                 return target
             name, running = states[cid]
@@ -167,7 +168,7 @@ class InstallerTests(unittest.TestCase):
             return dict(Name='/' + name, State=dict(Running=running, Status='running' if running else 'exited', ExitCode=0),
                         HostConfig=host, Mounts=new_mounts, Config=config)
 
-        def docker(command, *args):
+        def docker(command, *args, **kwargs):
             events.append((command, *args))
             if command in ('start', 'stop'):
                 states[args[-1]][1] = command == 'start'
@@ -176,7 +177,11 @@ class InstallerTests(unittest.TestCase):
             elif command == 'rename':
                 states[args[0]][0] = args[1]
             elif command == 'rm':
+                if case == 'rollback_remove_retry' and events.count(('rm', 'candidate')) == 1:
+                    raise RuntimeError('temporary Docker removal failure')
                 states.pop(args[-1])
+            elif command == 'container' and args[0] == 'ls':
+                return b'candidate\n' if 'candidate' in states else b''
             return b''
 
         def check(data):
@@ -187,7 +192,7 @@ class InstallerTests(unittest.TestCase):
 
         def ready(cid):
             events.append(('ready', cid))
-            if case in ('unhealthy', 'rollback_unverified') and cid == 'candidate':
+            if case in ('unhealthy', 'rollback_unverified', 'rollback_remove_retry') and cid == 'candidate':
                 raise RuntimeError('bad health')
             if case == 'rollback_unverified' and cid == 'old':
                 raise RuntimeError('old container readiness failed')
@@ -230,6 +235,8 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(states['old'], [app.NAME, True])
         self.assertEqual(data_file.read_bytes(), b'existing data')
         self.assertEqual(('backup', self.data) in events, case != 'late_queue')
+        if case == 'rollback_remove_retry':
+            self.assertEqual(events.count(('rm', 'candidate')), 2)
 
     def test_menu_can_add_update_mount_without_a_new_image(self):
         self.exercise_switch('migration')
@@ -240,8 +247,84 @@ class InstallerTests(unittest.TestCase):
     def test_bot_update_rolls_back_after_failed_health_check(self):
         self.exercise_switch('unhealthy')
 
+    def test_bot_update_rolls_back_after_transient_candidate_removal_failure(self):
+        with patch.object(self.app.time, 'sleep'):
+            self.exercise_switch('rollback_remove_retry')
+
+    def test_candidate_removal_requires_a_successful_docker_check_after_an_error(self):
+        app = self.app
+        self.inspect.return_value = {'State': {'Running': False}}
+        for absent in (True, False):
+            with self.subTest(absent=absent), patch.object(app.time, 'sleep'):
+                self.docker.reset_mock()
+
+                def docker(command, *args, **kwargs):
+                    if command == 'container' and absent:
+                        return b''
+                    raise RuntimeError('Docker response lost')
+
+                self.docker.side_effect = docker
+                if absent:
+                    app.remove_candidate('full-id')
+                    self.assertEqual(self.docker.call_count, 2)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, '无法确认候选容器已移除'):
+                        app.remove_candidate('full-id')
+                    self.assertEqual(self.docker.call_count, 6)
+
     def test_bot_update_fails_if_restored_container_readiness_cannot_be_verified(self):
         self.exercise_switch('rollback_unverified')
+
+    def test_web_readiness_retries_one_failed_probe_on_the_same_container(self):
+        app = self.app
+        ready_log = '[启动/就绪] Bot 已启动'.encode()
+        original = {'State': {'Status': 'running', 'StartedAt': 'original'}}
+        restarted = {'State': {'Status': 'running', 'StartedAt': 'restarted'}}
+        for restart in (False, True):
+            with self.subTest(restart=restart), patch.object(app.time, 'sleep') as sleep:
+                self.docker.reset_mock()
+                self.inspect.reset_mock()
+                self.inspect.side_effect = [original, original, restarted if restart else original, original]
+                self.docker.side_effect = [ready_log, RuntimeError('docker exec 失败'), ready_log, b'']
+                if restart:
+                    with self.assertRaisesRegex(RuntimeError, '退出或重启'):
+                        self.wait_ready('candidate')
+                else:
+                    self.wait_ready('candidate')
+                execs = [call for call in self.docker.call_args_list if call.args[0] == 'exec']
+                self.assertEqual(len(execs), 1 if restart else 2)
+                self.assertTrue(all(0 < call.kwargs['timeout'] <= 6 for call in execs))
+                sleep.assert_called_once()
+
+    def test_web_readiness_checks_expiry_of_the_certificate_served_over_tls(self):
+        import http.client
+        import ssl
+
+        app = self.app
+        end = 'Jan  1 00:00:00 2030 GMT'
+        expires = ssl.cert_time_to_seconds(end)
+        for offset in (-1, 0):
+            with self.subTest(offset=offset), patch.object(app.time, 'time', return_value=expires + offset), patch.object(
+                    Path, 'read_text', return_value='"192.0.2.12"'), patch.dict(
+                    os.environ, PORT='8765'), patch.object(http.client, 'HTTPSConnection') as connect, patch.object(
+                    app.subprocess, 'run', return_value=SimpleNamespace(
+                        stdout=f'notBefore=Jan  1 00:00:00 2029 GMT\nnotAfter={end}\n'.encode())) as openssl:
+                conn = connect.return_value
+                conn.sock.getpeercert.return_value = b'served DER certificate'
+                conn.getresponse.return_value = SimpleNamespace(status=200, read=lambda: b'{"authenticated":false}')
+                if offset == 0:
+                    with self.assertRaises(SystemExit) as error:
+                        exec(app.PROBE, {})
+                    self.assertEqual(error.exception.code, 1)
+                    conn.request.assert_not_called()
+                else:
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        exec(app.PROBE, {})
+                    self.assertEqual(output.getvalue().strip(), str(expires))
+                    conn.request.assert_called_once_with('GET', '/api/auth/session', headers={'Host': '192.0.2.12'})
+                conn.connect.assert_called_once()
+                self.assertEqual(openssl.call_args.kwargs['input'], b'served DER certificate')
 
     def test_uninstall_removes_only_project_container_and_service_artifacts(self):
         app = self.app

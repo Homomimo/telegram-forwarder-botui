@@ -171,6 +171,72 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         queue.queue.put_nowait(task)
         return await self.process()
 
+    async def test_manual_placeholder_link_respects_the_persisted_server_deadline(self):
+        queue = self.bot.task_queue
+        await self.enqueue(self.event(22))
+        task = queue.queue.get_nowait()
+        queue.queue.task_done()
+        task.ready_at = self.now + 5  # Older jobs persisted only the combined deadline.
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {22: 702})
+        self.service.change(self.service.claim(task), 'link_pending', mid=581, role='bot', actor=31337,
+                            pairs={22: 702})
+        self.targets[581] = text(581)
+        self.targets[581].raw_text = marker_text(task.job_id)
+        with patch.object(self.client, 'edit_message', AsyncMock(side_effect=app.errors.FloodWait(120))) as write:
+            with self.assertRaises(app.SyncWriteDeferred) as waiting:
+                await self.service.repair(self.bot.review_copy_task(task.job_id))
+            self.assertEqual(waiting.exception.ready_at, self.now + 5)
+            write.assert_not_awaited()
+            self.now += 5
+            with self.assertRaises(app.errors.FloodWait):
+                await self.service.repair(self.bot.review_copy_task(task.job_id))
+            queue.journal.close()
+            self.bot.task_queue = app.TaskQueue(self.bot)
+            self.bot.task_queue._restore()
+            self.now += 119
+            with self.assertRaises(app.SyncWriteDeferred) as waiting:
+                await self.service.repair(self.bot.review_copy_task(task.job_id))
+            self.assertEqual(waiting.exception.ready_at, self.now + 1)
+            write.assert_awaited_once()
+        self.now += 1
+        await self.service.repair(self.bot.review_copy_task(task.job_id))
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'done')
+        self.assertIn(f'https://t.me/c/{TARGET}/702', self.targets[581].raw_text)
+
+    async def test_restart_between_hold_and_marker_insert_retries_only_confirmed_rejection(self):
+        class ProcessInterrupted(BaseException):
+            pass
+
+        queue = self.bot.task_queue
+        self.client.account_id = 31337
+        self.native_wait = app.errors.FloodWait(60)
+
+        def interrupt_claim(task, *, state):
+            queue.journal.hold_review(task, state=state)
+            raise ProcessInterrupted()
+
+        with patch.object(self.service, 'claim', side_effect=interrupt_claim), self.assertRaises(ProcessInterrupted):
+            await self.fail_forward(text(12))
+        (job, state, _), = queue.journal.restore()
+        self.assertEqual(state, 'wait_marker')
+        self.assertTrue(queue.journal.review_held(job))
+        self.assertIsNone(self.service.get(job))
+        rejected_request = self.client.forward.await_args.args[0]
+        queue.journal.close()
+        queue = self.bot.task_queue = app.TaskQueue(self.bot)
+        queue._restore()
+        self.assertFalse(queue.journal.review_held(job))
+        self.assertEqual(queue.journal.restore()[0][1], 'retry_rejected')
+        resumed, = queue._retry_timers.values()
+        self.assertEqual(resumed.ready_at, self.now + 60)
+        self.assertTrue(queue.queue.empty())
+        self.native_wait = None
+        self.reject_native = False
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.client.forward.await_args.args[0].random_id, rejected_request.random_id)
+        self.assertEqual(self.marker_attempts, 0)
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 12, TARGET), 600)
+
     async def test_flood_marker_auto_fills_single_post_without_changing_target_id(self):
         queue = self.bot.task_queue
         for post in (text(12), photo(13)):

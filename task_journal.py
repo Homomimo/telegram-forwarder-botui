@@ -39,6 +39,8 @@ class TaskJournal:
                 db.execute(f"CREATE INDEX IF NOT EXISTS early_by_post ON jobs({HELD_EDIT_KEY}) WHERE state='early'")
                 db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
+                db.execute('CREATE TABLE IF NOT EXISTS channel_stop_pts(listener TEXT NOT NULL, '
+                           'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
                            'PRIMARY KEY(job,source))')
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panels(bot INTEGER, owner INTEGER, mid INTEGER, '
@@ -107,12 +109,19 @@ class TaskJournal:
 
     def channel_cursors(self, listener):
         return self.open().execute(
-            'SELECT channel,pts FROM channel_update_pts WHERE listener=? ORDER BY channel', (listener,)
+            'SELECT current.channel,current.pts,coalesce(stopped.pts,0) FROM channel_update_pts AS current '
+            'LEFT JOIN channel_stop_pts AS stopped USING(listener,channel) WHERE current.listener=? '
+            'ORDER BY current.channel', (listener,)
         ).fetchall()
+
+    def channel_stop_pts(self, listener, channel):
+        row = self.open().execute('SELECT pts FROM channel_stop_pts WHERE listener=? AND channel=?',
+                                  (listener, channel)).fetchone()
+        return row[0] if row else 0
 
     def save_channel_pts(self, listener, channel, pts):
         with self.open() as db:
-            db.execute('INSERT INTO channel_update_pts VALUES(?,?,?) ON CONFLICT(listener,channel) '
+            db.execute('INSERT INTO channel_update_pts(listener,channel,pts) VALUES(?,?,?) ON CONFLICT(listener,channel) '
                        'DO UPDATE SET pts=max(pts,excluded.pts)', (listener, channel, pts))
 
     def is_active_panel(self, bot, owner, mid):
@@ -154,9 +163,16 @@ class TaskJournal:
             return [(jid, state, json.loads(payload)) for jid, state, payload in db.execute(
                 "SELECT id,state,payload FROM jobs ORDER BY id")]
 
-    def save(self, task, state='pending'):
+    def manual_receipt_waiters(self):
+        return [(jid, json.loads(payload)) for jid, payload in self.open().execute(
+            "SELECT id,payload FROM jobs WHERE state='review' "
+            "AND json_type(payload,'$.manual_meta.tdl_attempt')='object' ORDER BY id")]
+
+    def save(self, task, state='pending', *, release_hold=False):
         with self.open() as db:
             jid = self._save(db, task, state)
+            if release_hold:
+                db.execute('DELETE FROM review_holds WHERE job=?', (jid,))
         task.job_id = jid
 
     def _save(self, db, task, state):
@@ -250,8 +266,13 @@ class TaskJournal:
             return self.open().execute(query + ' AND id=?', (job_id,)).fetchall()
         return self.open().execute(query + ' ORDER BY id DESC LIMIT ? OFFSET ?', (limit, offset)).fetchall()
 
-    def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=()):
+    def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=(), channel_cursors=()):
         with self.open() as db:
+            db.executemany('INSERT INTO channel_update_pts(listener,channel,pts) VALUES(?,?,?) '
+                           'ON CONFLICT(listener,channel) DO UPDATE SET pts=max(pts,excluded.pts)', channel_cursors)
+            # Include saved cursors that have not been loaded into memory after reconnect.
+            db.execute('INSERT INTO channel_stop_pts SELECT listener,channel,pts FROM channel_update_pts WHERE 1 '
+                       'ON CONFLICT(listener,channel) DO UPDATE SET pts=max(pts,excluded.pts)')
             inactive = ' AND id IS NOT ? AND id NOT IN (SELECT value FROM json_each(?))'
             protected = (current_id, json.dumps(protected_ids))
             # Cancel the future verification, not the evidence of an earlier in-flight edit.
@@ -303,8 +324,9 @@ class TaskJournal:
         db = self.open()
         total = db.execute("SELECT count(*) FROM jobs WHERE state='review'").fetchone()[0]
         where, args = (" AND id < ?", (before,)) if before is not None else ("", ())
-        recent = [dict(json.loads(payload), job_id=jid) for jid, payload in db.execute(
-            "SELECT id,payload FROM jobs WHERE state='review'" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        recent = [dict(json.loads(payload), job_id=jid, review_held=bool(held)) for jid, payload, held in db.execute(
+            "SELECT id,payload,EXISTS(SELECT 1 FROM review_holds WHERE job=jobs.id) FROM jobs WHERE state='review'"
+            + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
             (*args, limit, offset))]
         return total, recent
 

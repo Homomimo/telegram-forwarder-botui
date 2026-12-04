@@ -1,6 +1,7 @@
 """Private admin UI. Only the current screen owns its actions; receipts can reopen the home."""
 import asyncio
 import logging
+import math
 import re
 import secrets
 import sqlite3
@@ -20,6 +21,7 @@ from file_staging import MAX_DOWNLOAD_LINKS, MAX_DOWNLOAD_RANGE, PAGE_SIZE as FI
 from forward_records import PAGE_SIZE, history_list, history_detail
 from forward_records import post_url
 from queue_view import QUEUE_FILTERS, QUEUE_ICONS, download_row, forward_task, queue_excerpt, unified_queue
+from task_journal import SyncWriteDeferred
 import update_bridge
 from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
 from web_sessions import LINK_TTL, SESSIONS
@@ -915,6 +917,11 @@ class AdminPanel:
                 await self._queue_panel(s, 'download', 1, notice=notice)
         elif action in ('pause', 'resume', 'restart', 'restart-yes'):
             await self._file_control(s, int(args[0]), action)
+        elif action == 'discard':
+            job = int(args[0])
+            await self._confirm(s, ('discard-download', str(job)),
+                                f'放弃下载任务 #{job} 并删除它的临时文件和下载进度。确认后无法继续此任务。',
+                                ok_label='确认放弃并清理', cancel_action=f'files:job:{job}')
         elif action in ('list', 'toggle'):
             if action == 'toggle':
                 file_id, page = args
@@ -937,7 +944,12 @@ class AdminPanel:
                                    [('确认删除', 'files:delete'), ('取消', 'files:list:0')]])
             s.expires = time.monotonic() + TTL
         elif action == 'delete':
-            removed, skipped, failed = staging.clean(s.file_cleanup)
+            try:
+                removed, skipped, failed = staging.clean(s.file_cleanup)
+            except (OSError, sqlite3.Error):
+                logger.warning('暂存文件清理尚未完成', exc_info=True)
+                await self._result(s, '暂存文件清理尚未完成，请刷新文件列表后查看。')
+                return
             s.file_cleanup = frozenset()
             s.file_selection.clear()
             size = size_label(sum(item['size'] for item in removed))
@@ -1141,6 +1153,8 @@ class AdminPanel:
             lines.append('转发队列正在停止。')
         if view['downloads_configured'] and view['download_paused'] and selected in ('all', 'download'):
             lines.append('⏸ 下载队列当前暂停。')
+        if view['download_storage_warning'] and selected in ('all', 'download'):
+            lines.append(view['download_storage_warning'])
         if view['followups'] and selected in ('all', 'forward'):
             lines.append(f'已合并后续编辑 {view["followups"]} 项。')
         rows = [[(label, f'queue:{key}:1') for key, label in QUEUE_FILTERS.items() if key != 'held']]
@@ -1352,6 +1366,7 @@ class AdminPanel:
             rows.append([('⏸ 暂停下载', f'files:pause:{job}')])
         if record.state in ('paused', 'failed'):
             rows.append([('▶️ 恢复下载', f'files:resume:{job}'), ('🔄 重新开始…', f'files:restart:{job}')])
+            rows.append([('放弃任务并清理…', f'files:discard:{job}')])
         if record.state == 'done':
             if not s.queue_return.startswith('files:history:'):
                 s.queue_return = 'files:history:1'
@@ -1794,6 +1809,9 @@ class AdminPanel:
                 else:
                     url = await service.repair(task)
                     notice = f'转发任务 #{job} 已补齐，正式映射已保存。\n目标帖：{url}'
+            except SyncWriteDeferred as exc:
+                seconds = max(1, math.ceil(exc.ready_at - time.time()))
+                await result(f'⏳ 这条转发还需要等待 {seconds} 秒，请到时再试。')
             except ValueError as exc:
                 await result(f'⚠️ {exc}')
             except (errors.RPCError, OSError, TimeoutError, sqlite3.Error):
@@ -1869,6 +1887,22 @@ class AdminPanel:
                 return
             notice = f'✅ 已清理 {removed} 条下载记录。' if removed else '所选记录已不在下载记录中。'
             await self._file_job_list(s, notice)
+            return
+        if cmd[0] == 'discard-download':
+            staging = self.bot.file_staging
+            if staging is None:
+                await result('文件暂存区尚未配置。')
+                return
+            job = int(cmd[1])
+            try:
+                staging.control(s.owner, job, 'discard')
+            except ValueError as exc:
+                await self._file_job_list(s, f'❌ {exc}')
+            except (OSError, sqlite3.Error):
+                logger.warning('清理未完成下载任务 %s 失败', job, exc_info=True)
+                await result('临时文件暂时无法清理，请稍后重试。')
+            else:
+                await self._file_job_list(s, f'已放弃下载任务 #{job} 并清理临时文件。')
             return
         if cmd[:2] == ('/monitor', 'add'):
             result = partial(result, receipt_kind='command')
