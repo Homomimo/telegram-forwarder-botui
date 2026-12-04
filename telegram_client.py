@@ -206,6 +206,9 @@ def channel_update_id(update):
 class _ChannelUpdates:
     pts: int | None
     through: int = 0
+    cursor_loaded: bool = True
+    initial_pts: int | None = None
+    stopped_through: int = 0
     ahead: set[int] = field(default_factory=set)
     ahead_posts: dict[int, int] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -241,6 +244,7 @@ class RelayClient:
         self._update_journal = None
         self._listener_role = ''
         self._channel_updates = {}
+        self._cursor_restore = None
         self._difference_requests = asyncio.Semaphore(3)
         self._closing = False
 
@@ -253,54 +257,114 @@ class RelayClient:
     def resume_channel_updates(self):
         if self._closing or self._update_journal is None or self.account_id is None:
             return
+        if self._cursor_restore is not None and not self._cursor_restore.done():
+            return
         listener = f'{self._listener_role}:{self.account_id}'
         try:
-            cursors = self._update_journal.channel_cursors(listener)
+            self._resume_channel_updates(listener)
         except (sqlite3.Error, OSError):
-            logger.exception('恢复监听时无法读取频道游标：监听=%s', listener)
-            return
-        for channel, pts in cursors:
+            logger.exception('恢复监听时无法读取频道游标，将重试：监听=%s', listener)
+            self._cursor_restore = asyncio.create_task(self._retry_channel_cursors(listener))
+
+    def _resume_channel_updates(self, listener):
+        for channel, pts, stopped_through in self._update_journal.channel_cursors(listener):
             if self._watches_channel(channel):
-                state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(pts))
+                state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(pts, stopped_through=stopped_through))
                 self._start_channel_recovery(listener, channel, state)
+
+    async def _retry_channel_cursors(self, listener):
+        delay = 1
+        while not self._closing:
+            await asyncio.sleep(delay)
+            if self._closing or listener != f'{self._listener_role}:{self.account_id}':
+                return
+            try:
+                self._resume_channel_updates(listener)
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning('频道游标恢复待重试：监听=%s 异常=%s', listener, type(exc).__name__)
+                delay = min(delay * 2, 60)
+            else:
+                return
 
     def _start_channel_recovery(self, listener, channel, state):
         if state.recovery is None or state.recovery.done():
             state.recovery = asyncio.create_task(self._recover_channel(listener, channel, state))
 
     def _save_channel_pts(self, listener, channel, state, pts):
+        pts = max(pts, state.pts or 0)
         if listener is not None:
             self._update_journal.save_channel_pts(listener, channel, pts)
+        self._advance_channel_pts(state, pts)
+
+    @staticmethod
+    def _advance_channel_pts(state, pts):
+        pts = max(pts, state.pts or 0)
         state.pts = pts
         state.ahead = {seen for seen in state.ahead if seen > pts}
         state.ahead_posts = {mid: seen for mid, seen in state.ahead_posts.items() if seen > pts}
+
+    def observed_channel_cursors(self):
+        cursors = []
+        for (listener, channel), state in self._channel_updates.items():
+            observed = max(state.through, state.pts or 0)
+            if observed > state.stopped_through:
+                cursors.append((listener, channel, observed))
+        return cursors
+
+    def cancel_channel_updates(self, cursors):
+        for listener, channel, pts in cursors:
+            state = self._channel_updates[listener, channel]
+            state.stopped_through = pts
+            # If initialization failed, still load the durable cursor before processing new work.
+            if state.cursor_loaded:
+                self._advance_channel_pts(state, pts)
+        for album in self._albums.values():
+            album.task.cancel()
+        self._albums.clear()
+
+    def _load_channel_pts(self, listener, channel, state):
+        saved = self._update_journal.channel_pts(listener, channel)
+        state.stopped_through = max(state.stopped_through, self._update_journal.channel_stop_pts(listener, channel))
+        state.pts = saved if saved is not None else state.initial_pts
+        if state.stopped_through:
+            state.pts = max(state.pts or 0, state.stopped_through)
+        state.cursor_loaded = True
+        state.initial_pts = None
 
     async def _receive_channel_update(self, channel, update, chats):
         if not self._watches_channel(channel):
             return
         account = self.account_id
         listener = f'{self._listener_role}:{account}' if account is not None else None
-        key = listener, channel
-        try:
-            if key not in self._channel_updates:
-                pts = self._update_journal.channel_pts(listener, channel) if listener is not None else None
-                self._channel_updates[key] = _ChannelUpdates(pts)
-            state = self._channel_updates[key]
-        except (sqlite3.Error, OSError):
-            logger.exception('读取频道更新游标失败：监听=%s 来源=%s', self._listener_role, channel)
-            return
+        state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(None, cursor_loaded=listener is None))
+        pts = update.pts
+        if pts:
+            state.through = max(state.through, pts)
+            if not state.cursor_loaded:
+                baseline = pts - getattr(update, 'pts_count', 0)
+                state.initial_pts = baseline if state.initial_pts is None else min(baseline, state.initial_pts)
 
         async with state.lock:
             if not self._watches_channel(channel):
                 return
-            pts = update.pts
+            if not state.cursor_loaded:
+                if state.recovery is not None and not state.recovery.done():
+                    return
+                try:
+                    self._load_channel_pts(listener, channel, state)
+                except (sqlite3.Error, OSError):
+                    logger.exception('读取频道更新游标失败，将重试：监听=%s 来源=%s', self._listener_role, channel)
+                    if state.initial_pts is not None:
+                        self._start_channel_recovery(listener, channel, state)
+                    return
+            if pts and pts <= state.stopped_through:
+                return
             if isinstance(update, types.UpdateChannelTooLong):
                 if state.pts is None:
                     if not pts:
                         logger.warning('频道差异通知缺少初始游标：监听=%s 来源=%s', self._listener_role, channel)
                         return
                     state.pts = pts  # Telegram supplies the initial cursor when none is known.
-                state.through = max(state.through, pts or 0)
             elif pts is not None:
                 count = getattr(update, 'pts_count', 0)
                 if state.pts is None:
@@ -321,7 +385,6 @@ class RelayClient:
                                 state.ahead_posts[update.message.id] = pts
                 except (sqlite3.Error, OSError, *FLOOD_WAIT):
                     logger.exception('处理频道实时更新失败：监听=%s 来源=%s pts=%s', self._listener_role, channel, pts)
-                state.through = max(state.through, pts)
             else:
                 return
             self._start_channel_recovery(listener, channel, state)
@@ -331,6 +394,9 @@ class RelayClient:
         while self._watches_channel(channel):
             cursor = state.pts
             try:
+                if not state.cursor_loaded:
+                    async with state.lock:
+                        self._load_channel_pts(listener, channel, state)
                 async with self._difference_requests:
                     if not self._watches_channel(channel):
                         return
@@ -345,6 +411,9 @@ class RelayClient:
                 async with state.lock:
                     if not self._watches_channel(channel):
                         return
+                    if cursor < state.stopped_through:
+                        continue
+                    stop_cursor = state.stopped_through
                     before = state.pts
                     if isinstance(result, types.updates.ChannelDifferenceTooLong):
                         logger.warning('频道差异超出 Telegram 保留范围，仅核对返回的编辑快照：监听=%s 来源=%s',
@@ -359,6 +428,7 @@ class RelayClient:
                         new_posts = messages
                     if next_pts is None or next_pts < cursor:
                         raise ValueError('频道差异回传的游标无效')
+                    state.through = max(state.through, next_pts)
                     chats = {chat.id: chat for chat in getattr(result, 'chats', ())}
                     peer_id = types.PeerChannel(channel_id=channel)
                     # The regular difference identifies actual new posts. A TooLong
@@ -371,6 +441,8 @@ class RelayClient:
                     handler = self._handlers.get(EventKind.RECOVERED_POST)
                     dispatched = set()
                     for group in groups.values():
+                        if stop_cursor != state.stopped_through:
+                            break
                         if not handler or all(mid in state.ahead_posts for mid in group):
                             continue
                         event = MessageEvent(self, [group[mid] for mid in sorted(group)], chats)
@@ -389,8 +461,12 @@ class RelayClient:
                             elif isinstance(edit.message, types.Message):
                                 candidates[edit.message.id] = edit.message
                     for message in candidates.values():
+                        if stop_cursor != state.stopped_through:
+                            break
                         if await self._dispatch_message(EventKind.EDITED_MESSAGE, message, chats, recovered=True) is False:
                             raise OSError('补拉的编辑未持久化')
+                    if stop_cursor != state.stopped_through:
+                        continue
                     if next_pts >= before:
                         self._save_channel_pts(listener, channel, state, next_pts)
                     if result.final and state.pts >= state.through:
@@ -451,6 +527,14 @@ class RelayClient:
                     or message.grouped_id is None or not message.post):
                 continue
             channel = message.peer_id.channel_id
+            account = self.account_id
+            listener = f'{self._listener_role}:{account}' if account is not None else None
+            state = self._channel_updates.get((listener, channel))
+            if self._watch_channel is not None:
+                if not self._watches_channel(channel) or state is None or not state.cursor_loaded:
+                    continue  # Only aggregate watched updates whose durable cursor is available.
+            if update.pts and state and update.pts <= state.stopped_through:
+                continue
             key = channel, message.grouped_id
             album = self._albums.setdefault(key, _PendingAlbum())
             album.messages[message.id] = message
@@ -497,6 +581,9 @@ class RelayClient:
     async def disconnect(self):
         self._closing = True
         recoveries = [state.recovery for state in self._channel_updates.values() if state.recovery is not None]
+        if self._cursor_restore is not None:
+            recoveries.append(self._cursor_restore)
+            self._cursor_restore = None
         for task in recoveries:
             task.cancel()
         await asyncio.gather(*recoveries, return_exceptions=True)

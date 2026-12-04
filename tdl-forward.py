@@ -317,6 +317,7 @@ class TaskQueue:
         self._loaded = False
         self._peer_wait = {}
         self._store_wait = {}  # Retry on restart, not on every new channel event.
+        self._manual_receipt_timer = None
         self.admission_epoch = 0
 
     def record_copy_result(self, task, unresolved, *, represented=None, already_review=False):
@@ -383,13 +384,16 @@ class TaskQueue:
                     self.save_copy_receipts(task, receipts, state=state)
             if state == 'wait_marker' or (state == 'review' and self.journal.review_held(jid)):
                 marker = self.bot.review_placeholders.get(jid)
-                if marker and marker['phase'] == 'done':
+                if marker is None:
+                    if self._restore_missing_marker(task, state):
+                        ready.append(task)
+                elif marker['phase'] == 'done':
                     self.journal.finish_held_review(jid)
                 elif state == 'wait_marker':
-                    if marker and marker['phase'] in ('ready', 'link_pending') and task.flood_marker == 'scheduled':
+                    if marker['phase'] in ('ready', 'link_pending') and task.flood_marker == 'scheduled':
                         task.retry_ready_at = max(task.retry_ready_at, marker.get('retry_at', 0))
                         ready.append(task)
-                    elif marker and marker['phase'] == 'new' and task.flood_marker == 'automatic':
+                    elif marker['phase'] == 'new' and task.flood_marker == 'automatic':
                         ready.append(task)
                     else:
                         self.journal.save(task, 'review')
@@ -470,6 +474,34 @@ class TaskQueue:
         self._loaded = True
         logger.info('[启动/队列] 读取 %d 条持久化记录：立即入队 %d，定时重试 %d，等待编辑映射 %d，待核对 %d（不重发）',
                     len(rows), len(ready) - delayed, delayed, len(early), count)
+
+    def _restore_missing_marker(self, task, state):
+        # A marker request cannot start until its row exists. The original copy still needs its own evidence.
+        if state == 'wait_marker' and task.mode == 'monitor_copy' and not task.copy_receipts:
+            if task.flood_marker == 'scheduled':
+                maps = self.bot.monitor_message_map()
+                source, target, ids = task.source_chat_id, task.target_chat_id, task.message_ids
+                reserved = dict(task.rejected_route[2]) if task.rejected_route else {}
+                if ids and list(reserved) == ids and maps.owns_rejected_copy(source, target, reserved):
+                    retry_state = 'retry_rejected'
+                elif maps.batch_copy_state(source, target, ids, whole_album=True) == TaskStatus.PENDING:
+                    task.rejected_route = None
+                    retry_state = 'pending'
+                else:
+                    self.journal.save(task, 'review', release_hold=True)
+                    return False
+                task.flood_marker = 'skipped'
+                task.sync_wait_forwarding = True
+                self.journal.save(task, retry_state, release_hold=True)
+                return True
+            if task.flood_marker == 'automatic':
+                service = self.bot.review_placeholders
+                if (self.bot.automatic_target(task.source_chat_id) == task.target_chat_id
+                        and service.enabled(task.target_chat_id) and service.can_create(task)):
+                    service.claim(task, state='wait_marker')
+                    return True
+        self.journal.save(task, 'review', release_hold=True)
+        return False
 
     def begin_send(self, task):
         self.journal.save(task, 'sending')
@@ -560,6 +592,9 @@ class TaskQueue:
             for runner in runners:
                 runner.cancel()
             await asyncio.gather(*runners, return_exceptions=True)
+            if self._manual_receipt_timer is not None:
+                self._manual_receipt_timer.cancel()
+                self._manual_receipt_timer = None
             # Service shutdown keeps account-bound rejected copies and their retry deadlines.
             self._take_pending()
             self._edits.clear()
@@ -712,10 +747,17 @@ class TaskQueue:
                      and members.intersection(active.album_event_ids or active.message_ids)), None)
 
     def _cancel_pending(self, stop_current=False):
+        clients = [self.bot.client]
+        if self.bot.user_client is not None:
+            clients.append(self.bot.user_client)
+        cursors = [(client, client.observed_channel_cursors()) for client in clients]
         self.journal.cancel_waiters(self.current_task.job_id if self.current_task else None,
                                     [t.job_id for t in self._retry_timers.values()], stop_current,
-                                    protected_ids=tuple(self._tdl_steps))
+                                    protected_ids=tuple(self._tdl_steps),
+                                    channel_cursors=[cursor for _, rows in cursors for cursor in rows if cursor[0] is not None])
         self.admission_epoch += 1
+        for client, rows in cursors:
+            client.cancel_channel_updates(rows)
         held = self._held_edit_count()
         pending = self._take_pending()
         for task in self.active_tasks():
@@ -1136,6 +1178,7 @@ class TaskQueue:
         d = Delivery('范围转发' if is_range else '手动转发', '未发布')
         output = ''
         unknown_size_pending = False
+        retry_receipt = False
 
         def mark(changes):
             self.journal.mark_manual(task, changes)
@@ -1237,6 +1280,7 @@ class TaskQueue:
             raise
         except Exception as exc:
             output = str(exc) or type(exc).__name__
+            retry_receipt = isinstance(exc, relay_delivery.ReceiptUnavailable)
             if isinstance(exc, errors.SlowmodeWait):
                 output = f'目标频道开启了慢速模式，本批未发送。请等待 {exc.seconds} 秒后再试。'
             unknown_size_pending = d.members is None and task.send_started
@@ -1248,11 +1292,14 @@ class TaskQueue:
         task.error_msg = UnconfirmedReceipt(output) if pending else '' if ok else output
         if task.manual_meta:
             task.manual_meta.update(pending=pending, ok=ok, diagnostic=str(task.error_msg))
-            self.journal.save(task, 'sending')
+            self.journal.save(task, 'review' if retry_receipt else 'sending')
         record_id = self._log_manual(task, d, ok)
         if task.manual_meta:
             # Do not throw away the only durable receipts before JSON is on disk.
-            if await asyncio.to_thread(self.bot.forward_log.flush):
+            flushed = await asyncio.to_thread(self.bot.forward_log.flush)
+            if retry_receipt:
+                self._schedule_manual_receipt_retry()
+            elif flushed:
                 self._finish_manual(task, pending)
         else:
             self.journal.discard([task.job_id])
@@ -1287,19 +1334,52 @@ class TaskQueue:
             task.manual_review_album = None
             raise
 
+    def _schedule_manual_receipt_retry(self):
+        if self._manual_receipt_timer is None and not self.bot._stopping:
+            self._manual_receipt_timer = asyncio.get_running_loop().call_later(10, self._retry_manual_receipts)
+
+    def _retry_manual_receipts(self):
+        self._manual_receipt_timer = None
+        if self.bot._stopping:
+            return
+        try:
+            for job, fields in self.journal.manual_receipt_waiters():
+                self._recover_manual(ForwardTask(event=None, job_id=job, **fields))
+        except (OSError, sqlite3.Error):
+            logger.exception('TDL 回执恢复暂时无法读取队列或写入结果，将重试')
+            self._schedule_manual_receipt_retry()
+
     def _recover_manual(self, task):
         meta = task.manual_meta
         members = self.journal.manual_members(task) if meta['known'] else None
+        retry_receipt = False
+        try:
+            recovered = relay_delivery.recover_manual_receipt(self.bot, task, members)
+        except relay_delivery.ReceiptUnavailable:
+            retry_receipt = True
+        else:
+            if recovered:
+                self.journal.mark_manual(task, recovered)
+                members.update(recovered)
         d = Delivery(meta['kind'], meta['route'], members, meta['album'], meta.get('source'))
         d.album_groups = meta.get('album_groups')
-        pending = meta.get('pending', members is None or UNKNOWN in members.values())
-        ok = meta.get('ok', bool(members) and all(r > 0 for r in members.values()))
+        pending = meta.get('pending', True) if members is None else UNKNOWN in members.values()
+        ok = bool(members) and all(r > 0 for r in members.values())
         text = meta.get('diagnostic', '任务中断，已保存取得的回执；请查看成员明细核对。')
+        if retry_receipt:
+            text = 'TDL 回执暂时无法读取，后台将继续核对，请勿直接重发。'
         task.status = TaskStatus.COMPLETED if ok else TaskStatus.UNCONFIRMED if pending else TaskStatus.FAILED
         task.error_msg = UnconfirmedReceipt('待核对：' + text) if pending else '' if ok else text
+        if retry_receipt:
+            self.journal.save(task, 'review')
+            self._schedule_manual_receipt_retry()
         self._log_manual(task, d, ok, replay=True)
-        if self.bot.forward_log.flush():
+        flushed = self.bot.forward_log.flush()
+        if not retry_receipt and flushed:
             self._finish_manual(task, pending)
+        elif not flushed and meta.get('tdl_attempt'):
+            self.journal.save(task, 'review')
+            self._schedule_manual_receipt_retry()
 
     def task_groups(self):
         # Consume these iterators synchronously on the owning loop without moving tasks.
@@ -1727,16 +1807,28 @@ class ForwardLog:
             target_message_id: Optional[int] = None, delivery: Optional[Delivery] = None,
             operation_key: Optional[str] = None, replay: bool = False, job_id=None, origin=None) -> str:
         with self._state_lock:
+            index = None
+            row = None
             if operation_key and replay:
-                for existing in reversed(self.logs):
+                for position in range(len(self.logs) - 1, -1, -1):
+                    existing = self.logs[position]
                     if existing.get('operation_key') == operation_key:
-                        return str(existing['id'])
-            self._last_id += 1
-            record_id = str(self._last_id)
-            row = dict(id=record_id, to=to_chat_id, success=success, error=error_msg,
-                       timestamp=time.time(), date=time.strftime('%Y-%m-%d %H:%M:%S'), **{'from': from_link})
+                        previous = dict(existing.get('members') or ())
+                        if not (existing.get('unconfirmed') and delivery and any(
+                                dest > 0 and previous.get(mid, 0) <= 0 for mid, dest in (delivery.members or {}).items())):
+                            return str(existing['id'])
+                        index, row = position, dict(existing)
+                        break
+            if row is None:
+                self._last_id += 1
+                row = dict(id=str(self._last_id), to=to_chat_id, timestamp=time.time(),
+                           date=time.strftime('%Y-%m-%d %H:%M:%S'), **{'from': from_link})
+            record_id = str(row['id'])
+            row.update(success=success, error=error_msg)
             if isinstance(error_msg, UnconfirmedReceipt):
                 row['unconfirmed'] = True
+            else:
+                row.pop('unconfirmed', None)
             if target_message_id is not None:
                 row['target_message_id'] = target_message_id
             if delivery is not None:
@@ -1747,7 +1839,10 @@ class ForwardLog:
                 row['job_id'] = job_id
             if operation_key:
                 row['operation_key'] = operation_key
-            self.logs.append(row)
+            if index is None:
+                self.logs.append(row)
+            else:
+                self.logs[index] = row
             self._version += 1
             if self._scheduled:
                 return record_id
@@ -1794,14 +1889,15 @@ class ForwardLog:
         with self._disk_lock:
             with self._state_lock:
                 boundary = self._version
+                old_count = len(self.logs)
             if not self._save([]):
                 return False
             durable = self._sync_directory()
             with self._state_lock:
                 # Keep additions accepted during the clear. A later writer takes a fresh snapshot.
-                new_count = self._version - boundary
-                self.logs = self.logs[-new_count:] if new_count else []
-                self._saved = boundary
+                # With the disk lock held, reconciliation can replace rows but only new IDs append.
+                self.logs = self.logs[old_count:]
+                self._saved = boundary if self.logs else self._version
                 self._sync_pending = self.write_failed = not durable
             return True
 
@@ -2439,6 +2535,7 @@ class TelegramBot:
         self.strict_pairs = False
         self.legacy_resumed_at = 0
         self.pairing_revision = 0
+        self._monitor_route_revisions: dict[int, int] = {}
         self.channel_names: dict[int, str] = {}  # Bare ID, shared across roles.
         self.forward_log = ForwardLog()
         self._pending_albums: set[tuple[int, int]] = set()
@@ -2732,6 +2829,14 @@ class TelegramBot:
             accounts.private_write(self.console_data / 'channels.json', saved)
         if (target, sources, pairs, strict) != (self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs):
             self.pairing_revision += 1
+            previous_routes = self._configured_monitor_routes(
+                self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs)
+            routes = self._configured_monitor_routes(target, sources, pairs, strict)
+            self._monitor_route_revisions = {
+                source: (self._monitor_route_revisions.get(source, 0)
+                         if previous_routes.get(source) == route else self.pairing_revision)
+                for source, route in routes.items()
+            }
         self.target_chat_id, self.monitor_chat_ids, self.channel_names = target, sources, labels
         self.channel_pairs, self.strict_pairs = pairs, strict
         self.legacy_resumed_at = resumed_at
@@ -2827,16 +2932,28 @@ class TelegramBot:
         pair = self.channel_pairs.get(source)
         return pair[0] if pair and pair[1] else None
 
-    async def _admit_monitor(self, event, source, target, ids, *, mode, grouped_id=None, album_member=False):
+    def _configured_monitor_routes(self, target, sources, pairs, strict):
+        if strict:
+            return {source: (strict, target, since) for source, (target, enabled, since) in pairs.items() if enabled}
+        target = self.normalize_source_chat_id(target) if target else None
+        return {self.normalize_source_chat_id(source): (strict, target, 0) for source in sources}
+
+    async def _admit_monitor(self, event, source, target, ids, *, mode, epoch, route_revision,
+                             grouped_id=None, album_member=False):
         queue = self.task_queue
-        epoch = queue.admission_epoch
         link = f'https://t.me/c/{source}/{ids[0]}'
         last_edit_at = time.time() if mode == 'monitor_edit' else 0
         for delay in (0, *MONITOR_ADMISSION_DELAYS):
             if delay:
                 await asyncio.sleep(delay)
-            if self._stopping or epoch != queue.admission_epoch:
+            if self._stopping:
                 return False
+            if epoch != queue.admission_epoch:
+                return True  # An explicit stop consumed the update, without queuing a write.
+            if (self._monitor_route_revisions.get(source, 0) != route_revision
+                    or self.automatic_target(source) != target or not self.has_monitor_chat_id(source)):
+                logger.info('跳过尚未入队的更新：频道配对已改变，来源=%s/%s 原目标=%s', source, ids, target)
+                return True
             position = await queue.add_task(event, link, None, event.chat_id, mode=mode, message_ids=ids,
                                             source_chat_id=source, target_chat_id=target, grouped_id=grouped_id,
                                             album_member=album_member, admission_epoch=epoch,
@@ -2878,12 +2995,15 @@ class TelegramBot:
         # Only observed posts of this source may be forwarded, never inferred adjacent IDs.
         members = {m.id: m for m in messages if m.peer_id == message.peer_id and m.grouped_id == message.grouped_id}
         accepted = True
+        epoch = self.task_queue.admission_epoch
+        route_revision = self._monitor_route_revisions.get(source_id, 0)
         copy_allowed = not edited
         since = self.channel_pairs[source_id][2] if self.strict_pairs else self.legacy_resumed_at
         if since:
             for mid, item in list(members.items()):
                 date = getattr(item, 'date', None)
-                if date is not None and date.timestamp() < since:
+                # Telegram timestamps round to seconds, so the change second itself can contain old posts.
+                if date is not None and date.timestamp() <= since:
                     if message.grouped_id is not None:
                         # A route change must never turn an observed album into a partial album.
                         copy_allowed = False
@@ -2891,16 +3011,17 @@ class TelegramBot:
                         async with self._monitor_db_lock:
                             mapped = self.monitor_message_map().get(source_id, mid, target_id)
                         if mapped is not None:
-                            admitted = await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+                            admitted = await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit',
+                                                                 epoch=epoch, route_revision=route_revision)
                             accepted = admitted and accepted
                     del members[mid]
         if not members:
             return accepted
-        epoch = self.task_queue.admission_epoch
         if copy_allowed:
             ids = sorted(members)
-            admitted = await self._admit_monitor(event, source_id, target_id, ids, mode='monitor_copy',
-                                                 grouped_id=message.grouped_id, album_member=album_member)
+            admitted = await self._admit_monitor(event, source_id, target_id, ids, mode='monitor_copy', epoch=epoch,
+                                                 route_revision=route_revision, grouped_id=message.grouped_id,
+                                                 album_member=album_member)
             accepted = admitted and accepted
         # NewMessage can be an edited snapshot of an already mapped post. Copy dedup alone
         # would leave its caption stale. Always read the actual latest content in the worker.
@@ -2908,7 +3029,8 @@ class TelegramBot:
             if epoch != self.task_queue.admission_epoch:
                 return accepted
             if edited or getattr(item, "edit_date", None) is not None:
-                admitted = await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit')
+                admitted = await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit',
+                                                     epoch=epoch, route_revision=route_revision)
                 accepted = admitted and accepted
         return accepted
 
@@ -3052,6 +3174,11 @@ class TelegramBot:
     async def defer_flooded_copy(self, task, exc, rejected: Optional[RejectedCopy] = None, *, client=None, target=None) -> bool:
         deadline = time.time() + max(1, exc.seconds)
         queue = self.task_queue
+        if rejected is not None:
+            account = getattr(rejected.client, 'account_id', None)
+            if type(account) is int and account > 0:
+                role = 'bot' if rejected.client is self.client else 'user'
+                task.rejected_route = (role, account, list(zip(rejected.request.id, rejected.request.random_id)))
         if isinstance(exc, errors.SlowmodeWait):
             # The target explicitly rejected posting in this chat.
             task.flood_marker = 'skipped'
@@ -3080,11 +3207,6 @@ class TelegramBot:
         if task.retries >= 2:
             return False
         task.rejected_copy = rejected
-        if rejected is not None:
-            account = getattr(rejected.client, 'account_id', None)
-            if type(account) is int and account > 0:
-                role = 'bot' if rejected.client is self.client else 'user'
-                task.rejected_route = (role, account, list(zip(rejected.request.id, rejected.request.random_id)))
         task.retries += 1
         queue.defer_until(task, deadline, forwarding=True)
         delay = max(0, math.ceil(task.ready_at - time.time()))
@@ -3649,40 +3771,34 @@ class TelegramBot:
             else:
                 await self.report_monitor_status(f"⚠️ 频道编辑\n{self.monitor_context(task, mapped, album_member=album_member)}\n{task.error_msg}", failed=True)
 
-    async def start_user_monitor(self) -> None:
+    def prepare_user_monitor(self, *, saved_credentials=...):
         if not USER_MONITOR_ENABLED:
             logger.info('[启动/用户监听] USER_MONITOR_ENABLED 已关闭，使用 Bot 监听')
             return
-        try:
-            saved = self.console_data / 'accounts' / 'kurigram.json' if self.console_data else None
-            api_id, api_hash = API_ID, API_HASH
-            if saved and saved.is_file():
-                creds = json.loads(saved.read_text('utf-8'))
-                session = creds['session']
-                api_id, api_hash = creds['api_id'], creds['api_hash']
-            elif USER_SESSION_STRING and not USER_SESSION_STRING.startswith("填入"):
-                logger.info('[启动/用户监听] 使用字符串会话；正在验证登录状态')
-                session = USER_SESSION_STRING
-            elif USER_SESSION_FILE:
-                logger.info('[启动/用户监听] 使用文件会话；正在验证登录状态')
-                session = None
-            else:
-                logger.info('[启动/用户监听] 未配置用户会话，使用 Bot 监听')
-                return
-            name, workdir = 'relay-user', None
-            if session is None:
-                session_file = Path(USER_SESSION_FILE).resolve(strict=True)
-                if session_file.suffix != '.session':
-                    raise ValueError('Kurigram 会话文件必须使用 .session 后缀')
-                name, workdir = session_file.stem, session_file.parent
-            self.user_client = RelayClient(name, api_id, api_hash, session_string=session, workdir=workdir)
-        except Exception as exc:
-            # 异常文本可能包含输入内容或路径，只记录类型。
-            logger.warning("用户 session 初始化失败（%s），回退到 Bot 监听", type(exc).__name__)
-            await self.notify_admins("⚠️ 用户 session 无效或无法读取，已回退到 Bot 监听。")
+        saved = self.console_data / 'accounts' / 'kurigram.json' if self.console_data else None
+        api_id, api_hash = API_ID, API_HASH
+        if saved_credentials is ...:
+            saved_credentials = accounts.read_kurigram_credentials(saved) if saved and saved.is_file() else None
+        if saved_credentials is not None:
+            api_id, api_hash, session = saved_credentials
+        elif USER_SESSION_STRING and not USER_SESSION_STRING.startswith("填入"):
+            logger.info('[启动/用户监听] 使用字符串会话；正在验证登录状态')
+            session = USER_SESSION_STRING
+        elif USER_SESSION_FILE:
+            logger.info('[启动/用户监听] 使用文件会话；正在验证登录状态')
+            session = None
+        else:
+            logger.info('[启动/用户监听] 未配置用户会话，使用 Bot 监听')
             return
+        name, workdir = 'relay-user', None
+        if session is None:
+            session_file = Path(USER_SESSION_FILE).resolve(strict=True)
+            if session_file.suffix != '.session':
+                raise ValueError('Kurigram 会话文件必须使用 .session 后缀')
+            name, workdir = session_file.stem, session_file.parent
+        client = RelayClient(name, api_id, api_hash, session_string=session, workdir=workdir)
 
-        @self.user_client.on(EventKind.NEW_MESSAGE)
+        @client.on(EventKind.NEW_MESSAGE)
         async def user_monitor_handler(event):
             try:
                 if event.client is self.user_client and self.is_user_monitor_active():
@@ -3691,18 +3807,33 @@ class TelegramBot:
                 logger.error(f"用户账号监听消息处理异常: {e}", exc_info=True)
                 return False
 
-        self.register_monitor_events(self.user_client)
+        self.register_monitor_events(client)
+        return client
 
-        retry_after = await self._connect_user_monitor(self.user_client, initial=True)
+    async def start_user_monitor(self) -> None:
+        try:
+            client = self.prepare_user_monitor()
+        except Exception as exc:
+            logger.warning("用户 session 初始化失败（%s），回退到 Bot 监听", type(exc).__name__)
+            await self.notify_admins("⚠️ 用户 session 无效或无法读取，已回退到 Bot 监听。")
+            return
+        if client is None:
+            return
+        self.user_client = client
+        retry_after = await self._connect_user_monitor(client, initial=True)
         if self.user_monitor_running or retry_after is not None:
-            self._user_monitor_watch = asyncio.create_task(self._watch_user_monitor(self.user_client, retry_after))
+            self._user_monitor_watch = asyncio.create_task(self._watch_user_monitor(client, retry_after))
+
+    @staticmethod
+    async def user_monitor_identity(client):
+        authorized = await client.connect()
+        return await client.get_me() if authorized is not False else None
 
     async def _connect_user_monitor(self, client, *, initial: bool) -> Optional[int]:
         """Verify identity before selecting this listener; return a delay only for retryable failures."""
         retry_after = None
         try:
-            authorized = await client.connect()
-            me = await client.get_me() if authorized is not False else None
+            me = await self.user_monitor_identity(client)
             if me is not None and me.is_bot:
                 logger.warning('用户监听会话属于 Bot，未作为用户账号启用')
                 await self.notify_admins('⚠️ 用户监听会话属于 Bot，请使用用户账号重新生成；继续使用 Bot 监听。')

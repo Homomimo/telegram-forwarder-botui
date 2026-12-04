@@ -59,6 +59,30 @@ test("held edit confirmation explains what clearing the record does", () => {
   assert.equal(select("#submit").textContent, "确认清理");
 });
 
+test("held reviews point to the Bot and ordinary reviews retain the resolve action", async () => {
+  const item = {
+    id: 24, type: "forward", label: "自动复制", status: "待核对", bucket: "review",
+    can_resolve: false, resolution_hint: "请到 Telegram Bot 的任务详情补齐占位帖，或绑定已有目标帖。",
+  };
+  const { select, context } = loadWorkbench((url) => url.startsWith("/api/queue-task?")
+    ? Promise.resolve({ ok: true, json: async () => item })
+    : new Promise(() => {}));
+  context.URLSearchParams = URLSearchParams;
+  context.auditItem = item;
+  const list = () => vm.runInContext(
+    'renderQueue({ items: [auditItem], counts: {}, pages: 1 }, (_, rows) => rows.join(""))', context,
+  );
+  assert.doesNotMatch(list(), /data-act="resolve"/);
+  await vm.runInContext('page = "jobs"; queueDetail("forward:24");', context);
+  assert.doesNotMatch(select("#fields").innerHTML, /data-act="resolve"/);
+  assert.match(select("#fields").innerHTML, /Telegram Bot.*补齐占位帖/);
+  item.can_resolve = true;
+  item.resolution_hint = "";
+  assert.match(list(), /data-act="resolve"/);
+  await vm.runInContext('queueDetail("forward:24");', context);
+  assert.match(select("#fields").innerHTML, /data-act="resolve"/);
+});
+
 test("mapping retention explains the starting date and validates the number", () => {
   const { select, context } = loadWorkbench();
   vm.runInContext("mappings = { retention_days: 7, page: 1 }; handlers.mappingRetention();", context);

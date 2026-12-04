@@ -97,20 +97,43 @@ class RolledBack(RuntimeError):
     pass
 
 
-def docker(*args, include_stderr=False, env=None):
+def docker(*args, include_stderr=False, env=None, timeout=None):
     # Inspect and application logs can contain credentials. Never echo their output on error.
     if stop_requested:
         raise KeyboardInterrupt
     result = subprocess.run(['docker', '--host', 'unix://' + SOCKET, *args], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL,
-                            env=env, **UPDATE_CHILD_OPTIONS)
+                            env=env, timeout=timeout, **UPDATE_CHILD_OPTIONS)
     if result.returncode:
         raise RuntimeError(f'docker {args[0]} 失败，请检查本机 Docker 服务、权限或网络。')
     return result.stdout
 
 
-def inspect(kind, reference):
-    return json.loads(docker(kind, 'inspect', reference))[0]
+def inspect(kind, reference, *, timeout=None):
+    return json.loads(docker(kind, 'inspect', reference, timeout=timeout))[0]
+
+
+def remove_candidate(cid):
+    # Removal, including Docker's restart policy, must be settled before the old container can use /data.
+    errors = (RuntimeError, OSError, subprocess.TimeoutExpired)
+    for attempt in range(3):
+        try:
+            if inspect('container', cid, timeout=5)['State']['Running']:
+                docker('stop', '-t', '60', cid, timeout=65)
+            docker('rm', cid, timeout=10)
+            return
+        except errors as exc:
+            # A lost response can mean the request already completed. Check the full candidate ID.
+            try:
+                remaining = docker('container', 'ls', '-aq', '--no-trunc', '--filter', f'id={cid}', timeout=5)
+            except errors:
+                pass
+            else:
+                if not remaining.strip():
+                    return
+            if attempt == 2:
+                raise RuntimeError('无法确认候选容器已移除，旧容器暂未启动。请检查本机 Docker。') from exc
+            time.sleep(1)
 
 
 def environment(config):
@@ -237,7 +260,7 @@ def backup(data):
 
 
 # Probe only the loopback TLS endpoint inside this container; the service validates the HTTP Host header.
-PROBE = '''import http.client, json, os, ssl
+PROBE = '''import http.client, json, os, ssl, subprocess, time
 from pathlib import Path
 try:
     host = json.loads(Path('/tmp/telegram-forwarder-webui-ip.json').read_text('utf-8'))
@@ -246,27 +269,49 @@ except FileNotFoundError:
     host = os.environ['RELAY_VPS_IP'].strip()
 conn = http.client.HTTPSConnection('127.0.0.1', int(os.environ['PORT']), timeout=4,
                                    context=ssl._create_unverified_context())
+conn.connect()
+cert = conn.sock.getpeercert(binary_form=True)
+dates = subprocess.run(['openssl', 'x509', '-inform', 'DER', '-noout', '-startdate', '-enddate'],
+                       input=cert, stdout=subprocess.PIPE, check=True, timeout=3)
+validity = dict(line.split('=', 1) for line in dates.stdout.decode('ascii').splitlines())
+expires = ssl.cert_time_to_seconds(validity['notAfter'])
+if not ssl.cert_time_to_seconds(validity['notBefore']) <= time.time() < expires:
+    raise SystemExit(1)
 conn.request('GET', '/api/auth/session', headers={'Host': host})
 r = conn.getresponse()
-raise SystemExit(0 if r.status == 200 and json.load(r).get('authenticated') is False else 1)
+if r.status != 200 or json.load(r).get('authenticated') is not False:
+    raise SystemExit(1)
+print(expires)
 '''
 
 
 def wait_ready(cid):
     deadline = time.monotonic() + 180
     started = inspect('container', cid)['State']['StartedAt']
+    saw_ready = False
     while time.monotonic() < deadline:
         state = inspect('container', cid)['State']
         if state['Status'] != 'running' or state['StartedAt'] != started:
             raise RuntimeError('容器在启动检查期间退出或重启。')
         logs = docker('logs', '--since', started, '--tail', '1000', cid, include_stderr=True)
-        if '[启动/就绪] Bot 已启动'.encode() in logs:
-            docker('exec', cid, 'python', '-c', PROBE)
-            after = inspect('container', cid)['State']
-            if after['Status'] == 'running' and after['StartedAt'] == started:
-                return
-            raise RuntimeError('容器在 WebUI 检查期间退出或重启。')
-        time.sleep(2)
+        saw_ready = saw_ready or '[启动/就绪] Bot 已启动'.encode() in logs
+        remaining = deadline - time.monotonic()
+        if saw_ready and remaining > 0:
+            try:
+                certificate_expiry = docker('exec', cid, 'python', '-c', PROBE, timeout=min(6, remaining)).strip()
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass  # Recheck the same container instance before the next probe.
+            else:
+                after = inspect('container', cid)['State']
+                if after['Status'] == 'running' and after['StartedAt'] == started:
+                    if re.fullmatch(rb'[0-9]{1,12}', certificate_expiry):
+                        expires = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(int(certificate_expiry)))
+                        print(f'WebUI HTTPS 证书到期：{expires}')
+                    return
+                raise RuntimeError('容器在 WebUI 检查期间退出或重启。')
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    if saw_ready:
+        raise RuntimeError('Bot 已就绪，但 WebUI 未在 180 秒内通过检查。')
     raise RuntimeError('180 秒内未收到 Bot 就绪日志。')
 
 
@@ -415,9 +460,7 @@ def update(*, target_version=None, target_digest=None, interactive=False, source
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
         stop_requested = False
-        if inspect('container', cid)['State']['Running']:
-            docker('stop', '-t', '60', cid)
-        docker('rm', cid)  # Must succeed before the old process can access /data again.
+        remove_candidate(cid)
         if stopping_old:
             print('更新未完成，尝试恢复旧容器（不还原数据）。', file=sys.stderr)
             old = inspect('container', previous_id)

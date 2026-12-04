@@ -2,6 +2,7 @@
 
 from functools import partial
 from itertools import islice
+import sqlite3
 
 from forward_records import post_channel_url, post_url
 
@@ -38,7 +39,7 @@ def forward_row(category, task):
                 range=task['range'], count=task['count'], progress=progress)
 
 
-def review_row(bot, row, evidence=None):
+def review_row(bot, row, evidence=None, *, held):
     target = row['target_chat_id']
     members = (evidence or {}).get('members')
     target_posts = [url for _, mid in members or () if (url := post_url(target, mid, (evidence or {}).get('album')))]
@@ -50,7 +51,9 @@ def review_row(bot, row, evidence=None):
                 status='待核对', bucket='review', source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=row['link'],
                 target_posts=target_posts, confirmed=sum(mid > 0 for _, mid in members) if members else None,
-                count=len(members) if members else None, progress='')
+                count=len(members) if members else None, progress='',
+                can_resolve=not held and row['job_id'] != getattr(bot.task_queue.current_task, 'job_id', None),
+                resolution_hint='请到 Telegram Bot 的任务详情补齐占位帖，或绑定已有目标帖。' if held else '')
 
 
 def held_edit_row(bot, key, edit):
@@ -68,6 +71,7 @@ def forward_task(bot, job):
     queue = bot.task_queue
     review = queue.journal.review(job)
     if review:
+        held = queue.journal.review_held(job)
         if review.get('mode') == 'monitor_copy':
             task = bot.review_copy_task(job)
             marker = bot.review_placeholders.get(job) or {}
@@ -75,15 +79,15 @@ def forward_task(bot, job):
                 int(mid): dest for mid, dest in marker.get('confirmed', {}).items()
             } | {int(mid): dest for mid, dest in marker.get('pairs', {}).items()}
             members = [[mid, confirmed.get(mid, 0)] for mid in bot.review_placeholders.members(task)]
-            return review_row(bot, review, dict(members=members, album=task.grouped_id is not None))
+            return review_row(bot, review, dict(members=members, album=task.grouped_id is not None), held=held)
         if review.get('manual_review_album') is not None:
             return review_row(bot, review, dict(
                 members=list(queue.journal.manual_review_members(job).items()),
                 album=review['manual_review_album'],
-            ))
+            ), held=held)
         evidence = next((row for row in reversed(bot.forward_log.get_all())
                          if row.get('job_id') == job and row.get('to') == review['target_chat_id']), None)
-        return review_row(bot, review, evidence)
+        return review_row(bot, review, evidence, held=held)
     for key, edit in queue.held_edits(job_id=job):
         return held_edit_row(bot, key, edit)
     for category, entries in queue.task_groups().items():
@@ -131,8 +135,15 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
     if review_total is None:
         review_total, _ = queue.journal.reviews(limit=0)
     staging = getattr(bot, 'file_staging', None)
-    paused = staging.queue_paused() if staging is not None and owner is not None else False
-    download_counts = staging.queue_counts(owner, include_failed=True) if staging is not None and owner is not None else {}
+    paused, download_counts = False, {}
+    storage_warning = getattr(staging, 'storage_warning', '') if owner is not None else ''
+    if staging is not None and owner is not None:
+        try:
+            paused = staging.queue_paused()
+            download_counts = staging.queue_counts(owner, include_failed=True)
+        except sqlite3.Error:
+            if not storage_warning:
+                raise
     active, waiting = [], []
     if selected in ('all', 'forward'):
         for category, entries in queue.task_groups().items():
@@ -148,7 +159,8 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
         return [download_row(record, paused) for record in staging.queue_jobs(owner, states, limit, offset)]
 
     def reviews(offset, limit):
-        return [review_row(bot, item) for item in queue.journal.reviews(limit=limit, offset=offset)[1]]
+        return [review_row(bot, item, held=item['review_held'])
+                for item in queue.journal.reviews(limit=limit, offset=offset)[1]]
 
     def held_edits(offset, limit):
         return [held_edit_row(bot, key, edit)
@@ -191,7 +203,8 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
                 + download_waiting,
         paused=download_paused, review=review_total),
         held_edits=counts.get('early_edits', 0), followups=counts.get('followup', 0),
-        forward_stopping=snapshot['stopping'], download_paused=paused, downloads_configured=staging is not None)
+        forward_stopping=snapshot['stopping'], download_paused=paused, downloads_configured=staging is not None,
+        download_storage_warning=storage_warning)
 
 
 def queue_excerpt(text, limit=80):

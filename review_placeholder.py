@@ -157,7 +157,16 @@ class ReviewPlaceholders:
         fixed = task.retry_ready_at if task.retry_ready_at is not None else task.ready_at
         task.retry_ready_at = max(fixed, deadline)
         task.ready_at = max(task.ready_at, deadline)
-        record = self.claim(task, state='wait_marker')
+        try:
+            record = self.claim(task, state='wait_marker')
+        except (sqlite3.Error, OSError):
+            if self.get(task.job_id) is not None:
+                raise
+            self.journal.release_review_hold(task.job_id)
+            task.flood_marker = 'skipped'
+            task.delivery_recorded = False
+            logger.warning('占位记录未能写入，将按原计划重试转发：任务=%s', task.job_id)
+            return None, 0
         try:
             if client is None:
                 client = self.bot.client
@@ -342,6 +351,11 @@ class ReviewPlaceholders:
             record = self.get(task.job_id)
             if not record or not record['mid']:
                 raise ValueError('没有可补齐的占位帖。')
+            if record['phase'] in ('ready', 'link_pending'):
+                fixed = task.ready_at if task.retry_ready_at is None else task.retry_ready_at
+                ready_at = max(record.get('retry_at', 0), fixed)
+                if ready_at > time.time():
+                    raise SyncWriteDeferred(ready_at)
             if record['phase'] == 'link_pending':
                 return await self.update_marker_link(record, task)
             if record['phase'] not in ('ready', 'editing'):

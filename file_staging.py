@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
 import time
@@ -135,34 +136,55 @@ class FileStaging:
         self.active = None
         self.active_job = None
         self.progress: dict[int, str] = {}
+        self.storage_warning = ''
+        self._cleanup_pending = True
+        self._schema_ready = False
+
+    @staticmethod
+    def _initialize_schema(db):
         # Keep the database on /data and the media under the independently mounted directory.
-        with closing(self.connect()) as db, db:
-            db.execute('CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, job INTEGER NOT NULL, '
-                       'payload TEXT NOT NULL)')
-            db.execute('CREATE INDEX IF NOT EXISTS files_by_job ON files(job DESC, id)')
-            db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, '
-                       'kind TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL DEFAULT \'\', '
-                       'ready REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, '
-                       'created_at REAL, finished_at REAL)')
-            db.execute('CREATE INDEX IF NOT EXISTS jobs_by_owner_kind_state ON jobs(owner,kind,state)')
-            columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
-            if 'created_at' not in columns:
-                db.execute('ALTER TABLE jobs ADD COLUMN created_at REAL')
-            if 'finished_at' not in columns:
-                db.execute('ALTER TABLE jobs ADD COLUMN finished_at REAL')
-            db.execute('CREATE TABLE IF NOT EXISTS download_parts(job INTEGER NOT NULL, mid INTEGER NOT NULL, '
-                       'payload TEXT NOT NULL, PRIMARY KEY(job, mid))')
-            db.execute('CREATE TABLE IF NOT EXISTS file_settings(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, job INTEGER NOT NULL, '
+                   'payload TEXT NOT NULL)')
+        db.execute('CREATE INDEX IF NOT EXISTS files_by_job ON files(job DESC, id)')
+        db.execute('CREATE TABLE IF NOT EXISTS file_cleanup(id TEXT PRIMARY KEY)')
+        db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, '
+                   'kind TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL DEFAULT \'\', '
+                   'ready REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, '
+                   'created_at REAL, finished_at REAL)')
+        db.execute('CREATE INDEX IF NOT EXISTS jobs_by_owner_kind_state ON jobs(owner,kind,state)')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
+        if 'created_at' not in columns:
+            db.execute('ALTER TABLE jobs ADD COLUMN created_at REAL')
+        if 'finished_at' not in columns:
+            db.execute('ALTER TABLE jobs ADD COLUMN finished_at REAL')
+        db.execute('CREATE TABLE IF NOT EXISTS download_parts(job INTEGER NOT NULL, mid INTEGER NOT NULL, '
+                   'payload TEXT NOT NULL, PRIMARY KEY(job, mid))')
+        db.execute('CREATE TABLE IF NOT EXISTS file_settings(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)')
 
     def connect(self, *, timeout=5):
-        return sqlite3.connect(self.db_path, timeout=timeout)
+        db = sqlite3.connect(self.db_path, timeout=timeout)
+        if not self._schema_ready:
+            try:
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    self._initialize_schema(db)
+            except sqlite3.Error:
+                db.close()
+                raise
+            self._schema_ready = True
+        return db
 
     def has_pending(self):
         with closing(self.connect()) as db:
             return db.execute("SELECT 1 FROM jobs WHERE state IN ('pending','working','pausing','sending') LIMIT 1").fetchone() is not None
 
     def start(self):
-        with closing(self.connect()) as db, db:
+        if self.worker is None or self.worker.done():
+            self._cleanup_pending = True
+            self.worker = asyncio.create_task(self.run())
+
+    def _recover_jobs(self):
+        with closing(self.connect(timeout=0)) as db, db:
             # Keep old publication records for verification while preventing any queued send from resuming.
             db.execute("UPDATE jobs SET state='review', result='旧发布任务曾开始发送，请核对目标频道。' "
                        "WHERE kind='publish' AND state='sending'")
@@ -170,7 +192,6 @@ class FileStaging:
                        "WHERE kind='publish' AND state IN ('pending','working')")
             db.execute("UPDATE jobs SET state='pending' WHERE kind='download' AND state='working'")
             db.execute("UPDATE jobs SET state='paused' WHERE kind='download' AND state='pausing'")
-        self.worker = asyncio.create_task(self.run())
 
     async def stop(self):
         if self.worker:
@@ -268,6 +289,34 @@ class FileStaging:
 
     def control(self, owner, job, action):
         row = self.job(owner, job)
+        if action == 'discard':
+            if row.state not in ('paused', 'failed') or job == self.active_job:
+                raise ValueError('只能放弃已暂停或失败的下载任务。')
+            with closing(self.connect()) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM files WHERE job=?', (job,)).fetchone():
+                    raise ValueError('这个任务已有暂存文件，请从暂存文件列表管理。')
+                working = self.root / f'.relay-job-{job}.work'
+                destination = self.root / f'relay-job-{job}'
+                if working.is_symlink() or destination.is_symlink():
+                    raise ValueError('下载目录不可用，请先核对暂存区。')
+                if destination.exists():
+                    # An interrupted catalog commit can leave the old work directory renamed.
+                    # Use the checkpoints to distinguish that case from an unrelated host directory.
+                    expected = dict(db.execute(
+                        "SELECT json_extract(payload,'$.storage_name'), json_extract(payload,'$.size') "
+                        'FROM download_parts WHERE job=?', (job,)))
+                    if (working.exists() or not destination.is_dir() or not expected or
+                            any(path.is_symlink() or not path.is_file() or path.stat().st_size != expected.get(path.name)
+                                for path in destination.iterdir())):
+                        raise ValueError('暂存目录与任务记录不匹配，请先核对暂存区。')
+                    working = destination
+                if working.exists():
+                    shutil.rmtree(working)
+                db.execute('DELETE FROM download_parts WHERE job=?', (job,))
+                db.execute('DELETE FROM jobs WHERE id=? AND owner=?', (job, owner))
+            self.wake.set()
+            return job
         if action == 'restart' and row.state == 'done':
             if not row.link and not row.plan.get('items'):
                 raise ValueError('此记录缺少下载来源，无法重新下载。')
@@ -300,10 +349,10 @@ class FileStaging:
     def files(self, *, preview=False, page=0):
         with closing(self.connect()) as db:
             size = PREVIEW_PAGE_SIZE if preview else PAGE_SIZE
-            clause, params = '', ()
+            clause, params = ' WHERE id NOT IN (SELECT id FROM file_cleanup)', ()
             if preview:
                 params = tuple(sorted(PREVIEW_TYPES))
-                clause = " WHERE json_extract(payload,'$.mime') IN (" + ','.join('?' for _ in params) + ')'
+                clause += " AND json_extract(payload,'$.mime') IN (" + ','.join('?' for _ in params) + ')'
             total = db.execute('SELECT count(*) FROM files' + clause, params).fetchone()[0]
             page = min(max(0, page), max(0, (total - 1) // size))
             rows = db.execute('SELECT id,payload FROM files' + clause + ' ORDER BY job DESC,id LIMIT ? OFFSET ?',
@@ -314,7 +363,9 @@ class FileStaging:
         if not FILE_ID.fullmatch(file_id):
             return None
         with closing(self.connect()) as db:
-            return next(iter(self.decode_files(db.execute('SELECT id,payload FROM files WHERE id=?', (file_id,)))), None)
+            rows = db.execute('SELECT id,payload FROM files WHERE id=? AND id NOT IN (SELECT id FROM file_cleanup)',
+                              (file_id,))
+            return next(iter(self.decode_files(rows)), None)
 
     def open_media(self, item):
         # Refuse symlinks and nonregular files even if the mounted directory was edited on the host.
@@ -345,27 +396,50 @@ class FileStaging:
 
     def cleanup_candidates(self, ids=None):
         with closing(self.connect()) as db:
-            rows = db.execute('SELECT id,payload FROM files ORDER BY job DESC,id')
-            return [item for item in self.decode_files(rows) if ids is None or item['id'] in ids]
+            selected = ' AND id IN (SELECT value FROM json_each(?))' if ids is not None else ''
+            params = (json.dumps(list(ids)),) if ids is not None else ()
+            rows = db.execute('SELECT id,payload FROM files WHERE id NOT IN (SELECT id FROM file_cleanup)'
+                              + selected + ' ORDER BY job DESC,id', params)
+            return self.decode_files(rows)
 
     def clean(self, ids):
+        ids = tuple(dict.fromkeys(ids))
+        with closing(self.connect(timeout=0)) as db, db:
+            db.executemany('INSERT OR IGNORE INTO file_cleanup SELECT id FROM files WHERE id=?',
+                           [(file_id,) for file_id in ids])
+        try:
+            removed, failed = self._finish_cleanups(ids)
+        except (OSError, sqlite3.Error):
+            self._cleanup_pending = True
+            self.wake.set()
+            raise
+        return removed, len(ids) - len(removed) - failed, failed
+
+    def _finish_cleanups(self, ids=None):
         removed, failed = [], 0
-        with closing(self.connect()) as db, db:
-            for item in self.cleanup_candidates(ids):
+        with closing(self.connect(timeout=0)) as db, db:
+            query = 'SELECT files.id,files.payload FROM file_cleanup JOIN files USING(id)'
+            if ids is not None:
+                query += ' WHERE files.id IN (SELECT value FROM json_each(?))'
+            params = (json.dumps(ids),) if ids is not None else ()
+            for item in self.decode_files(db.execute(query, params)):
+                file_id = item['id']
                 try:
                     path = self.media_path(item)
                     path.unlink(missing_ok=True)
                 except OSError:
                     failed += 1
+                    db.execute('DELETE FROM file_cleanup WHERE id=?', (file_id,))
                     continue
-                db.execute('DELETE FROM files WHERE id=?', (item['id'],))
+                db.execute('DELETE FROM files WHERE id=?', (file_id,))
+                db.execute('DELETE FROM file_cleanup WHERE id=?', (file_id,))
                 removed.append(item)
                 if path.parent != self.root:
                     try:
                         path.parent.rmdir()
                     except OSError:
                         pass  # Other downloads from this job may still be present.
-        return removed, len(ids) - len(removed) - failed, failed
+        return removed, failed
 
     async def source(self, link):
         source, mid = parse_link(link)
@@ -643,24 +717,25 @@ class FileStaging:
             except Exception:
                 logger.debug('文件任务 %s 的进度未能刷新', job, exc_info=True)
 
-    @staticmethod
-    def _database_locked(exc):
-        return (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-
-    async def _retry_locked(self, operation):
+    async def _retry_storage(self, operation):
         delay = 0.25
         while True:
             try:
                 result = operation()
-            except sqlite3.OperationalError as exc:
-                if not self._database_locked(exc):
+            except sqlite3.Error as exc:
+                code = getattr(exc, 'sqlite_errorcode', 0) & 255
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY,
+                                sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
                     raise
+                self.storage_warning = '下载队列正在等待数据盘恢复，恢复后会自动继续。'
                 if delay == 0.25:
-                    logger.warning('下载队列数据库暂时被锁定，等待后重试')
+                    logger.warning('下载队列数据库暂时无法写入（%s），等待后重试',
+                                   getattr(exc, 'sqlite_errorname', type(exc).__name__))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 2)
             else:
                 if delay != 0.25:
+                    self.storage_warning = ''
                     logger.info('下载队列数据库已恢复')
                 return result
 
@@ -668,7 +743,7 @@ class FileStaging:
         def transaction():
             with closing(self.connect(timeout=0)) as db, db:
                 return operation(db)
-        return await self._retry_locked(transaction)
+        return await self._retry_storage(transaction)
 
     def _claim_download(self):
         with closing(self.connect(timeout=0)) as db, db:
@@ -684,9 +759,13 @@ class FileStaging:
             ).fetchone()[0]
 
     async def run(self):
+        await self._retry_storage(self._recover_jobs)
         while True:
             self.wake.clear()
-            row, next_ready = await self._retry_locked(self._claim_download)
+            if self._cleanup_pending:
+                self._cleanup_pending = False
+                await self._retry_storage(self._finish_cleanups)
+            row, next_ready = await self._retry_storage(self._claim_download)
             if row is None:
                 if next_ready is None:
                     await self.wake.wait()

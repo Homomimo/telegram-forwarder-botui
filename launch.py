@@ -7,8 +7,6 @@ import logging
 import os
 from pathlib import Path
 import signal
-import ssl
-import hashlib
 import sys
 import threading
 from time import monotonic
@@ -64,20 +62,22 @@ def lock_instance(data):
 
 
 async def refresh_account(bot, path):
-    # start_user_monitor reads the saved credentials. A replacement only takes effect
-    # between tasks; do not disconnect an account while it is publishing an album.
+    # Verify the replacement while the current account and queues are still active.
     unavailable = object()
     delay = 1
 
-    def stamp():
+    def retry(exc):
         nonlocal delay
+        delay = max(min(delay * 2, 30), getattr(exc, 'seconds', 0) or 0)
+        logger.warning("暂时无法应用用户账号变更（%s），%s 秒后重试", type(exc).__name__, delay)
+
+    def stamp():
         try:
             return path.stat().st_mtime_ns
         except FileNotFoundError:
             return None
         except OSError as exc:
-            delay = min(delay * 2, 30)
-            logger.warning("暂时无法检查用户账号文件（%s），%s 秒后重试", type(exc).__name__, delay)
+            retry(exc)
             return unavailable
 
     previous = stamp()
@@ -89,27 +89,48 @@ async def refresh_account(bot, path):
         if current == previous or bot._startup_phase:
             delay = 1
             continue
-        async with bot.task_queue.between_tasks():
-            if not accounts.runtime_lock.acquire(False):
-                continue
+        candidate = None
+        try:
             try:
-                current = stamp()
-                if current is unavailable:
+                credentials = accounts.read_kurigram_credentials(path) if current is not None else None
+                candidate = bot.prepare_user_monitor(saved_credentials=credentials)
+                if candidate is not None:
+                    identity = await asyncio.wait_for(bot.user_monitor_identity(candidate), timeout=20)
+                    if identity is None or identity.is_bot:
+                        raise ValueError('新会话未授权为用户账号')
+            except Exception as exc:
+                retry(exc)
+                continue
+
+            async with bot.task_queue.between_tasks():
+                if not accounts.runtime_lock.acquire(False):
                     continue
-                delay = 1
-                if current == previous:
-                    continue
-                if bot._user_monitor_watch:
-                    bot._user_monitor_watch.cancel()
-                    await asyncio.gather(bot._user_monitor_watch, return_exceptions=True)
+                try:
+                    if stamp() != current:
+                        continue  # A different session was saved during verification.
+                    old_client, old_watch = bot.user_client, bot._user_monitor_watch
+                    if old_watch is not None:
+                        old_watch.cancel()
+                    new_client, candidate = candidate, None
+                    bot.user_client = new_client
+                    bot.user_monitor_running = new_client is not None
                     bot._user_monitor_watch = None
-                bot.user_monitor_running = False
-                if bot.user_client:
-                    await bot._disconnect_user_monitor(bot.user_client)
-                await bot.start_user_monitor()
-                previous = current
+                    previous, delay = current, 1
+                finally:
+                    accounts.runtime_lock.release()
+
+            try:
+                if new_client is not None:
+                    new_client.resume_channel_updates()
+                    bot._user_monitor_watch = asyncio.create_task(bot._watch_user_monitor(new_client))
+                if old_watch is not None:
+                    await asyncio.gather(old_watch, return_exceptions=True)
             finally:
-                accounts.runtime_lock.release()
+                if old_client is not None:
+                    await bot._disconnect_user_monitor(old_client)
+        finally:
+            if candidate is not None:
+                await bot._disconnect_user_monitor(candidate)
 
 
 async def notify_update_result(bot, data):
@@ -234,10 +255,9 @@ async def serve(data):
         raise SystemExit("WEB_PORT 必须是 1 到 65535 之间的整数")
     bot.admin_panel.webui_url = f"https://{ip}:{public_port}"
     server = vps_https.IPHTTPSServer(addr, Handler, ip, vps_https.tls_context(data, ip))
-    cert = (data / "tls" / ip / "cert.pem").read_text("ascii")
     accounts.private_write(vps_https.RUNTIME_IP_FILE, ip)
     print(f"[启动/WebUI] {bot.admin_panel.webui_url}（{ip_source}）", flush=True)
-    print("HTTPS SHA256:", hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest(), flush=True)
+    expires_at = vps_https.report_certificate(data, ip)
     server.console = Console(bot, core, data)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stop = asyncio.Event()
@@ -249,6 +269,7 @@ async def serve(data):
             pass
     tasks = [
         asyncio.create_task(stop.wait()),
+        asyncio.create_task(vps_https.maintain_certificate(server, data, ip, expires_at)),
         asyncio.create_task(refresh_account(bot, data / "accounts" / "kurigram.json")),
         asyncio.create_task(bot.start()),
     ]

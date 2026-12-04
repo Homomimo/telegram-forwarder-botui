@@ -199,9 +199,13 @@ class Console:
             if action in ('pause-all', 'resume-all'):
                 staging.set_queue_paused(action == 'pause-all')
                 return {'paused': staging.queue_paused()}
-            check(action in ('pause', 'resume', 'restart') and valid_id, '无效的下载操作')
+            check(action in ('pause', 'resume', 'restart', 'discard') and valid_id, '无效的下载操作')
             if action == 'restart':
                 check(p.get('confirmed') is True, '请确认重新下载')
+            if action == 'discard':
+                check(p.get('confirmed') is True, '请确认放弃任务并清理临时文件')
+                staging.control(owner, int(identifier), action)
+                return {'id': int(identifier), 'state': 'discarded'}
             result = staging.control(owner, int(identifier), action)
             return {'id': int(identifier) if action == 'pause' else result,
                     'state': result if action == 'pause' else 'pending'}
@@ -336,8 +340,10 @@ class Console:
                 else "该频道不在监听列表中",
             )
         elif op == "resolve":
+            job = int(p["id"])
+            check(not queue.journal.review_held(job), "请到 Telegram Bot 的任务详情补齐占位帖，或绑定已有目标帖。")
             changed = queue.journal.resolve_reviews(
-                [int(p["id"])], current_id=getattr(queue.current_task, "job_id", None)
+                [job], current_id=getattr(queue.current_task, "job_id", None)
             )
             check(changed, "任务不是待核对状态")
         else:

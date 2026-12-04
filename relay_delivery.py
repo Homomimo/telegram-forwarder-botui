@@ -1,6 +1,8 @@
 """Album-aware publication used by both front ends in the integrated deployment."""
 
 import logging
+from pathlib import Path
+import re
 import secrets
 from collections import defaultdict
 from types import SimpleNamespace
@@ -12,7 +14,7 @@ from telegram_client import FLOOD_WAIT
 
 import accounts
 from channel_input import numeric_channel, parse_reference
-from clone_receipts import prepare_clone, read_receipts, Uncertain
+from clone_receipts import prepare_clone, read_receipts, ReceiptUnavailable, Uncertain
 from forward_records import FAILED, TDL_CLONE_FALLBACK_LABEL, UNKNOWN
 from manual_forward import select_route
 from monitor_clone import read_members, receipt_pairs
@@ -90,6 +92,10 @@ async def clone(bot, task, channel, ids, target=None, actor=None, *, progress=No
     args, receipt, token = prepare_clone(
         bot.console_data, bot.tdl.tdl_path, {"id": task.job_id, "dest": dest}, request
     )
+    if task.manual_meta is not None:
+        task.manual_meta['tdl_attempt'] = dict(directory=receipt.parent.name, token=token,
+                                               members=ids, source=channel, dest=dest)
+        bot.task_queue.journal.save(task, 'sending')
     if progress is not None:
         code, _, _ = await bot.tdl._run_command([*args, "--disable-progress-ps"], progress)
     else:
@@ -98,6 +104,25 @@ async def clone(bot, task, channel, ids, target=None, actor=None, *, progress=No
     if code:
         logger.warning("TDL clone 任务 %s 退出码为 %s，已按完整回执确认投递", task.job_id, code)
     return pairs
+
+
+def recover_manual_receipt(bot, task, members):
+    attempt = task.manual_meta.get('tdl_attempt')
+    if not attempt or not bot.console_data or not members:
+        return {}
+    directory, ids = attempt['directory'], attempt['members']
+    if (not re.fullmatch(rf'{task.job_id}-[a-z0-9_]+', directory)
+            or attempt['source'] != task.manual_meta.get('source')
+            or attempt['dest'] != bot.tdl.normalize_chat_id(task.target_chat_id)
+            or not all(members.get(mid) == UNKNOWN for mid in ids)):
+        return {}
+    receipt = Path(bot.console_data) / 'receipts' / directory / 'result.jsonl'
+    try:
+        return read_receipts(receipt, attempt['token'], attempt['source'], attempt['dest'], ids)
+    except ReceiptUnavailable:
+        raise
+    except Uncertain:
+        return {}
 
 
 async def publish(bot, task, route, channel, batches, mark, delivery, *, progress=None):
@@ -154,4 +179,5 @@ async def publish(bot, task, route, channel, batches, mark, delivery, *, progres
             mark(dict.fromkeys(ids, UNKNOWN))
             pairs = await clone(bot, task, channel, ids, **options)
         mark(pairs)
+        task.manual_meta.pop('tdl_attempt', None)
         confirmed += len(pairs)
