@@ -2968,7 +2968,7 @@ class TelegramBot:
 
     def _log_admission_failures(self):
         text = (f'⚠️ {self._admission_failure_count} 个监听任务未能持久化（最近 20 项）：\n'
-                + '\n'.join(self._admission_failures) + '\n请检查数据卷后核对源帖；未自动补发。')
+                + '\n'.join(self._admission_failures) + '\n请检查数据卷，并在恢复后核对源帖。')
         self._admission_failures.clear()
         self._admission_failure_count = 0
         logger.error('%s', text)
@@ -3049,12 +3049,26 @@ class TelegramBot:
 
         @client.on(EventKind.RECOVERED_POST)
         async def monitor_recovered_post(event):
-            if selected():
-                return await self.enqueue_monitor_post(
-                    event, event.messages,
-                    album_member=event.message.grouped_id is not None and len(event.messages) == 1,
-                )
-            return False
+            if not selected():
+                return False
+            grouped_id = event.message.grouped_id
+            album_member = grouped_id is not None and len(event.messages) == 1
+            if grouped_id is not None and event.history_top:
+                # A history page can end in the middle of an album. Check its actual
+                # members against the snapshot boundary before admitting a full group.
+                mids = [message.id for message in event.messages]
+                peer = await event.get_input_chat()
+                if peer is None:
+                    raise ValueError('无法读取补扫相册的源频道')
+                try:
+                    members = await asyncio.wait_for(read_members(client, peer, mids, grouped_id), 15)
+                except ValueError:
+                    album_member = True
+                else:
+                    album_member = members[-1].id > event.history_top
+                    if not album_member:
+                        event.messages = members
+            return await self.enqueue_monitor_post(event, event.messages, album_member=album_member)
 
         @client.on(EventKind.EDITED_MESSAGE)
         async def monitor_edit(event):
