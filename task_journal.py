@@ -38,7 +38,10 @@ class TaskJournal:
                 db.execute('CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state)')
                 db.execute(f"CREATE INDEX IF NOT EXISTS early_by_post ON jobs({HELD_EDIT_KEY}) WHERE state='early'")
                 db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
-                           'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
+                           'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
+                           'PRIMARY KEY(listener,channel))')
+                if 'post_id' not in {row[1] for row in db.execute('PRAGMA table_info(channel_update_pts)')}:
+                    db.execute('ALTER TABLE channel_update_pts ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0')
                 db.execute('CREATE TABLE IF NOT EXISTS channel_stop_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
@@ -109,7 +112,7 @@ class TaskJournal:
 
     def channel_cursors(self, listener):
         return self.open().execute(
-            'SELECT current.channel,current.pts,coalesce(stopped.pts,0) FROM channel_update_pts AS current '
+            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id FROM channel_update_pts AS current '
             'LEFT JOIN channel_stop_pts AS stopped USING(listener,channel) WHERE current.listener=? '
             'ORDER BY current.channel', (listener,)
         ).fetchall()
@@ -119,10 +122,16 @@ class TaskJournal:
                                   (listener, channel)).fetchone()
         return row[0] if row else 0
 
-    def save_channel_pts(self, listener, channel, pts):
+    def channel_post_id(self, listener, channel):
+        row = self.open().execute('SELECT post_id FROM channel_update_pts WHERE listener=? AND channel=?',
+                                  (listener, channel)).fetchone()
+        return row[0] if row else 0
+
+    def save_channel_pts(self, listener, channel, pts, post_id=0):
         with self.open() as db:
-            db.execute('INSERT INTO channel_update_pts(listener,channel,pts) VALUES(?,?,?) ON CONFLICT(listener,channel) '
-                       'DO UPDATE SET pts=max(pts,excluded.pts)', (listener, channel, pts))
+            db.execute('INSERT INTO channel_update_pts(listener,channel,pts,post_id) VALUES(?,?,?,?) '
+                       'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, post_id=max(post_id,excluded.post_id) '
+                       'WHERE excluded.pts >= pts', (listener, channel, pts, post_id))
 
     def is_active_panel(self, bot, owner, mid):
         return self.open().execute('SELECT 1 FROM admin_panels WHERE bot=? AND owner=? AND mid=? AND active=1',
@@ -269,7 +278,8 @@ class TaskJournal:
     def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=(), channel_cursors=()):
         with self.open() as db:
             db.executemany('INSERT INTO channel_update_pts(listener,channel,pts) VALUES(?,?,?) '
-                           'ON CONFLICT(listener,channel) DO UPDATE SET pts=max(pts,excluded.pts)', channel_cursors)
+                           'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, post_id=0 '
+                           'WHERE excluded.pts > pts', channel_cursors)
             # Include saved cursors that have not been loaded into memory after reconnect.
             db.execute('INSERT INTO channel_stop_pts SELECT listener,channel,pts FROM channel_update_pts WHERE 1 '
                        'ON CONFLICT(listener,channel) DO UPDATE SET pts=max(pts,excluded.pts)')
