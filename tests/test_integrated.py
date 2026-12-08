@@ -678,6 +678,35 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         handler.server.console.dispatch.assert_called_once_with('clear-mappings', {'confirmed': True})
         handler.reply.assert_called_with(200, result)
 
+    async def test_timed_out_web_mapping_clear_cannot_run_after_database_unlocks(self):
+        from console_http import Console
+
+        bot = self.bot
+        bot.task_queue.running = True
+        console = Console(bot, app, bot.console_data)
+        mappings = bot.monitor_message_map()
+        mappings.remember(SOURCE, TARGET, {1: 101})
+        entered, finished = asyncio.Event(), asyncio.Event()
+        clear = bot.clear_monitor_mappings
+
+        async def observe(**options):
+            entered.set()
+            try:
+                return await clear(**options)
+            finally:
+                finished.set()
+
+        with (patch('console_http.DISPATCH_TIMEOUT', 0.75),
+              patch.object(bot, 'clear_monitor_mappings', side_effect=observe)):
+            async with bot._monitor_db_lock:
+                request = asyncio.create_task(asyncio.to_thread(console.dispatch, 'clear-mappings', {'confirmed': True}))
+                await asyncio.wait_for(entered.wait(), 2)
+                with self.assertRaises(TimeoutError):
+                    await request
+                mappings.remember(SOURCE, TARGET, {2: 102})
+            await asyncio.wait_for(finished.wait(), 2)
+        self.assertEqual((mappings.get(SOURCE, 1, TARGET), mappings.get(SOURCE, 2, TARGET)), (101, 102))
+
     async def test_web_held_edit_clear_rejects_stale_id_and_preserves_mapping(self):
         from console_http import Console
 
@@ -765,7 +794,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertNotIn(TARGET, bot.channel_names)
         cfg = json.loads((bot.console_data / "channels.json").read_text("utf-8"))
         self.assertEqual(
-            cfg,
+            {key: cfg[key] for key in ('target', 'sources', 'names')},
             {"target": SOURCE, "sources": [SOURCE], "names": {str(SOURCE): "同名频道"}},
         )
 

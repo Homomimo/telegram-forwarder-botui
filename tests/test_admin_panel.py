@@ -20,7 +20,7 @@ import versions
 from telegram_client import EventKind, reply_markup
 from bot_fixture import app, FakeClient, SOURCE, TARGET
 from web_sessions import WebSessions
-from file_staging import FileStaging
+from file_staging import FileStaging, staged_name
 from test_monitor_tdl_fallback import photo
 
 UID = 61
@@ -1111,6 +1111,37 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         for path in (working, destination):
             self.assertIn(str(path), logs.output[0])
             self.assertEqual((path / 'keep').read_text('utf-8'), path.name)
+
+    async def test_only_checkpointed_destination_is_recovered_after_download_rename(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        item = dict(mid=7, group=None, name='clip.mp4', mime='video/mp4', expected=4)
+        plan = dict(link=link, channel=SOURCE, title='素材', items=[item])
+        name = staged_name('素材', item['name'], 7)
+        with patch.object(self.bot.tdl, 'download_media', new_callable=AsyncMock) as transfer:
+            job = staging.enqueue_download(UID, link, plan=plan)
+            destination = root / f'relay-job-{job}'
+            destination.mkdir()
+            existing = destination / name
+            existing.write_bytes(b'host file')
+            with self.assertRaisesRegex(ValueError, '目录与任务记录不匹配'):
+                await staging.download(job, plan)
+            self.assertEqual(existing.read_bytes(), b'host file')
+            self.assertFalse((root / f'.relay-job-{job}.work').exists())
+
+            job = staging.enqueue_download(UID, link, plan=plan)
+            destination = root / f'relay-job-{job}'
+            destination.mkdir()
+            (destination / name).write_bytes(b'data')
+            record = dict(id=f'{job}-7', name=name, storage_name=name, mime='video/mp4', size=4, link=link)
+            with closing(staging.connect()) as db, db:
+                db.execute('INSERT INTO download_parts VALUES(?,?,?)', (job, 7, json.dumps(record)))
+            await staging.download(job, plan)
+            self.assertEqual(staging.job(UID, job).state, 'done')
+            self.assertEqual(staging.get(record['id']), record)
+            self.assertEqual((destination / name).read_bytes(), b'data')
+            transfer.assert_not_awaited()
 
     async def test_discard_failed_download_cleans_checkpoints_after_bot_and_web_confirmation(self):
         from console_http import Console

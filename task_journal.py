@@ -172,6 +172,16 @@ class TaskJournal:
             return [(jid, state, json.loads(payload)) for jid, state, payload in db.execute(
                 "SELECT id,state,payload FROM jobs ORDER BY id")]
 
+    def album_observations(self, source, target, group):
+        return {mid for mid, in self.open().execute(
+            "SELECT member.value FROM jobs, json_each(payload,'$.message_ids') AS member "
+            "WHERE state IN ('pending','wait_album','wait_peer','wait_store') "
+            "AND member.type='integer' "
+            "AND json_extract(payload,'$.mode')='monitor_copy' AND json_extract(payload,'$.source_chat_id')=? "
+            "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=?",
+            (source, target, group),
+        )}
+
     def manual_receipt_waiters(self):
         return [(jid, json.loads(payload)) for jid, payload in self.open().execute(
             "SELECT id,payload FROM jobs WHERE state='review' "

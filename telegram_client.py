@@ -253,6 +253,8 @@ class RelayClient:
         self._albums: dict[tuple[int, int], _PendingAlbum] = {}
         self._album_tasks: set[asyncio.Task] = set()
         self._watch_channel = None
+        self._watch_sources = None
+        self._watch_peer = None
         self._update_journal = None
         self._listener_role = ''
         self._channel_updates = {}
@@ -260,8 +262,9 @@ class RelayClient:
         self._difference_requests = asyncio.Semaphore(3)
         self._closing = False
 
-    def watch_channels(self, predicate, journal, role):
+    def watch_channels(self, predicate, journal, role, *, sources, resolve_peer):
         self._watch_channel, self._update_journal, self._listener_role = predicate, journal, role
+        self._watch_sources, self._watch_peer = sources, resolve_peer
 
     def _watches_channel(self, channel):
         return not self._closing and self._watch_channel is not None and self._watch_channel(channel)
@@ -279,12 +282,16 @@ class RelayClient:
             self._cursor_restore = asyncio.create_task(self._retry_channel_cursors(listener))
 
     def _resume_channel_updates(self, listener):
-        for channel, pts, stopped_through, post_id in self._update_journal.channel_cursors(listener):
-            if self._watches_channel(channel):
-                state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(
-                    pts, post_id=post_id, stopped_through=stopped_through,
-                ))
-                self._start_channel_recovery(listener, channel, state)
+        saved = {channel: (pts, stopped, post_id) for channel, pts, stopped, post_id
+                 in self._update_journal.channel_cursors(listener)}
+        for channel in sorted(self._watch_sources()):
+            if not self._watches_channel(channel):
+                continue
+            pts, stopped, post_id = saved.get(channel, (None, 0, 0))
+            state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(
+                pts, post_id=post_id, stopped_through=stopped, cursor_loaded=pts is not None,
+            ))
+            self._start_channel_recovery(listener, channel, state)
 
     async def _retry_channel_cursors(self, listener):
         delay = 1
@@ -365,7 +372,7 @@ class RelayClient:
         pts = update.pts
         if pts:
             state.through = max(state.through, pts)
-            if not state.cursor_loaded:
+            if (not state.cursor_loaded or state.pts is None) and not isinstance(update, types.UpdateChannelTooLong):
                 baseline = pts - getattr(update, 'pts_count', 0)
                 state.initial_pts = baseline if state.initial_pts is None else min(baseline, state.initial_pts)
 
@@ -384,20 +391,26 @@ class RelayClient:
                     return
             if pts and pts <= state.stopped_through:
                 return
+            initializing = state.pts is None and state.recovery is not None and not state.recovery.done()
             if isinstance(update, types.UpdateChannelTooLong):
                 if state.pts is None:
+                    if initializing:
+                        return  # The existing request is already obtaining a trusted baseline.
                     if not pts:
                         logger.warning('频道差异通知缺少初始游标：监听=%s 来源=%s', self._listener_role, channel)
                         return
                     state.pts = pts  # Telegram supplies the initial cursor when none is known.
             elif pts is not None:
                 count = getattr(update, 'pts_count', 0)
-                if state.pts is None:
+                first = state.pts is None and not initializing
+                if first:
                     state.pts = pts - count
-                if pts in state.ahead or state.pts + count > pts:
+                if pts in state.ahead or (state.pts is not None and state.pts + count > pts):
                     return
-                contiguous = state.pts + count == pts
+                contiguous = state.pts is not None and state.pts + count == pts
                 try:
+                    if first:
+                        self._save_channel_pts(listener, channel, state, state.pts)
                     applied = await self._handle_update(self._client, update, {}, chats)
                     if applied is not False:
                         if pts <= state.stopped_through:
@@ -408,7 +421,7 @@ class RelayClient:
                         if contiguous:
                             self._save_channel_pts(listener, channel, state, pts, post_id)
                             return
-                        # Keep live delivery moving while the earlier gap is repaired.
+                        # Keep live delivery moving without advancing a gap or an unfinished baseline.
                         if len(state.ahead) < 512:
                             state.ahead.add(pts)
                             if post_id:
@@ -419,7 +432,8 @@ class RelayClient:
                 return
             self._start_channel_recovery(listener, channel, state)
 
-    async def _admit_recovered_posts(self, channel, state, messages, chats, pts, stop_cursor, *, history_top=0):
+    async def _admit_recovered_posts(self, peer, state, messages, chats, pts, stop_cursor, *, history_top=0):
+        channel = peer.channel_id
         groups = {}
         peer_id = types.PeerChannel(channel_id=channel)
         for message in messages:
@@ -431,11 +445,13 @@ class RelayClient:
         for group in sorted(groups.values(), key=min):
             if stop_cursor != state.stopped_through or not self._watches_channel(channel):
                 break
-            if not handler or all(mid in state.ahead_posts for mid in group):
+            grouped = any(message.grouped_id is not None for message in group.values())
+            if not handler or ((history_top or not grouped) and all(mid in state.ahead_posts for mid in group)):
                 continue
             event = MessageEvent(self, [group[mid] for mid in sorted(group)], chats)
             event.recovered = True
             event.history_top = history_top
+            event.source_peer = peer
             if await handler(event) is False:
                 raise OSError('补拉的新帖未持久化')
             if stop_cursor != state.stopped_through:
@@ -457,7 +473,7 @@ class RelayClient:
                     if stop_cursor != state.stopped_through or not self._watches_channel(channel):
                         return False
                     await self._admit_recovered_posts(
-                        channel, state, [message.raw for message in messages if message is not None], {}, pts, stop_cursor,
+                        peer, state, [message.raw for message in messages if message is not None], {}, pts, stop_cursor,
                         history_top=top,
                     )
         return True
@@ -473,13 +489,28 @@ class RelayClient:
                 async with self._difference_requests:
                     if not self._watches_channel(channel):
                         return
-                    cursor = state.pts
                     peer_id = types.PeerChannel(channel_id=channel)
-                    peer = await asyncio.wait_for(self.get_input_entity(peer_id), 15)
+                    peer = await asyncio.wait_for(self._watch_peer(channel), 15)
                     if not isinstance(peer, types.InputPeerChannel) or peer.channel_id != channel:
                         raise ValueError('频道实体不匹配')
+                    input_channel = types.InputChannel(channel_id=channel, access_hash=peer.access_hash)
+                    if state.pts is None:
+                        full = await asyncio.wait_for(self(functions.channels.GetFullChannel(channel=input_channel)), 15)
+                        async with state.lock:
+                            if not self._watches_channel(channel):
+                                return
+                            if state.pts is None:
+                                info = getattr(full, 'full_chat', None)
+                                pts = getattr(info, 'pts', None)
+                                if getattr(info, 'id', None) != channel or type(pts) is not int or not 0 <= pts < 2**31:
+                                    raise ValueError('频道初始游标无效')
+                                if state.initial_pts is not None:
+                                    pts = min(pts, state.initial_pts)
+                                self._save_channel_pts(listener, channel, state, pts)
+                                state.initial_pts = None
+                    cursor = state.pts
                     result = await asyncio.wait_for(self(functions.updates.GetChannelDifference(
-                        channel=types.InputChannel(channel_id=channel, access_hash=peer.access_hash),
+                        channel=input_channel,
                         filter=types.ChannelMessagesFilterEmpty(), pts=cursor, limit=_DIFFERENCE_LIMIT,
                     )), 15)
                 top = 0
@@ -518,7 +549,7 @@ class RelayClient:
                     before = state.pts
                     chats = {chat.id: chat for chat in getattr(result, 'chats', ())}
                     group_count, dispatched = await self._admit_recovered_posts(
-                        channel, state, new_posts, chats, next_pts, stop_cursor,
+                        peer, state, new_posts, chats, next_pts, stop_cursor,
                     )
                     candidates = {msg.id: msg for msg in messages
                                   if isinstance(msg, types.Message) and msg.edit_date and msg.peer_id == peer_id

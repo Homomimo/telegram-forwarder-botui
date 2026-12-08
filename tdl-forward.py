@@ -1885,9 +1885,11 @@ class ForwardLog:
     def get_recent(self, count: int = 10) -> list[dict]:
         return self.get_all()[-count:] if count > 0 else []
 
-    def clear(self) -> bool:
+    def clear(self, *, deadline=None) -> bool:
         with self._disk_lock:
             with self._state_lock:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError
                 boundary = self._version
                 old_count = len(self.logs)
             if not self._save([]):
@@ -2534,6 +2536,7 @@ class TelegramBot:
         self.channel_pairs: dict[int, tuple[int, bool, int]] = {}  # source -> (target, enabled, since)
         self.strict_pairs = False
         self.legacy_resumed_at = 0
+        self.legacy_source_since: dict[int, int] = {}
         self.pairing_revision = 0
         self._monitor_route_revisions: dict[int, int] = {}
         self.channel_names: dict[int, str] = {}  # Bare ID, shared across roles.
@@ -2727,9 +2730,13 @@ class TelegramBot:
         records = saved.get('pairs', [])
         strict = saved.get('strict_pairs', False)
         resumed_at = saved.get('legacy_resumed_at', 0)
+        legacy_since = saved.get('legacy_source_since', {})
         if (not isinstance(records, list) or type(strict) is not bool
-                or type(resumed_at) is not int or resumed_at < 0):
+                or type(resumed_at) is not int or resumed_at < 0 or not isinstance(legacy_since, dict)):
             raise ValueError('频道配对配置无效，未覆盖原配置。')
+        if any(not numeric_channel(str(source)) or type(since) is not int or since < 0
+               for source, since in legacy_since.items()):
+            raise ValueError('旧版监听源生效时间无效，未覆盖原配置。')
         pairs = {}
         for row in records:
             if not isinstance(row, dict):
@@ -2742,6 +2749,7 @@ class TelegramBot:
         self.validate_channel_pairs(pairs, self.monitor_target_channel_id() if strict else None)
         self.channel_pairs, self.strict_pairs = pairs, strict
         self.legacy_resumed_at = resumed_at
+        self.legacy_source_since = {numeric_channel(str(source)): since for source, since in legacy_since.items()}
 
     def pairing_state(self):
         legacy = {self.normalize_source_chat_id(cid) for cid in self.monitor_chat_ids}
@@ -2800,10 +2808,16 @@ class TelegramBot:
         sources = self.monitor_chat_ids if sources is None else sources
         pairs = self.channel_pairs if pairs is None else pairs
         strict = self.strict_pairs if strict_pairs is None else strict_pairs
-        resumed_at = int(time.time()) if self.strict_pairs and not strict else self.legacy_resumed_at
+        now = int(time.time())
+        resumed_at = now if self.strict_pairs and not strict else self.legacy_resumed_at
         default = self.normalize_source_chat_id(target) if target is not None else None
         self.validate_channel_pairs(pairs, default if strict else None)
-        active = {self.normalize_source_chat_id(cid) for cid in sources}
+        legacy_sources = {self.normalize_source_chat_id(cid) for cid in sources}
+        previous_sources = {self.normalize_source_chat_id(cid) for cid in self.monitor_chat_ids}
+        default_changed = default != self.monitor_target_channel_id()
+        legacy_since = {source: now if default_changed or source not in previous_sources
+                        else self.legacy_source_since.get(source, 0) for source in legacy_sources}
+        active = legacy_sources.copy()
         active.update(pairs)
         active.update(dst for dst, _, _ in pairs.values())
         if target is not None:
@@ -2826,12 +2840,16 @@ class TelegramBot:
                                                         for src, (dst, on, since) in sorted(pairs.items())])
             if resumed_at:
                 saved['legacy_resumed_at'] = resumed_at
+            if any(legacy_since.values()):
+                saved['legacy_source_since'] = legacy_since
             accounts.private_write(self.console_data / 'channels.json', saved)
+        newly_watched = set()
         if (target, sources, pairs, strict) != (self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs):
             self.pairing_revision += 1
             previous_routes = self._configured_monitor_routes(
                 self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs)
             routes = self._configured_monitor_routes(target, sources, pairs, strict)
+            newly_watched = routes.keys() - previous_routes.keys()
             self._monitor_route_revisions = {
                 source: (self._monitor_route_revisions.get(source, 0)
                          if previous_routes.get(source) == route else self.pairing_revision)
@@ -2840,6 +2858,11 @@ class TelegramBot:
         self.target_chat_id, self.monitor_chat_ids, self.channel_names = target, sources, labels
         self.channel_pairs, self.strict_pairs = pairs, strict
         self.legacy_resumed_at = resumed_at
+        self.legacy_source_since = legacy_since
+        if newly_watched:
+            self.client.resume_channel_updates()
+            if self.is_user_monitor_active():
+                self.user_client.resume_channel_updates()
 
     def format_monitor_chat_ids(self) -> str:
         if self.strict_pairs:
@@ -2998,7 +3021,8 @@ class TelegramBot:
         epoch = self.task_queue.admission_epoch
         route_revision = self._monitor_route_revisions.get(source_id, 0)
         copy_allowed = not edited
-        since = self.channel_pairs[source_id][2] if self.strict_pairs else self.legacy_resumed_at
+        since = (self.channel_pairs[source_id][2] if self.strict_pairs
+                 else max(self.legacy_resumed_at, self.legacy_source_since.get(source_id, 0)))
         if since:
             for mid, item in list(members.items()):
                 date = getattr(item, 'date', None)
@@ -3040,7 +3064,10 @@ class TelegramBot:
 
         role = 'bot' if fallback else 'user'
         client.watch_channels(lambda channel: not self._stopping and selected() and self.has_monitor_chat_id(channel),
-                              self.task_queue.journal, role)
+                              self.task_queue.journal, role,
+                              sources=lambda: self._configured_monitor_routes(
+                                  self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs),
+                              resolve_peer=lambda channel: self.get_monitor_channel_peer(client, channel))
 
         @client.on(EventKind.ALBUM)
         async def monitor_album(event):
@@ -3051,23 +3078,31 @@ class TelegramBot:
         async def monitor_recovered_post(event):
             if not selected():
                 return False
+            source = event.message.peer_id.channel_id
+            target = self.automatic_target(source)
+            epoch = self.task_queue.admission_epoch
+            revision = self._monitor_route_revisions.get(source, 0)
             grouped_id = event.message.grouped_id
             album_member = grouped_id is not None and len(event.messages) == 1
-            if grouped_id is not None and event.history_top:
-                # A history page can end in the middle of an album. Check its actual
-                # members against the snapshot boundary before admitting a full group.
-                mids = [message.id for message in event.messages]
-                peer = await event.get_input_chat()
-                if peer is None:
-                    raise ValueError('无法读取补扫相册的源频道')
-                try:
-                    members = await asyncio.wait_for(read_members(client, peer, mids, grouped_id), 15)
-                except ValueError:
-                    album_member = True
-                else:
-                    album_member = members[-1].id > event.history_top
-                    if not album_member:
-                        event.messages = members
+            if grouped_id is not None and target is not None and target != source:
+                observed = {message.id for message in event.messages}
+                if not event.history_top:
+                    # Earlier difference pages or live updates may already have persisted members.
+                    observed.update(self.task_queue.journal.album_observations(source, target, grouped_id))
+                if event.history_top or len(observed) > len(event.messages):
+                    try:
+                        members = await asyncio.wait_for(read_members(client, event.source_peer, sorted(observed), grouped_id), 15)
+                    except ValueError:
+                        album_member = True
+                    else:
+                        album_member = (members[-1].id > event.history_top if event.history_top
+                                        else {member.id for member in members} != observed)
+                        if not album_member:
+                            event.messages = members
+                if epoch != self.task_queue.admission_epoch or revision != self._monitor_route_revisions.get(source, 0):
+                    return True  # The stop or route change happened while verifying source membership.
+                if not selected():
+                    return False
             return await self.enqueue_monitor_post(event, event.messages, album_member=album_member)
 
         @client.on(EventKind.EDITED_MESSAGE)
@@ -4519,10 +4554,12 @@ class TelegramBot:
     def monitor_mapping_retention(self) -> int:
         return self.monitor_message_map().retention_days(MONITOR_MAP_RETENTION_DAYS)
 
-    async def set_monitor_mapping_retention(self, days, *, previous) -> None:
+    async def set_monitor_mapping_retention(self, days, *, previous, deadline=None) -> None:
         if type(days) is not int or not 0 <= days <= 36500:
             raise ValueError('请输入 0 到 36500 之间的整数。')
         async with self._monitor_db_lock:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError
             if self._stopping:
                 raise ValueError('Bot 正在停止，请稍后重试。')
             current = self.monitor_mapping_retention()
@@ -4531,8 +4568,10 @@ class TelegramBot:
             self.monitor_message_map().set_retention_days(days, reset_schedule=days != current)
             self._monitor_cleanup_wake.set()
 
-    async def clear_monitor_mappings(self) -> int:
+    async def clear_monitor_mappings(self, *, deadline=None) -> int:
         async with self._monitor_db_lock:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError
             if self._stopping:
                 raise ValueError('Bot 正在停止，请稍后重试。')
             if any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
