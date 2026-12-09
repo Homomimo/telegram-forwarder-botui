@@ -39,7 +39,7 @@ class FakeClient:
     def watch_channels(self, predicate, journal, role, *, sources, resolve_peer):
         pass
 
-    def resume_channel_updates(self):
+    def resume_channel_updates(self, *, since=None):
         pass
 
     def observed_channel_cursors(self):

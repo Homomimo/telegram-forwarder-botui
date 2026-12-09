@@ -1102,7 +1102,9 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = FileStaging(self.bot, root, root)
         job = staging.enqueue_download(UID, f'https://t.me/c/{SOURCE}/99', album=False)
-        working, destination = root / f'.relay-job-{job}.work', root / f'relay-job-{job}'
+        with closing(staging.connect()) as db:
+            working = staging._work_directory(db, job)
+        destination = root / f'relay-job-{job}'
         for path in (working, destination):
             path.mkdir()
             (path / 'keep').write_text(path.name, encoding='utf-8')
@@ -1128,7 +1130,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, '目录与任务记录不匹配'):
                 await staging.download(job, plan)
             self.assertEqual(existing.read_bytes(), b'host file')
-            self.assertFalse((root / f'.relay-job-{job}.work').exists())
+            with closing(staging.connect()) as db:
+                self.assertFalse(staging._work_directory(db, job).exists())
 
             job = staging.enqueue_download(UID, link, plan=plan)
             destination = root / f'relay-job-{job}'
@@ -1142,6 +1145,30 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(staging.get(record['id']), record)
             self.assertEqual((destination / name).read_bytes(), b'data')
             transfer.assert_not_awaited()
+
+    async def test_new_download_never_adopts_an_old_same_numbered_work_directory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        item = dict(mid=7, group=None, name='clip.mp4', mime='video/mp4', expected=3)
+        plan = dict(link=link, channel=SOURCE, title='素材', items=[item])
+        job = staging.enqueue_download(UID, link, plan=plan)
+        name = staged_name('素材', item['name'], 7)
+        reused_mount = root / f'.relay-job-{job}.work'
+        reused_mount.mkdir()
+        old_file = reused_mount / name
+        old_file.write_bytes(b'old bytes')
+
+        async def transfer(url, path, *, on_progress):
+            Path(path).write_bytes(b'new')
+
+        # A fresh worker uses the directory identity persisted with the new job.
+        reopened = FileStaging(self.bot, root, root)
+        with patch.object(self.bot.tdl, 'download_media', side_effect=transfer):
+            await reopened.download(job, plan)
+        self.assertEqual(old_file.read_bytes(), b'old bytes')
+        self.assertEqual((root / f'relay-job-{job}' / name).read_bytes(), b'new')
+        self.assertEqual(reopened.job(UID, job).state, 'done')
 
     async def test_discard_failed_download_cleans_checkpoints_after_bot_and_web_confirmation(self):
         from console_http import Console
@@ -1163,7 +1190,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 await staging.download(job, plan)
             with closing(staging.connect()) as db, db:
                 staging.finish(db, job, 'failed', '下载文件不完整')
-            working = root / f'.relay-job-{job}.work'
+            with closing(staging.connect()) as db:
+                working = staging._work_directory(db, job)
             self.assertEqual(sorted(path.stat().st_size for path in working.iterdir()), [2, 4])
             self.assertEqual(staging.job(UID, job).completed, 1)
             return job, working

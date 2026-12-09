@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -150,13 +151,15 @@ class FileStaging:
         db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, '
                    'kind TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL DEFAULT \'\', '
                    'ready REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, '
-                   'created_at REAL, finished_at REAL)')
+                   'created_at REAL, finished_at REAL, work_token TEXT)')
         db.execute('CREATE INDEX IF NOT EXISTS jobs_by_owner_kind_state ON jobs(owner,kind,state)')
         columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
         if 'created_at' not in columns:
             db.execute('ALTER TABLE jobs ADD COLUMN created_at REAL')
         if 'finished_at' not in columns:
             db.execute('ALTER TABLE jobs ADD COLUMN finished_at REAL')
+        if 'work_token' not in columns:
+            db.execute('ALTER TABLE jobs ADD COLUMN work_token TEXT')
         db.execute('CREATE TABLE IF NOT EXISTS download_parts(job INTEGER NOT NULL, mid INTEGER NOT NULL, '
                    'payload TEXT NOT NULL, PRIMARY KEY(job, mid))')
         db.execute('CREATE TABLE IF NOT EXISTS file_settings(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)')
@@ -202,8 +205,9 @@ class FileStaging:
     def enqueue_download(self, owner, link, *, album=True, plan=None):
         payload = plan if plan is not None else {'link': link, 'album': album}
         with closing(self.connect()) as db, db:
-            job = db.execute("INSERT INTO jobs(owner,kind,state,payload,created_at) VALUES(?,'download','pending',?,?)",
-                             (owner, json.dumps(payload), time.time())).lastrowid
+            job = db.execute("INSERT INTO jobs(owner,kind,state,payload,created_at,work_token) "
+                             "VALUES(?,'download','pending',?,?,?)",
+                             (owner, json.dumps(payload), time.time(), secrets.token_hex(16))).lastrowid
         self.wake.set()
         return job
 
@@ -289,13 +293,13 @@ class FileStaging:
 
     def control(self, owner, job, action):
         row = self.job(owner, job)
-        working = self.root / f'.relay-job-{job}.work'
         destination = self.root / f'relay-job-{job}'
         if action == 'discard':
             if row.state not in ('paused', 'failed') or job == self.active_job:
                 raise ValueError('只能放弃已暂停或失败的下载任务。')
             with closing(self.connect()) as db, db:
                 db.execute('BEGIN IMMEDIATE')
+                working = self._work_directory(db, job)
                 if db.execute('SELECT 1 FROM files WHERE job=?', (job,)).fetchone():
                     raise ValueError('这个任务已有暂存文件，请从暂存文件列表管理。')
                 if working.is_symlink() or destination.is_symlink():
@@ -330,6 +334,7 @@ class FileStaging:
             raise ValueError('任务当前不能恢复或重新下载。')
         with closing(self.connect()) as db, db:
             if action == 'restart':
+                working = self._work_directory(db, job)
                 if destination.exists() or destination.is_symlink():
                     if (working.exists() or working.is_symlink()
                             or not self._matches_checkpoints(destination, self._download_checkpoints(db, job))):
@@ -595,6 +600,18 @@ class FileStaging:
             items.append(dict(item, **media_info(post), expected=expected_size(post)))
         return items
 
+    def _work_directory(self, db, job):
+        row = db.execute('SELECT work_token FROM jobs WHERE id=?', (job,)).fetchone()
+        if row is None:
+            raise ValueError('下载任务已不存在。')
+        token, = row
+        if token is None:
+            # Existing jobs keep their original resume path after migration.
+            return self.root / f'.relay-job-{job}.work'
+        if not re.fullmatch(r'[a-f0-9]{32}', token):
+            raise ValueError('下载工作目录标识无效。')
+        return self.root / f'.relay-job-{job}-{token}.work'
+
     @staticmethod
     def _download_checkpoints(db, job):
         return {part: json.loads(record) for part, record in db.execute(
@@ -626,10 +643,11 @@ class FileStaging:
             )
 
         destination = self.root / f'relay-job-{job}'
-        working = self.root / f'.relay-job-{job}.work'
+        working, finished = await self._write_download(
+            lambda db: (self._work_directory(db, job), self._download_checkpoints(db, job))
+        )
         if working.is_symlink() or destination.is_symlink():
             raise OSError('下载目录不可用。')
-        finished = await self._write_download(lambda db: self._download_checkpoints(db, job))
         items = payload['items']
         # Older jobs use message IDs. Multi-link plans use a slot across channels.
         part_ids = list(range(1, len(items) + 1)) if payload.get('links') else [item['mid'] for item in items]

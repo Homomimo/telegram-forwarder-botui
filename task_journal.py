@@ -39,9 +39,12 @@ class TaskJournal:
                 db.execute(f"CREATE INDEX IF NOT EXISTS early_by_post ON jobs({HELD_EDIT_KEY}) WHERE state='early'")
                 db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
-                           'PRIMARY KEY(listener,channel))')
-                if 'post_id' not in {row[1] for row in db.execute('PRAGMA table_info(channel_update_pts)')}:
+                           'bootstrap_since INTEGER, PRIMARY KEY(listener,channel))')
+                cursor_columns = {row[1] for row in db.execute('PRAGMA table_info(channel_update_pts)')}
+                if 'post_id' not in cursor_columns:
                     db.execute('ALTER TABLE channel_update_pts ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0')
+                if 'bootstrap_since' not in cursor_columns:
+                    db.execute('ALTER TABLE channel_update_pts ADD COLUMN bootstrap_since INTEGER')
                 db.execute('CREATE TABLE IF NOT EXISTS channel_stop_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
@@ -106,32 +109,45 @@ class TaskJournal:
         return row[0] if row else 0
 
     def channel_pts(self, listener, channel):
-        row = self.open().execute('SELECT pts FROM channel_update_pts WHERE listener=? AND channel=?',
-                                  (listener, channel)).fetchone()
+        row = self.open().execute('SELECT CASE WHEN pts=0 AND bootstrap_since IS NOT NULL THEN NULL ELSE pts END '
+                                  'FROM channel_update_pts WHERE listener=? AND channel=?', (listener, channel)).fetchone()
         return row[0] if row else None
 
     def channel_cursors(self, listener):
         return self.open().execute(
-            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id FROM channel_update_pts AS current '
-            'LEFT JOIN channel_stop_pts AS stopped USING(listener,channel) WHERE current.listener=? '
+            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id,current.bootstrap_since '
+            'FROM channel_update_pts AS current '
+            'LEFT JOIN (SELECT channel,max(pts) AS pts FROM channel_stop_pts GROUP BY channel) AS stopped USING(channel) '
+            'WHERE current.listener=? '
             'ORDER BY current.channel', (listener,)
         ).fetchall()
 
-    def channel_stop_pts(self, listener, channel):
-        row = self.open().execute('SELECT pts FROM channel_stop_pts WHERE listener=? AND channel=?',
-                                  (listener, channel)).fetchone()
-        return row[0] if row else 0
+    def channel_stop_pts(self, _listener, channel):
+        return self.open().execute('SELECT coalesce(max(pts),0) FROM channel_stop_pts WHERE channel=?',
+                                   (channel,)).fetchone()[0]
 
     def channel_post_id(self, listener, channel):
         row = self.open().execute('SELECT post_id FROM channel_update_pts WHERE listener=? AND channel=?',
                                   (listener, channel)).fetchone()
         return row[0] if row else 0
 
-    def save_channel_pts(self, listener, channel, pts, post_id=0):
+    def begin_channel_bootstrap(self, listener, channel, since):
+        with self.open() as db:
+            db.execute('INSERT OR IGNORE INTO channel_update_pts(listener,channel,pts,bootstrap_since) VALUES(?,?,0,?)',
+                       (listener, channel, since))
+
+    def channel_bootstrap_since(self, listener, channel):
+        row = self.open().execute('SELECT bootstrap_since FROM channel_update_pts WHERE listener=? AND channel=?',
+                                  (listener, channel)).fetchone()
+        return row[0] if row else None
+
+    def save_channel_pts(self, listener, channel, pts, post_id=0, *, reset_post_id=False, finish_bootstrap=False):
         with self.open() as db:
             db.execute('INSERT INTO channel_update_pts(listener,channel,pts,post_id) VALUES(?,?,?,?) '
-                       'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, post_id=max(post_id,excluded.post_id) '
-                       'WHERE excluded.pts >= pts', (listener, channel, pts, post_id))
+                       'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, '
+                       'post_id=CASE WHEN ? THEN excluded.post_id ELSE max(post_id,excluded.post_id) END, '
+                       'bootstrap_since=CASE WHEN ? THEN NULL ELSE bootstrap_since END '
+                       'WHERE excluded.pts >= pts', (listener, channel, pts, post_id, reset_post_id, finish_bootstrap))
 
     def is_active_panel(self, bot, owner, mid):
         return self.open().execute('SELECT 1 FROM admin_panels WHERE bot=? AND owner=? AND mid=? AND active=1',
@@ -309,6 +325,13 @@ class TaskJournal:
             if stop_current:
                 db.execute("DELETE FROM jobs WHERE id=? AND state='pending'", (current_id,))
                 db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='sending'", (current_id,))
+            # Channel PTS belongs to the channel, even when only one account observed a post.
+            stops = dict(db.execute('SELECT channel,max(pts) FROM channel_stop_pts GROUP BY channel'))
+            db.executemany('UPDATE channel_update_pts SET pts=?,post_id=0 WHERE channel=? AND pts<?',
+                           [(pts, channel, pts) for channel, pts in stops.items()])
+            db.executemany('UPDATE channel_update_pts SET bootstrap_since=NULL WHERE channel=? AND pts<=?',
+                           [(channel, pts) for channel, pts in stops.items() if pts > 0])
+            return stops
 
     def reviewed_copy_ids(self, task):
         return {mid for (mid,) in self.open().execute(

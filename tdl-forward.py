@@ -750,14 +750,17 @@ class TaskQueue:
         clients = [self.bot.client]
         if self.bot.user_client is not None:
             clients.append(self.bot.user_client)
-        cursors = [(client, client.observed_channel_cursors()) for client in clients]
-        self.journal.cancel_waiters(self.current_task.job_id if self.current_task else None,
-                                    [t.job_id for t in self._retry_timers.values()], stop_current,
-                                    protected_ids=tuple(self._tdl_steps),
-                                    channel_cursors=[cursor for _, rows in cursors for cursor in rows if cursor[0] is not None])
+        cursors = [row for client in clients for row in client.observed_channel_cursors()]
+        stops = self.journal.cancel_waiters(
+            self.current_task.job_id if self.current_task else None,
+            [t.job_id for t in self._retry_timers.values()], stop_current, protected_ids=tuple(self._tdl_steps),
+            channel_cursors=[row for row in cursors if row[0] is not None],
+        )
+        for _, channel, pts in cursors:
+            stops[channel] = max(stops.get(channel, 0), pts)
         self.admission_epoch += 1
-        for client, rows in cursors:
-            client.cancel_channel_updates(rows)
+        for client in clients:
+            client.cancel_channel_updates(stops)
         held = self._held_edit_count()
         pending = self._take_pending()
         for task in self.active_tasks():
@@ -2115,10 +2118,34 @@ class MonitorMessageMap:
             'SELECT source_chat_id, source_message_id, target_chat_id FROM monitor_messages' + where, args)
         return self.db.execute('DELETE FROM monitor_messages' + where, args).rowcount
 
-    def clear_mappings(self) -> int:
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            return self._prune_mappings()
+    def clear_mappings(self, *, deadline=None) -> int:
+        if deadline is None:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                return self._prune_mappings()
+
+        original_timeout, = self.db.execute('PRAGMA busy_timeout').fetchone()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        wait = min(original_timeout, int(remaining * 1000))
+        self.db.execute(f'PRAGMA busy_timeout={wait}')
+        try:
+            with self.db:
+                # In rollback-journal mode a reader can otherwise block the commit.
+                self.db.execute('BEGIN EXCLUSIVE')
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                removed = self._prune_mappings()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                return removed
+        except sqlite3.OperationalError as exc:
+            if wait < original_timeout and sqlite_is_busy(exc):
+                raise TimeoutError from exc
+            raise
+        finally:
+            self.db.execute(f'PRAGMA busy_timeout={original_timeout}')
 
     def reserve(self, source_chat_id: int, target_chat_id: int, ids: list[int], *, whole_album=False) -> dict[int, int]:
         """RPC 前提交意图；已有映射或未确认的意图都不能重新发送。"""
@@ -2860,9 +2887,9 @@ class TelegramBot:
         self.legacy_resumed_at = resumed_at
         self.legacy_source_since = legacy_since
         if newly_watched:
-            self.client.resume_channel_updates()
+            self.client.resume_channel_updates(since=now)
             if self.is_user_monitor_active():
-                self.user_client.resume_channel_updates()
+                self.user_client.resume_channel_updates(since=now)
 
     def format_monitor_chat_ids(self) -> str:
         if self.strict_pairs:
@@ -3023,6 +3050,7 @@ class TelegramBot:
         copy_allowed = not edited
         since = (self.channel_pairs[source_id][2] if self.strict_pairs
                  else max(self.legacy_resumed_at, self.legacy_source_since.get(source_id, 0)))
+        since = max(since, getattr(event, 'bootstrap_since', None) or 0)
         if since:
             for mid, item in list(members.items()):
                 date = getattr(item, 'date', None)
@@ -3604,9 +3632,13 @@ class TelegramBot:
                     try:
                         client, source_peer, target_peer = await self.monitor_route(task)
                         if task.grouped_id is not None:
-                            snapshot = task.album_event_ids
-                            if not snapshot or not set(message_ids).issubset(snapshot):
-                                raise AlbumNotReady('等待包含全部已观察成员的相册事件')
+                            # Both live and recovered members are durable observations. Old waiters
+                            # can also have all the IDs without an explicit complete album event.
+                            observed = set(task.album_event_ids or ()).union(message_ids)
+                            observed.update(self.task_queue.journal.album_observations(source_id, target_id, task.grouped_id))
+                            if len(observed) < 2:
+                                raise AlbumNotReady('等待更多已观察的相册成员')
+                            snapshot = sorted(observed)
                             role = 'bot' if client is self.client else 'user'
                             ready_at = self._album_read_ready_at.get(role, 0)
                             if ready_at > time.time():
@@ -3619,7 +3651,8 @@ class TelegramBot:
                                 self._album_read_ready_at[role] = time.time() + max(1, exc.seconds)
                                 raise
                             if [p.id for p in posts] != snapshot:
-                                raise AlbumNotReady('相册事件与源频道回读结果不同')
+                                raise AlbumNotReady('已观察的相册成员与源频道回读结果不同')
+                            task.album_event_ids = snapshot
                             task.message_ids = message_ids = snapshot
                             task.link = f'https://t.me/c/{source_id}/{message_ids[0]}'
                     except AlbumNotReady as exc:
@@ -4576,7 +4609,7 @@ class TelegramBot:
                 raise ValueError('Bot 正在停止，请稍后重试。')
             if any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
                 raise ValueError('正在同步目标帖，请等本次同步结束后再清理。')
-            return self.monitor_message_map().clear_mappings()
+            return self.monitor_message_map().clear_mappings(deadline=deadline)
 
     @staticmethod
     def cleanup_monitor_db(path: str, retention_days: int) -> int:
