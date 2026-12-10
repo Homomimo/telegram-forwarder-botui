@@ -262,6 +262,7 @@ class RelayClient:
         self._listener_role = ''
         self._channel_updates = {}
         self._cursor_restore = None
+        self._startup_since = None
         self._difference_requests = asyncio.Semaphore(3)
         self._closing = False
 
@@ -278,12 +279,17 @@ class RelayClient:
         if self._cursor_restore is not None and not self._cursor_restore.done():
             return
         listener = f'{self._listener_role}:{self.account_id}'
-        since = int(datetime.now(timezone.utc).timestamp()) if since is None else since
+        if since is None:
+            since = self._startup_since
+        if since is None:
+            since = int(datetime.now(timezone.utc).timestamp())
         try:
             self._resume_channel_updates(listener, since)
         except (sqlite3.Error, OSError):
             logger.exception('恢复监听时无法读取频道游标，将重试：监听=%s', listener)
             self._cursor_restore = asyncio.create_task(self._retry_channel_cursors(listener, since))
+        else:
+            self._startup_since = None
 
     def _resume_channel_updates(self, listener, since):
         saved = {channel: (pts, stopped, post_id, bootstrap)
@@ -320,6 +326,7 @@ class RelayClient:
                 logger.warning('频道游标恢复待重试：监听=%s 异常=%s', listener, type(exc).__name__)
                 delay = min(delay * 2, 60)
             else:
+                self._startup_since = None
                 return
 
     def _start_channel_recovery(self, listener, channel, state):
@@ -374,6 +381,10 @@ class RelayClient:
         saved = self._update_journal.channel_pts(listener, channel)
         state.bootstrap_since = self._update_journal.channel_bootstrap_since(listener, channel)
         state.stopped_through = max(state.stopped_through, self._update_journal.channel_stop_pts(listener, channel))
+        if saved is None and state.bootstrap_since is None and not state.stopped_through and self._startup_since is not None:
+            # SDK startup can dispatch posts before the caller resumes channel recovery.
+            self._update_journal.begin_channel_bootstrap(listener, channel, self._startup_since)
+            state.bootstrap_since = self._startup_since
         state.pts = saved if saved is not None or state.bootstrap_since is not None else state.initial_pts
         skipped = state.stopped_through > (saved or 0)
         if state.stopped_through:
@@ -420,11 +431,14 @@ class RelayClient:
             if isinstance(update, types.UpdateNewChannelMessage) and isinstance(update.message, types.Message):
                 if update.message.post and state.bootstrap_since is not None and update.message.date <= state.bootstrap_since:
                     cutoff = state.bootstrap_since
-            initializing = state.pts is None and state.recovery is not None and not state.recovery.done()
+            initializing = state.pts is None and (state.bootstrap_since is not None or (
+                state.recovery is not None and not state.recovery.done()
+            ))
             if isinstance(update, types.UpdateChannelTooLong):
                 if state.pts is None:
                     if initializing:
-                        return  # The existing request is already obtaining a trusted baseline.
+                        self._start_channel_recovery(listener, channel, state)
+                        return False
                     if not pts:
                         logger.warning('频道差异通知缺少初始游标：监听=%s 来源=%s', self._listener_role, channel)
                         return
@@ -773,11 +787,13 @@ class RelayClient:
 
     async def start(self, *, bot_token):
         self._closing = False
+        self._startup_since = int(datetime.now(timezone.utc).timestamp())
         self._client.bot_token = bot_token
         await self._client.start()
 
     async def connect(self):
         self._closing = False
+        self._startup_since = int(datetime.now(timezone.utc).timestamp())
         if not await self._client.connect():
             self._client.me = None
             return False
@@ -789,6 +805,7 @@ class RelayClient:
 
     async def disconnect(self):
         self._closing = True
+        self._startup_since = None
         recoveries = [state.recovery for state in self._channel_updates.values() if state.recovery is not None]
         if self._cursor_restore is not None:
             recoveries.append(self._cursor_restore)

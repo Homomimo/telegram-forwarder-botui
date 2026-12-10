@@ -499,6 +499,88 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.journal.resolve_reviews(held.values()), 2)
         self.bot.client.forward.assert_not_awaited()
 
+    async def test_confirmed_boundary_copy_survives_a_difference_replay_after_restart(self):
+        raw, queue = app.types, self.bot.task_queue
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        post = self.message(7, 'published in the first listening second')
+
+        async def invoke(request, **_):
+            if isinstance(request, app.functions.channels.GetFullChannel):
+                return NS(full_chat=NS(id=SOURCE, pts=41))
+            return raw.updates.ChannelDifference(pts=41, new_messages=[post], other_updates=[],
+                                                 users=[], chats=[], final=True)
+
+        self.sdk.invoke = AsyncMock(side_effect=invoke)
+        failed_write = asyncio.Event()
+        save = self.journal.save_channel_pts
+
+        def fail_final(*args, **kwargs):
+            if kwargs.get('finish_bootstrap'):
+                failed_write.set()
+                raise sqlite3.OperationalError('interruption before saving the final cursor')
+            return save(*args, **kwargs)
+
+        with patch.object(self.journal, 'save_channel_pts', side_effect=fail_final):
+            self.transport.resume_channel_updates(since=40)
+            recovery = self.transport._channel_updates[self.listener, SOURCE].recovery
+            await asyncio.wait_for(failed_write.wait(), 2)
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
+        review = self.journal.boundary_review_for(SOURCE, TARGET, [7], None)
+        self.assertIsNotNone(review)
+        await queue.confirm_boundary_copy(review['job_id'], None)
+        await queue.stop()
+        queue._restore()
+        self.transport._channel_updates.clear()
+        self.transport.resume_channel_updates()
+        await asyncio.wait_for(self.transport._channel_updates[self.listener, SOURCE].recovery, 3)
+        self.assertIsNone(self.journal.boundary_review_for(SOURCE, TARGET, [7], None))
+        self.bot.user_monitor_running = False
+        self.assertEqual((await self.process()).job_id, review['job_id'])
+        self.bot.client.forward.assert_awaited_once()
+        self.assertEqual(self.bot.client.forward.await_args.args[0].id, [7])
+
+    async def test_first_raw_post_during_bot_login_keeps_the_earlier_gap_recoverable(self):
+        bot, raw = self.bot, app.types
+        bot.user_monitor_running = False
+        self.sdk.me = NS(id=201, is_bot=True)
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        missed = self.message(7, 'posted during login without a live update')
+        missed.date = 41
+        live = self.message(8, 'live update before SDK startup returns')
+        live.date = 42
+        requests = []
+
+        async def startup():
+            await self.feed(raw.UpdateNewChannelMessage(message=live, pts=41, pts_count=1))
+            self.assertIsNone(self.journal.channel_pts('bot:201', SOURCE))
+
+        async def invoke(request, **_):
+            if isinstance(request, app.functions.channels.GetFullChannel):
+                return NS(full_chat=NS(id=SOURCE, pts=41))
+            requests.append(request.pts)
+            return raw.updates.ChannelDifference(pts=41, new_messages=[missed, live], other_updates=[],
+                                                 users=[], chats=[], final=True)
+
+        original = bot.client
+        bot.client = self.transport
+        bot._register_bot_handlers()
+        self.sdk.invoke = AsyncMock(side_effect=invoke)
+        try:
+            with (patch.object(self.sdk, 'start', side_effect=startup),
+                  patch('telegram_client.datetime', wraps=datetime) as clock):
+                clock.now.return_value = datetime.fromtimestamp(40, timezone.utc)
+                await self.transport.start(bot_token='offline')
+            self.transport.resume_channel_updates()
+            recovery = self.transport._channel_updates['bot:201', SOURCE].recovery
+            if recovery:
+                await asyncio.wait_for(recovery, 3)
+        finally:
+            bot.client = original
+        self.assertEqual(requests, [1])
+        self.assertEqual(self.journal.channel_pts('bot:201', SOURCE), 41)
+        self.assertEqual(sorted(row['message_ids'] for _, _, row in self.journal.restore()), [[7], [8]])
+
     async def test_recovery_warms_cold_user_peer_from_its_own_dialogs(self):
         raw = app.types
         self.journal.save_channel_pts(self.listener, SOURCE, 40)

@@ -683,6 +683,10 @@ class TaskQueue:
         observed.update(self.journal.album_observations(task.source_chat_id, task.target_chat_id, task.grouped_id))
         return observed
 
+    def require_album_boundary_confirmation(self, task, ids):
+        if self.journal.boundary_review_for(task.source_chat_id, task.target_chat_id, ids, task.grouped_id):
+            raise AlbumNotReady('相册包含待核对的同秒帖子，等待确认后整组发送')
+
     def requeue_expanded_album(self, task, ids, client, mappings, reserved):
         role = 'bot' if client is self.bot.client else 'user'
         ready = replace(task, message_ids=ids, album_event_ids=ids, observer=role,
@@ -786,7 +790,7 @@ class TaskQueue:
         ready = replace(task, boundary_review=None, message_ids=ids,
                         album_event_ids=ids if task.grouped_id is not None else None,
                         link=f'https://t.me/c/{task.source_chat_id}/{ids[0]}')
-        self.journal.save(ready)
+        self.journal.confirm_boundary_copy(ready)
         self.queue.put_nowait(ready)
 
     def _schedule_retry(self, task, delay):
@@ -1021,6 +1025,8 @@ class TaskQueue:
         if mode == 'monitor_copy':
             review = self.journal.boundary_review_for(source_chat_id, target_chat_id, message_ids, grouped_id)
             if boundary_review or review:
+                if not review and self.journal.boundary_approved(source_chat_id, target_chat_id, message_ids):
+                    return self.queue.qsize()  # This update is a replay of already approved work.
                 if review:
                     held = ForwardTask(event=None, **review)
                     held.message_ids = sorted(set(held.message_ids).union(message_ids))
@@ -3481,6 +3487,8 @@ class TelegramBot:
                             raise ValueError('尚未在网页扫码授权 TDL，未发布')
                         async with self._monitor_db_lock:
                             self.task_queue.check_sync_write(target_id, forwarding=True)
+                            if task.grouped_id is not None:
+                                self.task_queue.require_album_boundary_confirmation(task, ids)
                             if task.grouped_id is not None and not self.task_queue.observed_album_ids(task).issubset(reserved):
                                 raise AlbumNotReady('准备发布期间收到新的相册成员')
                             self.monitor_message_map().start_tdl_upload(source_id, target_id, reserved)
@@ -3526,6 +3534,8 @@ class TelegramBot:
                     if self._stopping:
                         raise asyncio.CancelledError
                     self.task_queue.check_sync_write(target_id, forwarding=True)
+                    if task.grouped_id is not None:
+                        self.task_queue.require_album_boundary_confirmation(task, ids)
                     if task.grouped_id is not None and not self.task_queue.observed_album_ids(task).issubset(reserved):
                         raise AlbumNotReady('准备发布期间收到新的相册成员')
                     # Set before commit: an uncertain commit must not enable a duplicate send.
@@ -3647,6 +3657,11 @@ class TelegramBot:
             if (isinstance(exc, AlbumNotReady) and record and record['album'] and record['phase'] == 'ready'):
                 self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True)
                 return
+            if (record and record['phase'] == 'ready'
+                    and isinstance(exc, (TimeoutError, asyncio.TimeoutError, OSError, *SERVER_ERRORS))):
+                # The marker switches phase before publishing. A failure while still ready can be retried.
+                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=record['album'])
+                return
             if isinstance(exc, SyncWriteDeferred) and record and record['phase'] in ('ready', 'link_pending'):
                 fixed = exc.ready_at if exc.forwarding is None else 0
                 self.task_queue.defer_until(task, max(fixed, record.get('retry_at', 0)), forwarding=exc.forwarding)
@@ -3750,6 +3765,9 @@ class TelegramBot:
                             raise CopyOutcomeUnknown('原转发账号仍被限流，请核对队列。') from exc
                         self.task_queue.retry_later(task, max(1, exc.seconds))
                         return
+                    except (TimeoutError, asyncio.TimeoutError, OSError, *SERVER_ERRORS):
+                        self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True)
+                        return
                 whole_album = task.grouped_id is not None
                 if rejected is None:
                     active_copy = self.task_queue.active_copy(task)
@@ -3767,6 +3785,11 @@ class TelegramBot:
                         mappings = self.monitor_message_map()
                         state = mappings.batch_copy_state(source_id, target_id, message_ids, whole_album=whole_album)
                         if state != TaskStatus.PENDING:
+                            if (whole_album and state == TaskStatus.UNCONFIRMED
+                                    and self.task_queue.journal.boundary_approved(source_id, target_id, message_ids)
+                                    and self.task_queue.journal.scheduled_album_delivery(task)):
+                                # The existing delivery can now use all approved members.
+                                state = TaskStatus.COMPLETED
                             task.status = state
                             return
                     self.task_queue.check_sync_write(target_id, forwarding=True)
@@ -3848,6 +3871,7 @@ class TelegramBot:
                     task.send_started = False  # The previous request was explicitly rejected.
                     if whole_album:
                         try:
+                            self.task_queue.require_album_boundary_confirmation(task, request.id)
                             observed, posts = await self.task_queue.read_album_snapshot(
                                 task, client, request.from_peer, confirm_extra=True,
                             )
@@ -3859,10 +3883,15 @@ class TelegramBot:
                             return
                         async with self._monitor_db_lock:
                             self.task_queue.check_sync_write(target_id, forwarding=True)
+                            ids = [post.id for post in posts]
+                            try:
+                                self.task_queue.require_album_boundary_confirmation(task, ids)
+                            except AlbumNotReady:
+                                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True)
+                                return
                             if self.task_queue.observed_album_ids(task) != observed:
                                 self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_WAIT, forwarding=True)
                                 return
-                            ids = [post.id for post in posts]
                             if ids != list(request.id):
                                 mappings = self.monitor_message_map()
                                 previous = dict(zip(request.id, request.random_id))

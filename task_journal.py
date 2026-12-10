@@ -68,6 +68,9 @@ class TaskJournal:
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panel_replies(bot INTEGER, owner INTEGER, mid INTEGER, '
                            'PRIMARY KEY(bot,owner,mid))')
                 db.execute('CREATE TABLE IF NOT EXISTS review_holds(job INTEGER PRIMARY KEY)')
+                db.execute('CREATE TABLE IF NOT EXISTS boundary_approvals('
+                           'source INTEGER NOT NULL,target INTEGER NOT NULL,mid INTEGER NOT NULL,grouped_id INTEGER, '
+                           'PRIMARY KEY(source,target,mid)) WITHOUT ROWID')
                 db.execute('CREATE TABLE IF NOT EXISTS sync_pacing(target INTEGER PRIMARY KEY, '
                            'seconds INTEGER NOT NULL DEFAULT 0, last_write REAL NOT NULL DEFAULT 0, '
                            'server_until REAL NOT NULL DEFAULT 0, forward_until REAL NOT NULL DEFAULT 0, '
@@ -213,8 +216,9 @@ class TaskJournal:
             "WHERE state IN ('pending','wait_album','wait_peer','wait_store') "
             "AND member.type='integer' "
             "AND json_extract(payload,'$.mode')='monitor_copy' AND json_extract(payload,'$.source_chat_id')=? "
-            "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=?",
-            (source, target, group),
+            "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=? "
+            "UNION SELECT mid FROM boundary_approvals WHERE source=? AND target=? AND grouped_id=?",
+            (source, target, group, source, target, group),
         )}
 
     def boundary_review_for(self, source, target, ids, group):
@@ -226,6 +230,27 @@ class TaskJournal:
             (source, target, group, json.dumps(ids)),
         ).fetchone()
         return dict(json.loads(row[1]), job_id=row[0]) if row else None
+
+    def boundary_approved(self, source, target, ids):
+        count, = self.open().execute(
+            'SELECT count(*) FROM boundary_approvals WHERE source=? AND target=? '
+            'AND mid IN (SELECT value FROM json_each(?))', (source, target, json.dumps(ids)),
+        ).fetchone()
+        return count == len(ids)
+
+    def confirm_boundary_copy(self, task):
+        with self.open() as db:
+            self._save(db, task, 'pending')
+            db.executemany('INSERT OR IGNORE INTO boundary_approvals VALUES(?,?,?,?)',
+                           ((task.source_chat_id, task.target_chat_id, mid, task.grouped_id) for mid in task.message_ids))
+
+    def scheduled_album_delivery(self, task):
+        return self.open().execute(
+            "SELECT 1 FROM jobs WHERE id!=? AND state IN ('retry_rejected','wait_marker') "
+            "AND json_extract(payload,'$.mode')='monitor_copy' AND json_extract(payload,'$.source_chat_id')=? "
+            "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=? LIMIT 1",
+            (task.job_id, task.source_chat_id, task.target_chat_id, task.grouped_id),
+        ).fetchone() is not None
 
     def manual_receipt_waiters(self):
         return [(jid, json.loads(payload)) for jid, payload in self.open().execute(

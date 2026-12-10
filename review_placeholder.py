@@ -373,6 +373,7 @@ class ReviewPlaceholders:
                    for mid in record['members']):
                 raise ValueError('已有送达记录，请核对并绑定正式目标帖。')
             if record['album']:
+                self.bot.task_queue.require_album_boundary_confirmation(task, record['members'])
                 source = await self.bot.get_monitor_channel_peer(client, record['source'])
                 observed, posts = await self.bot.task_queue.read_album_snapshot(
                     task, client, source, expected=record['members'], confirm_extra=True, reader=source_posts,
@@ -429,6 +430,8 @@ class ReviewPlaceholders:
 
     async def repair_album(self, task, record, client, source, target, observed, posts):
         queue = self.bot.task_queue
+        ids = [post.id for post in posts]
+        queue.require_album_boundary_confirmation(task, ids)
         if queue.observed_album_ids(task).union(record['members']) != observed:
             raise AlbumNotReady('占位补齐回读期间相册成员已变化')
         # Do not start another album when any original member is already delivered.
@@ -454,6 +457,7 @@ class ReviewPlaceholders:
                 raise ValueError('原生转发被拒绝，请先在 WebUI 授权 TDL。') from None
             try:
                 async with queue.tdl_step(task):
+                    queue.require_album_boundary_confirmation(task, ids)
                     if not queue.observed_album_ids(task).issubset(reserved):
                         raise AlbumNotReady('占位补齐准备期间相册成员已变化')
                     with self.sync_write(task, forwarding=True):
