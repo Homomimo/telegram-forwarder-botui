@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import time
 import unittest
@@ -399,6 +400,116 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'https://t.me/c/{TARGET}/600', self.targets[581].raw_text)
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 13, TARGET), (601, True))
         self.assertEqual(queue.journal.restore(), [])
+
+    async def test_flood_album_marker_rechecks_members_admitted_during_source_read(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(photo(8, group=60), photo(9, group=60))
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'ready')
+        self.native_wait = None
+        self.reject_native = False
+        reading, release = asyncio.Event(), asyncio.Event()
+
+        async def read(peer, *, ids):
+            found = await self.read(peer, ids=ids)
+            if peer.channel_id == SOURCE and not isinstance(ids, int):
+                reading.set()
+                await release.wait()
+            return found
+
+        self.client.get_messages.side_effect = read
+        pending = asyncio.create_task(self.run_retry())
+        try:
+            await asyncio.wait_for(reading.wait(), 2)
+            late = self.event(10, album=60)
+            self.posts[10] = photo(10, group=60)
+            with patch.object(app, 'MONITOR_ALBUM_WAIT', 900):
+                await self.bot.enqueue_monitor_post(late, late.messages, album_member=True)
+        finally:
+            release.set()
+            retried = await asyncio.wait_for(pending, 3)
+        self.assertEqual(retried.status, app.TaskStatus.PENDING)
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'ready')
+
+        self.client.get_messages.side_effect = self.read
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        forwards = [call.args[0].id for call in self.client.forward.await_args_list
+                    if isinstance(call.args[0], app.functions.messages.ForwardMessages)]
+        self.assertEqual(forwards, [[8, 9], [8, 9, 10]])  # The first request was explicitly rejected.
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 10, TARGET), 602)
+
+    async def prepare_flood_album_marker(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(photo(8, group=60), photo(9, group=60))
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'ready')
+        self.native_wait = None
+        self.reject_native = False
+        return task
+
+    async def hold_late_album_member(self):
+        self.posts[10] = photo(10, group=60)
+        late = self.event(10, album=60)
+        late.bootstrap_since = 40
+        late.message.date = datetime.fromtimestamp(40, timezone.utc)
+        await self.enqueue(late)
+        review = self.service.journal.boundary_review_for(SOURCE, TARGET, [10], 60)
+        self.assertIsNotNone(review)
+        return review
+
+    async def test_flood_marker_does_not_publish_a_visible_unapproved_album_member(self):
+        marker = await self.prepare_flood_album_marker()
+        review = await self.hold_late_album_member()
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.PENDING)
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(self.service.get(marker.job_id)['phase'], 'ready')
+
+        queue = self.bot.task_queue
+        await queue.confirm_boundary_copy(review['job_id'], 3)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)  # The marker owns delivery.
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 10, TARGET), 602)
+        self.assertEqual(queue.journal.restore(), [])
+
+    async def test_flood_marker_does_not_send_old_subset_when_boundary_review_arrives_during_read(self):
+        marker = await self.prepare_flood_album_marker()
+        reading, release = asyncio.Event(), asyncio.Event()
+
+        async def read(peer, *, ids):
+            found = await self.read(peer, ids=ids)
+            if peer.channel_id == SOURCE and not isinstance(ids, int):
+                reading.set()
+                await release.wait()
+            return found
+
+        self.client.get_messages.side_effect = read
+        worker = asyncio.create_task(self.run_retry())
+        try:
+            await asyncio.wait_for(reading.wait(), 2)
+            await self.hold_late_album_member()
+        finally:
+            release.set()
+            resumed = await asyncio.wait_for(worker, 3)
+        self.assertEqual(resumed.status, app.TaskStatus.PENDING)
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(self.service.get(marker.job_id)['phase'], 'ready')
+
+    async def test_flood_marker_source_timeout_before_publication_remains_scheduled(self):
+        marker = await self.prepare_flood_album_marker()
+
+        async def read(peer, *, ids):
+            if peer.channel_id == SOURCE:
+                raise TimeoutError('temporary source timeout')
+            return await self.read(peer, ids=ids)
+
+        self.client.get_messages.side_effect = read
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.PENDING)
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(self.service.get(marker.job_id)['phase'], 'ready')
+        self.client.get_messages.side_effect = self.read
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.sent, ['marker', 'album'])
 
     async def test_original_partial_delivery_goes_to_review_without_trying_marker(self):
         self.reject_native = False

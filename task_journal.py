@@ -1,6 +1,7 @@
 """Persistent admissions for one bot process. Never store events, peers, or credentials."""
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 
@@ -12,7 +13,7 @@ HELD_EDIT_KEY = ("json_extract(payload,'$.source_chat_id'), json_extract(payload
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
-          'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding',
+          'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding', 'boundary_review',
           'last_edit_at', 'manual_review_album')
 
 
@@ -35,15 +36,31 @@ class TaskJournal:
             try:
                 db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, '
                            'state TEXT NOT NULL, payload TEXT NOT NULL)')
+                db.execute("CREATE INDEX IF NOT EXISTS boundary_review_by_route ON jobs("
+                           "json_extract(payload,'$.source_chat_id'),json_extract(payload,'$.target_chat_id')) "
+                           "WHERE state='review' AND json_extract(payload,'$.boundary_review') IS NOT NULL")
                 db.execute('CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state)')
                 db.execute(f"CREATE INDEX IF NOT EXISTS early_by_post ON jobs({HELD_EDIT_KEY}) WHERE state='early'")
                 db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
-                           'PRIMARY KEY(listener,channel))')
-                if 'post_id' not in {row[1] for row in db.execute('PRAGMA table_info(channel_update_pts)')}:
+                           'bootstrap_since INTEGER, PRIMARY KEY(listener,channel))')
+                cursor_columns = {row[1] for row in db.execute('PRAGMA table_info(channel_update_pts)')}
+                if 'post_id' not in cursor_columns:
                     db.execute('ALTER TABLE channel_update_pts ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0')
+                if 'bootstrap_since' not in cursor_columns:
+                    db.execute('ALTER TABLE channel_update_pts ADD COLUMN bootstrap_since INTEGER')
                 db.execute('CREATE TABLE IF NOT EXISTS channel_stop_pts(listener TEXT NOT NULL, '
-                           'channel INTEGER NOT NULL, pts INTEGER NOT NULL, PRIMARY KEY(listener,channel))')
+                           'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
+                           'stopped_at INTEGER, PRIMARY KEY(listener,channel))')
+                stop_columns = {row[1] for row in db.execute('PRAGMA table_info(channel_stop_pts)')}
+                if 'post_id' not in stop_columns:
+                    db.execute('ALTER TABLE channel_stop_pts ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0')
+                    db.execute('UPDATE channel_stop_pts SET post_id=coalesce((SELECT current.post_id '
+                               'FROM channel_update_pts AS current WHERE current.listener=channel_stop_pts.listener '
+                               'AND current.channel=channel_stop_pts.channel AND current.pts=channel_stop_pts.pts '
+                               'AND current.bootstrap_since IS NULL),0)')
+                if 'stopped_at' not in stop_columns:
+                    db.execute('ALTER TABLE channel_stop_pts ADD COLUMN stopped_at INTEGER')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
                            'PRIMARY KEY(job,source))')
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panels(bot INTEGER, owner INTEGER, mid INTEGER, '
@@ -51,6 +68,9 @@ class TaskJournal:
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panel_replies(bot INTEGER, owner INTEGER, mid INTEGER, '
                            'PRIMARY KEY(bot,owner,mid))')
                 db.execute('CREATE TABLE IF NOT EXISTS review_holds(job INTEGER PRIMARY KEY)')
+                db.execute('CREATE TABLE IF NOT EXISTS boundary_approvals('
+                           'source INTEGER NOT NULL,target INTEGER NOT NULL,mid INTEGER NOT NULL,grouped_id INTEGER, '
+                           'PRIMARY KEY(source,target,mid)) WITHOUT ROWID')
                 db.execute('CREATE TABLE IF NOT EXISTS sync_pacing(target INTEGER PRIMARY KEY, '
                            'seconds INTEGER NOT NULL DEFAULT 0, last_write REAL NOT NULL DEFAULT 0, '
                            'server_until REAL NOT NULL DEFAULT 0, forward_until REAL NOT NULL DEFAULT 0, '
@@ -106,32 +126,50 @@ class TaskJournal:
         return row[0] if row else 0
 
     def channel_pts(self, listener, channel):
-        row = self.open().execute('SELECT pts FROM channel_update_pts WHERE listener=? AND channel=?',
-                                  (listener, channel)).fetchone()
+        row = self.open().execute('SELECT CASE WHEN pts=0 AND bootstrap_since IS NOT NULL THEN NULL ELSE pts END '
+                                  'FROM channel_update_pts WHERE listener=? AND channel=?', (listener, channel)).fetchone()
         return row[0] if row else None
 
     def channel_cursors(self, listener):
         return self.open().execute(
-            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id FROM channel_update_pts AS current '
-            'LEFT JOIN channel_stop_pts AS stopped USING(listener,channel) WHERE current.listener=? '
+            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id,current.bootstrap_since '
+            'FROM channel_update_pts AS current '
+            'LEFT JOIN (SELECT channel,max(pts) AS pts FROM channel_stop_pts GROUP BY channel) AS stopped USING(channel) '
+            'WHERE current.listener=? '
             'ORDER BY current.channel', (listener,)
         ).fetchall()
 
-    def channel_stop_pts(self, listener, channel):
-        row = self.open().execute('SELECT pts FROM channel_stop_pts WHERE listener=? AND channel=?',
-                                  (listener, channel)).fetchone()
-        return row[0] if row else 0
+    def channel_stop_pts(self, _listener, channel):
+        return self.channel_stop_boundary(channel)[0]
+
+    def channel_stop_boundary(self, channel):
+        return self.open().execute('SELECT pts,post_id,stopped_at FROM channel_stop_pts WHERE channel=? '
+                                   'ORDER BY pts DESC,post_id DESC,stopped_at IS NULL,stopped_at LIMIT 1',
+                                   (channel,)).fetchone() or (0, 0, None)
 
     def channel_post_id(self, listener, channel):
         row = self.open().execute('SELECT post_id FROM channel_update_pts WHERE listener=? AND channel=?',
                                   (listener, channel)).fetchone()
         return row[0] if row else 0
 
-    def save_channel_pts(self, listener, channel, pts, post_id=0):
+    def begin_channel_bootstrap(self, listener, channel, since):
         with self.open() as db:
-            db.execute('INSERT INTO channel_update_pts(listener,channel,pts,post_id) VALUES(?,?,?,?) '
-                       'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, post_id=max(post_id,excluded.post_id) '
-                       'WHERE excluded.pts >= pts', (listener, channel, pts, post_id))
+            db.execute('INSERT OR IGNORE INTO channel_update_pts(listener,channel,pts,bootstrap_since) VALUES(?,?,0,?)',
+                       (listener, channel, since))
+
+    def channel_bootstrap_since(self, listener, channel):
+        row = self.open().execute('SELECT bootstrap_since FROM channel_update_pts WHERE listener=? AND channel=?',
+                                  (listener, channel)).fetchone()
+        return row[0] if row else None
+
+    def save_channel_pts(self, listener, channel, pts, post_id=0, *, reset_post_id=False, finish_bootstrap=False):
+        with self.open() as db:
+            db.execute('INSERT INTO channel_update_pts(listener,channel,pts,post_id) VALUES(:listener,:channel,:pts,:post) '
+                       'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, '
+                       'post_id=CASE WHEN :reset THEN excluded.post_id ELSE max(post_id,excluded.post_id) END, '
+                       'bootstrap_since=CASE WHEN :finish THEN NULL ELSE bootstrap_since END '
+                       'WHERE excluded.pts >= pts', dict(listener=listener, channel=channel, pts=pts, post=post_id,
+                                                         reset=reset_post_id, finish=finish_bootstrap))
 
     def is_active_panel(self, bot, owner, mid):
         return self.open().execute('SELECT 1 FROM admin_panels WHERE bot=? AND owner=? AND mid=? AND active=1',
@@ -171,6 +209,48 @@ class TaskJournal:
         with self.open() as db:
             return [(jid, state, json.loads(payload)) for jid, state, payload in db.execute(
                 "SELECT id,state,payload FROM jobs ORDER BY id")]
+
+    def album_observations(self, source, target, group):
+        return {mid for mid, in self.open().execute(
+            "SELECT member.value FROM jobs, json_each(payload,'$.message_ids') AS member "
+            "WHERE state IN ('pending','wait_album','wait_peer','wait_store') "
+            "AND member.type='integer' "
+            "AND json_extract(payload,'$.mode')='monitor_copy' AND json_extract(payload,'$.source_chat_id')=? "
+            "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=? "
+            "UNION SELECT mid FROM boundary_approvals WHERE source=? AND target=? AND grouped_id=?",
+            (source, target, group, source, target, group),
+        )}
+
+    def boundary_review_for(self, source, target, ids, group):
+        row = self.open().execute(
+            "SELECT id,payload FROM jobs WHERE state='review' AND json_extract(payload,'$.boundary_review') IS NOT NULL "
+            "AND json_extract(payload,'$.source_chat_id')=? AND json_extract(payload,'$.target_chat_id')=? "
+            "AND (json_extract(payload,'$.grouped_id')=? OR EXISTS (SELECT 1 FROM json_each(payload,'$.message_ids') "
+            "WHERE value IN (SELECT value FROM json_each(?)))) ORDER BY id LIMIT 1",
+            (source, target, group, json.dumps(ids)),
+        ).fetchone()
+        return dict(json.loads(row[1]), job_id=row[0]) if row else None
+
+    def boundary_approved(self, source, target, ids):
+        count, = self.open().execute(
+            'SELECT count(*) FROM boundary_approvals WHERE source=? AND target=? '
+            'AND mid IN (SELECT value FROM json_each(?))', (source, target, json.dumps(ids)),
+        ).fetchone()
+        return count == len(ids)
+
+    def confirm_boundary_copy(self, task):
+        with self.open() as db:
+            self._save(db, task, 'pending')
+            db.executemany('INSERT OR IGNORE INTO boundary_approvals VALUES(?,?,?,?)',
+                           ((task.source_chat_id, task.target_chat_id, mid, task.grouped_id) for mid in task.message_ids))
+
+    def scheduled_album_delivery(self, task):
+        return self.open().execute(
+            "SELECT 1 FROM jobs WHERE id!=? AND state IN ('retry_rejected','wait_marker') "
+            "AND json_extract(payload,'$.mode')='monitor_copy' AND json_extract(payload,'$.source_chat_id')=? "
+            "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=? LIMIT 1",
+            (task.job_id, task.source_chat_id, task.target_chat_id, task.grouped_id),
+        ).fetchone() is not None
 
     def manual_receipt_waiters(self):
         return [(jid, json.loads(payload)) for jid, payload in self.open().execute(
@@ -281,8 +361,13 @@ class TaskJournal:
                            'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, post_id=0 '
                            'WHERE excluded.pts > pts', channel_cursors)
             # Include saved cursors that have not been loaded into memory after reconnect.
-            db.execute('INSERT INTO channel_stop_pts SELECT listener,channel,pts FROM channel_update_pts WHERE 1 '
-                       'ON CONFLICT(listener,channel) DO UPDATE SET pts=max(pts,excluded.pts)')
+            db.execute('INSERT INTO channel_stop_pts(listener,channel,pts,post_id,stopped_at) '
+                       'SELECT listener,channel,pts,CASE WHEN bootstrap_since IS NULL THEN post_id ELSE 0 END,? '
+                       'FROM channel_update_pts WHERE pts>0 '
+                       'ON CONFLICT(listener,channel) DO UPDATE SET '
+                       'post_id=CASE WHEN excluded.pts>pts THEN excluded.post_id ELSE max(post_id,excluded.post_id) END, '
+                       'stopped_at=CASE WHEN excluded.pts>pts THEN excluded.stopped_at ELSE stopped_at END,pts=excluded.pts '
+                       'WHERE excluded.pts>=pts', (int(time.time()),))
             inactive = ' AND id IS NOT ? AND id NOT IN (SELECT value FROM json_each(?))'
             protected = (current_id, json.dumps(protected_ids))
             # Cancel the future verification, not the evidence of an earlier in-flight edit.
@@ -299,6 +384,13 @@ class TaskJournal:
             if stop_current:
                 db.execute("DELETE FROM jobs WHERE id=? AND state='pending'", (current_id,))
                 db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='sending'", (current_id,))
+            # Channel PTS belongs to the channel, even when only one account observed a post.
+            stops = dict(db.execute('SELECT channel,max(pts) FROM channel_stop_pts GROUP BY channel'))
+            db.executemany('UPDATE channel_update_pts SET pts=?,post_id=0 WHERE channel=? AND pts<?',
+                           [(pts, channel, pts) for channel, pts in stops.items()])
+            db.executemany('UPDATE channel_update_pts SET bootstrap_since=NULL WHERE channel=? AND pts<=?',
+                           [(channel, pts) for channel, pts in stops.items() if pts > 0])
+            return stops
 
     def reviewed_copy_ids(self, task):
         return {mid for (mid,) in self.open().execute(

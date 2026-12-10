@@ -36,10 +36,10 @@ class FakeClient:
     def is_connected(self):
         return True
 
-    def watch_channels(self, predicate, journal, role):
+    def watch_channels(self, predicate, journal, role, *, sources, resolve_peer):
         pass
 
-    def resume_channel_updates(self):
+    def resume_channel_updates(self, *, since=None):
         pass
 
     def observed_channel_cursors(self):

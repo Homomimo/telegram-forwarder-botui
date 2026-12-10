@@ -678,6 +678,71 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         handler.server.console.dispatch.assert_called_once_with('clear-mappings', {'confirmed': True})
         handler.reply.assert_called_with(200, result)
 
+    async def test_timed_out_web_mapping_clear_cannot_run_after_database_unlocks(self):
+        from console_http import Console
+
+        bot = self.bot
+        bot.task_queue.running = True
+        console = Console(bot, app, bot.console_data)
+        mappings = bot.monitor_message_map()
+        mappings.remember(SOURCE, TARGET, {1: 101})
+        entered, finished = asyncio.Event(), asyncio.Event()
+        clear = bot.clear_monitor_mappings
+
+        async def observe(**options):
+            entered.set()
+            try:
+                return await clear(**options)
+            finally:
+                finished.set()
+
+        with (patch('console_http.DISPATCH_TIMEOUT', 0.75),
+              patch.object(bot, 'clear_monitor_mappings', side_effect=observe)):
+            async with bot._monitor_db_lock:
+                request = asyncio.create_task(asyncio.to_thread(console.dispatch, 'clear-mappings', {'confirmed': True}))
+                await asyncio.wait_for(entered.wait(), 2)
+                with self.assertRaises(TimeoutError):
+                    await request
+                mappings.remember(SOURCE, TARGET, {2: 102})
+            await asyncio.wait_for(finished.wait(), 2)
+        self.assertEqual((mappings.get(SOURCE, 1, TARGET), mappings.get(SOURCE, 2, TARGET)), (101, 102))
+
+    async def test_mapping_clear_times_out_without_changes_while_sqlite_is_locked(self):
+        from console_http import Console
+
+        bot = self.bot
+        bot.task_queue.running = True
+        console = Console(bot, app, bot.console_data)
+        mappings = bot.monitor_message_map()
+        mappings.remember(SOURCE, TARGET, {1: 101})
+        original_timeout, = mappings.db.execute('PRAGMA busy_timeout').fetchone()
+        def hold_lock(begin, locked, release):
+            with closing(sqlite3.connect(app.MONITOR_MAP_FILE)) as db:
+                db.execute(begin)
+                db.execute('SELECT count(*) FROM monitor_messages').fetchone()
+                locked.set()
+                if not release.wait(5):
+                    raise RuntimeError('HTTP waiter did not release the SQLite lock')
+
+        def dispatch(locked, release):
+            if not locked.wait(3):
+                raise RuntimeError('SQLite lock not acquired')
+            try:
+                console.dispatch('clear-mappings', {'confirmed': True})
+            finally:
+                release.set()
+
+        for begin in ('BEGIN IMMEDIATE', 'BEGIN'):
+            with self.subTest(begin=begin), patch('console_http.DISPATCH_TIMEOUT', 0.75):
+                locked, release = threading.Event(), threading.Event()
+                holder = asyncio.create_task(asyncio.to_thread(hold_lock, begin, locked, release))
+                with self.assertRaises(TimeoutError):
+                    await asyncio.to_thread(dispatch, locked, release)
+                await asyncio.wait_for(holder, 3)
+                self.assertEqual(mappings.get(SOURCE, 1, TARGET), 101)
+                self.assertEqual(mappings.db.execute('PRAGMA busy_timeout').fetchone(), (original_timeout,))
+        self.assertEqual(await asyncio.to_thread(console.dispatch, 'clear-mappings', {'confirmed': True}), {'removed': 1})
+
     async def test_web_held_edit_clear_rejects_stale_id_and_preserves_mapping(self):
         from console_http import Console
 
@@ -765,7 +830,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertNotIn(TARGET, bot.channel_names)
         cfg = json.loads((bot.console_data / "channels.json").read_text("utf-8"))
         self.assertEqual(
-            cfg,
+            {key: cfg[key] for key in ('target', 'sources', 'names')},
             {"target": SOURCE, "sources": [SOURCE], "names": {str(SOURCE): "同名频道"}},
         )
 

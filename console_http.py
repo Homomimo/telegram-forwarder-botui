@@ -8,6 +8,7 @@ import re
 import sqlite3
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qs, quote, urlsplit
 import accounts
 from channel_input import numeric_channel, parse_reference
@@ -19,6 +20,7 @@ import web_sessions
 
 ROOT = Path(__file__).resolve().parent
 SESSIONS = web_sessions.SESSIONS
+DISPATCH_TIMEOUT = 15
 HISTORY_WRITE_ERRORS = {
     '/api/clear-download-history': '下载记录暂时无法清理，请稍后重试。',
     '/api/clear-forward-history': '转发记录暂时无法清空，请稍后重试。',
@@ -59,11 +61,19 @@ class Console:
         self.loop = asyncio.get_running_loop()
 
     def dispatch(self, op, payload=None, *, owner=None):
-        return asyncio.run_coroutine_threadsafe(
-            self.command(op, payload or {}, owner=owner), self.loop
-        ).result(15)
+        deadline = monotonic() + DISPATCH_TIMEOUT
+        future = asyncio.run_coroutine_threadsafe(
+            self.command(op, payload or {}, owner=owner, deadline=deadline), self.loop
+        )
+        try:
+            return future.result(max(0, deadline - monotonic()))
+        except TimeoutError:
+            future.cancel()
+            raise
 
-    async def command(self, op, p, *, owner=None):
+    async def command(self, op, p, *, owner=None, deadline=None):
+        if deadline is not None and monotonic() >= deadline:
+            raise TimeoutError
         bot, queue = self.bot, self.bot.task_queue
         if owner is not None:
             check(bot.admin_panel.allowed(owner), '请重新登录工作台')
@@ -178,7 +188,7 @@ class Console:
             check(owner is not None, '请重新登录工作台')
             check(not bot._stopping, 'Bot 正在停止')
             check(p.get('confirmed') is True, '请确认清空转发记录。')
-            if not await asyncio.to_thread(bot.forward_log.clear):
+            if not await asyncio.to_thread(bot.forward_log.clear, deadline=deadline):
                 raise OSError('Unable to clear forward history')
             return {'ok': True}
         if op in ('queue-task', 'download-control'):
@@ -233,10 +243,10 @@ class Console:
             return {"ok": True}
         if op == "clear-mappings":
             check(p.get("confirmed") is True, "请确认清理全部源帖映射")
-            return {"removed": await bot.clear_monitor_mappings()}
+            return {"removed": await bot.clear_monitor_mappings(deadline=deadline)}
         if op == "mapping-retention":
             check(p.get("confirmed") is True, "请确认保存映射保留天数。")
-            await bot.set_monitor_mapping_retention(p.get("days"), previous=p.get("previous"))
+            await bot.set_monitor_mapping_retention(p.get("days"), previous=p.get("previous"), deadline=deadline)
             return {"ok": True}
         if op == "clear-held-edit":
             check(p.get("confirmed") is True, "请确认清理待映射编辑。")
@@ -297,6 +307,8 @@ class Console:
                     source_chat_id=channel,
                 )
             check(target == bot.target_chat_id, "目标频道已改变，请重新确认")
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError
             job_id = await queue.add_task(
                 None, link, None, 0, target_chat_id=target, web_key=key,
                 admission_epoch=epoch, **opts,
@@ -595,7 +607,9 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control",
                 "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit")
                        else {"id": result})
-        except (TimeoutError, sqlite3.Error, OSError):
+        except TimeoutError:
+            self.reply(503, {"error": "请求超时，请刷新核对操作结果。"})
+        except (sqlite3.Error, OSError):
             self.reply(503, {"error": HISTORY_WRITE_ERRORS.get(self.path, "服务忙或存储不可用，请刷新核对状态")})
         except (ValueError, KeyError, TypeError) as e:
             self.reply(400, {"error": str(e)})
