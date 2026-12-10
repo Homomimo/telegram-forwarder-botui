@@ -186,6 +186,68 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.bot.client.forward.assert_awaited_once()
         self.assertEqual(self.bot.client.forward.await_args.args[0].id, [8, 9])
 
+    async def test_album_read_cannot_send_a_snapshot_superseded_by_a_live_member(self):
+        queue = self.bot.task_queue
+        self.bot.user_monitor_running = False
+        first = self.event(8, 9, album=60)
+        last = self.event(10, album=60)
+        reading, release = asyncio.Event(), asyncio.Event()
+
+        async def read(*args, **kwargs):
+            reading.set()
+            await release.wait()
+            return first.messages
+
+        self.bot.client.get_messages.side_effect = read
+        with patch.object(app, 'MONITOR_ALBUM_WAIT', 0):
+            await self.bot.enqueue_monitor_post(first, first.messages, album_member=True)
+            await asyncio.wait_for(queue.queue.available.wait(), 2)
+            worker = asyncio.create_task(self.process())
+            try:
+                await asyncio.wait_for(reading.wait(), 2)
+                await self.bot.enqueue_monitor_post(last, last.messages, album_member=True)
+                self.assertIn([10], [row['message_ids'] for _, _, row in self.journal.restore()])
+            finally:
+                release.set()
+                first_task = await asyncio.wait_for(worker, 2)
+        self.assertEqual(first_task.status, app.TaskStatus.PENDING)
+        self.bot.client.forward.assert_not_awaited()
+
+        self.bot.client.get_messages.side_effect = None
+        self.bot.client.get_messages.return_value = first.messages + last.messages
+        await asyncio.wait_for(queue.queue.available.wait(), 2)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        timer, retry = queue._retry_timers.popitem()
+        timer.cancel()
+        queue.queue.put_nowait(retry)
+        await self.process()
+        self.bot.client.forward.assert_awaited_once()
+        self.assertEqual(self.bot.client.forward.await_args.args[0].id, [8, 9, 10])
+
+    async def test_waiting_album_rechecks_source_when_no_more_updates_arrive(self):
+        queue = self.bot.task_queue
+        album = self.event(8, 9, album=60)
+        with patch.object(app, 'MONITOR_ALBUM_WAIT', 900):
+            await self.bot.enqueue_monitor_post(album, album.messages, album_member=True)
+        (task, _), = queue._albums.values()
+        task.retries = 2
+        self.journal.save(task, 'wait_album')
+        await queue.stop()
+        queue._restore()
+        self.bot.user_monitor_running = False
+        self.bot.client.get_messages.return_value = album.messages[:1]
+        with patch.object(app, 'MONITOR_ALBUM_RECHECK', 0):
+            waiting = await self.process()
+        self.assertTrue(waiting.waiting_for_album)
+        self.bot.client.forward.assert_not_awaited()
+
+        self.bot.client.get_messages.return_value = album.messages
+        await asyncio.wait_for(queue.queue.available.wait(), 2)
+        restored = await self.process()
+        self.assertEqual((restored.job_id, restored.status), (task.job_id, app.TaskStatus.COMPLETED))
+        self.bot.client.forward.assert_awaited_once()
+        self.assertEqual(self.bot.client.forward.await_args.args[0].id, [8, 9])
+
     async def test_regular_difference_completes_album_from_a_page_saved_before_restart(self):
         raw = app.types
         self.journal.save_channel_pts(self.listener, SOURCE, 40, 7)
@@ -329,6 +391,45 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 301)
         self.assertIsNone(self.journal.channel_bootstrap_since(self.listener, SOURCE))
         self.assertEqual([row['message_ids'] for _, _, row in self.journal.restore()], [[8]])
+
+    async def test_first_difference_keeps_missed_post_after_live_post_in_same_second(self):
+        raw = app.types
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        snapshot, release_snapshot = asyncio.Event(), asyncio.Event()
+        before = self.message(6, 'posted earlier in the startup second')
+        live = self.message(7, 'first observed live post')
+        missed = self.message(8, 'missed after the first live post')
+
+        @self.transport.on(EventKind.NEW_MESSAGE)
+        async def receive(event):
+            return await self.bot.enqueue_monitor_post(event, event.messages)
+
+        async def invoke(request, **_):
+            if isinstance(request, app.functions.channels.GetFullChannel):
+                snapshot.set()
+                await release_snapshot.wait()
+                return NS(full_chat=NS(id=SOURCE, pts=41))
+            return raw.updates.ChannelDifference(pts=41, new_messages=[before, live, missed], other_updates=[],
+                                                 users=[], chats=[], final=True)
+
+        self.sdk.invoke = AsyncMock(side_effect=invoke)
+        self.transport.resume_channel_updates(since=40)
+        await asyncio.wait_for(snapshot.wait(), 2)
+        await self.feed(raw.UpdateNewChannelMessage(message=live, pts=40, pts_count=1))
+        self.assertEqual(self.journal.channel_bootstrap_scope(self.listener, SOURCE), (40, 7))
+        recovery = self.transport._channel_updates[self.listener, SOURCE].recovery
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+        self.transport._channel_updates.clear()
+        self.transport.resume_channel_updates()
+        release_snapshot.set()
+        await asyncio.wait_for(self.transport._channel_updates[self.listener, SOURCE].recovery, 3)
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 41)
+        self.assertEqual(self.journal.channel_bootstrap_scope(self.listener, SOURCE), (None, 0))
+        self.bot.user_monitor_running = False
+        while not self.bot.task_queue.queue.empty():
+            await self.process()
+        self.assertEqual([call.args[0].id for call in self.bot.client.forward.await_args_list], [[7], [8]])
 
     async def test_recovery_warms_cold_user_peer_from_its_own_dialogs(self):
         raw = app.types
@@ -533,6 +634,99 @@ class LiveEditTransportTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         finally:
             bot.client = original
             await secondary.disconnect()
+
+    async def test_expired_difference_recovers_posts_after_shared_stop(self):
+        raw = app.types
+        bot_listener = 'bot:301'
+        self.journal.save_channel_pts(self.listener, SOURCE, 40, 7)
+        self.journal.save_channel_pts(bot_listener, SOURCE, 41, 8)
+        self.bot.client.observed_channel_cursors = lambda: [(bot_listener, SOURCE, 41)]
+        cancelled = self.event(8)
+        await self.bot.enqueue_monitor_post(cancelled, cancelled.messages)
+        await self.bot.task_queue.stop_tdl_tasks()
+        self.assertEqual(self.journal.restore(), [])
+        self.assertEqual(self.journal.channel_stop_boundary(SOURCE)[:2], (41, 8))
+        self.journal.close()
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        posts = [self.message(8, 'cancelled'), self.message(9, 'posted after stop')]
+        history_requests = []
+        stop_pts, latest_pts = 41, 100042
+
+        async def invoke(request, **_):
+            if isinstance(request, app.functions.updates.GetChannelDifference):
+                self.assertEqual(request.pts, stop_pts)
+                return self.expired_difference(latest_pts, posts[-1].id, posts[-1])
+            ids = [item.id for item in request.id]
+            history_requests.append(ids)
+            return NS(messages=[post for post in posts if post.id in ids], chats=[])
+
+        self.sdk.invoke = AsyncMock(side_effect=invoke)
+        self.transport.resume_channel_updates()
+        await asyncio.wait_for(self.transport._channel_updates[self.listener, SOURCE].recovery, 3)
+        self.assertEqual(history_requests, [[9]])
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), 100042)
+        self.bot.user_monitor_running = False
+        await self.process()
+        self.bot.client.forward.assert_awaited_once()
+        self.assertEqual(self.bot.client.forward.await_args.args[0].id, [9])
+
+        # The newest account may have seen a PTS gap without yet knowing its ending message ID.
+        stop_pts, latest_pts = 100044, 200045
+        self.bot.user_monitor_running = True
+        self.bot.client.observed_channel_cursors = lambda: [(bot_listener, SOURCE, stop_pts)]
+        with patch('task_journal.time', NS(time=lambda: 40)):
+            await self.bot.task_queue.stop_tdl_tasks()
+        self.assertEqual(self.journal.channel_stop_boundary(SOURCE), (stop_pts, 0, 40))
+        self.transport._channel_updates.clear()
+        history_requests.clear()
+        posts = [self.message(10, 'before the second stop'), self.message(11, 'after the second stop')]
+        posts[-1].date = 41
+        self.transport.resume_channel_updates()
+        await asyncio.wait_for(self.transport._channel_updates[self.listener, SOURCE].recovery, 3)
+        self.assertEqual(history_requests, [list(range(1, 12)), [11]])
+        self.assertEqual(self.journal.channel_pts(self.listener, SOURCE), latest_pts)
+        self.bot.user_monitor_running = False
+        await self.process()
+        self.assertEqual([call.args[0].id for call in self.bot.client.forward.await_args_list], [[9], [11]])
+
+    async def test_new_listener_consumes_saved_stop_before_its_first_difference(self):
+        raw = app.types
+        bot_listener = 'bot:301'
+        self.journal.save_channel_pts(bot_listener, SOURCE, 41, 8)
+        self.bot.client.observed_channel_cursors = lambda: [(bot_listener, SOURCE, 41)]
+        cancelled = self.event(8)
+        await self.bot.enqueue_monitor_post(cancelled, cancelled.messages)
+        await self.bot.task_queue.stop_tdl_tasks()
+        self.assertEqual(self.journal.restore(), [])
+        self.assertIsNone(self.journal.channel_pts(self.listener, SOURCE))
+        self.sdk.resolve_peer = AsyncMock(return_value=raw.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        requested, release = asyncio.Event(), asyncio.Event()
+
+        @self.transport.on(EventKind.NEW_MESSAGE)
+        async def receive(event):
+            return await self.bot.enqueue_monitor_post(event, event.messages)
+
+        async def invoke(request, **_):
+            self.assertIsInstance(request, app.functions.updates.GetChannelDifference)
+            self.assertEqual(request.pts, 41)
+            requested.set()
+            await release.wait()
+            return raw.updates.ChannelDifference(pts=42, new_messages=[self.message(9, 'after stop')],
+                                                 other_updates=[], users=[], chats=[], final=True)
+
+        self.sdk.invoke = AsyncMock(side_effect=invoke)
+        self.transport.resume_channel_updates()
+        await asyncio.wait_for(requested.wait(), 2)
+        try:
+            await self.feed(raw.UpdateNewChannelMessage(message=self.message(8, 'cancelled'), pts=41, pts_count=1))
+            self.assertEqual(self.journal.restore(), [])
+        finally:
+            release.set()
+        await asyncio.wait_for(self.transport._channel_updates[self.listener, SOURCE].recovery, 3)
+        self.bot.user_monitor_running = False
+        await self.process()
+        self.bot.client.forward.assert_awaited_once()
+        self.assertEqual(self.bot.client.forward.await_args.args[0].id, [9])
 
     async def test_cancelled_album_duplicates_stay_cancelled_after_listener_rebuild(self):
         queue = self.bot.task_queue

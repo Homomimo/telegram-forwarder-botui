@@ -39,7 +39,7 @@ from admin_panel import (
 from file_staging import size_label, tdl_transfer_bytes
 from queue_view import queue_excerpt, render_queue_status
 from task_journal import SyncWriteDeferred, TaskJournal
-from telegram_client import EventKind, FLOOD_WAIT, SERVER_ERRORS, MessageEvent, RelayClient, input_media
+from telegram_client import EventKind, FLOOD_WAIT, SERVER_ERRORS, MessageEvent, RelayClient, before_bootstrap, input_media
 from monitor_clone import AlbumNotReady, read_members, media_key, source_posts, upload_batch, uploaded_media_key, publish_request, receipt_pairs
 
 # ─────────────────────────── Logging ───────────────────────────
@@ -90,6 +90,7 @@ MONITOR_ALERT_WINDOW = 1.0
 MANUAL_ALBUM_CACHE_SIZE = 500
 BOT_MESSAGE_CACHE_SIZE = 1024
 MONITOR_ALBUM_WAIT = 1.0  # seconds from the first grouped NewMessage
+MONITOR_ALBUM_RECHECK = 60  # seconds between source reads for parked albums
 USER_MONITOR_RETRY_SECONDS = 30
 MONITOR_CLEANUP_INTERVAL = 86400
 try:
@@ -236,7 +237,7 @@ class ForwardTask:
     observer: Optional[str] = None  # Account role only. Never persist a session or access hash.
     verify_edit: bool = False
     edit_media_intent: Optional[list[str]] = None  # Source and uploaded target keys for an interrupted edit.
-    waiting_for_album: bool = False  # transient: restored waiters re-read the source once
+    waiting_for_album: bool = False
     delivery_recorded: bool = False
     manual_meta: Optional[dict] = None  # Durable checkpoint; no peers, credentials or media.
     manual_review_album: Optional[bool] = None
@@ -309,6 +310,7 @@ class TaskQueue:
         self._resume = asyncio.Event()
         self._resume.set()
         self._albums: dict[tuple[int, int, int], tuple[ForwardTask, asyncio.TimerHandle]] = {}
+        self._album_rechecks: dict[int, asyncio.TimerHandle] = {}
         self._early_edit_count = 0  # Snapshot only; the journal owns the waiting records.
         self._retry_timers: dict[asyncio.TimerHandle, ForwardTask] = {}
         self._edits: dict[tuple[int, int, int], ForwardTask] = {}
@@ -665,21 +667,40 @@ class TaskQueue:
         if reschedule:
             self._schedule_retry(task, max(0, task.ready_at - time.time()))
 
+    def observed_album_ids(self, task):
+        observed = set(task.message_ids).union(task.album_event_ids or ())
+        observed.update(self.journal.album_observations(task.source_chat_id, task.target_chat_id, task.grouped_id))
+        return observed
+
     def defer_album(self, task, exc):
         if task.retries < 2:
             self.retry_later(task, 2 ** (task.retries + 1))
         else:
+            recheck_members = len(self.observed_album_ids(task)) >= 2
             self.journal.save(task, 'wait_album')
             task.status = TaskStatus.PENDING
             task.waiting_for_album = True
             self._peer_wait[task.job_id] = task
             logger.warning('相册未收齐，等待同组更新：%s（%s）', task.link, exc)
+            if recheck_members:
+                def recheck():
+                    self._leave_album_wait(task)
+                    if not self.bot._stopping:
+                        self.queue.put_nowait(task)
+
+                self._album_rechecks[task.job_id] = asyncio.get_running_loop().call_later(MONITOR_ALBUM_RECHECK, recheck)
+
+    def _leave_album_wait(self, task):
+        del self._peer_wait[task.job_id]
+        if timer := self._album_rechecks.pop(task.job_id, None):
+            timer.cancel()
+        task.waiting_for_album = False
 
     async def recover_album(self, job_id, expected_count):
         task = self._peer_wait.get(job_id)
         if task is None or not task.waiting_for_album:
             raise ValueError('该任务不在等待相册补齐，请用 /queue 核对任务 ID。')
-        observed = sorted(set(task.message_ids).union(task.album_event_ids or ()))
+        observed = sorted(self.observed_album_ids(task))
         client, source_peer, _ = await self.bot.monitor_route(task)
         posts = await read_members(client, source_peer, observed, task.grouped_id)
         ids = [post.id for post in posts]
@@ -688,12 +709,12 @@ class TaskQueue:
             raise ValueError('等待任务状态已改变，请用 /queue 查看；本次未重复入队。')
         if len(ids) != expected_count:
             raise ValueError(f'源频道回读到 {len(ids)} 项，与确认的 {expected_count} 项不符；本次未入队。')
-        if not set(task.message_ids).issubset(ids) or not set(task.album_event_ids or ()).issubset(ids):
+        if not self.observed_album_ids(task).issubset(ids):
             raise ValueError('回读结果未包含全部已观察成员，本次未入队。')
         ready = replace(task, message_ids=ids, album_event_ids=ids, waiting_for_album=False,
                         link=f'https://t.me/c/{task.source_chat_id}/{ids[0]}')
         self.journal.save(ready)  # Same job ID; publish to the worker only after the durable write.
-        del self._peer_wait[job_id]
+        self._leave_album_wait(task)
         self.queue.put_nowait(ready)
 
     def _schedule_retry(self, task, delay):
@@ -715,6 +736,9 @@ class TaskQueue:
         self._store_wait.clear()
         pending.extend(self._peer_wait.values())
         self._peer_wait.clear()
+        for timer in self._album_rechecks.values():
+            timer.cancel()
+        self._album_rechecks.clear()
         for task, timer in self._albums.values():
             timer.cancel()
             pending.append(task)
@@ -933,8 +957,7 @@ class TaskQueue:
                     self.journal.save(replace(waiting, message_ids=observed, album_event_ids=snapshot, observer=observer))
                     waiting.message_ids, waiting.album_event_ids = observed, snapshot
                     waiting.event, waiting.observer = event, observer
-                    waiting.waiting_for_album = False
-                    del self._peer_wait[jid]
+                    self._leave_album_wait(waiting)
                     self.queue.put_nowait(waiting)
                     merged_album = True
                     continue
@@ -3050,12 +3073,16 @@ class TelegramBot:
         copy_allowed = not edited
         since = (self.channel_pairs[source_id][2] if self.strict_pairs
                  else max(self.legacy_resumed_at, self.legacy_source_since.get(source_id, 0)))
-        since = max(since, getattr(event, 'bootstrap_since', None) or 0)
-        if since:
+        bootstrap_since = getattr(event, 'bootstrap_since', None)
+        bootstrap_post_id = getattr(event, 'bootstrap_post_id', 0)
+        if since or bootstrap_since is not None:
             for mid, item in list(members.items()):
                 date = getattr(item, 'date', None)
                 # Telegram timestamps round to seconds, so the change second itself can contain old posts.
-                if date is not None and date.timestamp() <= since:
+                if date is None:
+                    continue
+                timestamp = date.timestamp()
+                if (since and timestamp <= since) or before_bootstrap(timestamp, mid, bootstrap_since, bootstrap_post_id):
                     if message.grouped_id is not None:
                         # A route change must never turn an observed album into a partial album.
                         copy_allowed = False
@@ -3123,6 +3150,8 @@ class TelegramBot:
                     except ValueError:
                         album_member = True
                     else:
+                        if members[0].id <= getattr(event, 'history_stop_id', 0):
+                            return True  # A history scan cannot reopen a cancelled album.
                         album_member = (members[-1].id > event.history_top if event.history_top
                                         else {member.id for member in members} != observed)
                         if not album_member:
@@ -3349,6 +3378,8 @@ class TelegramBot:
                             raise ValueError('尚未在网页扫码授权 TDL，未发布')
                         async with self._monitor_db_lock:
                             self.task_queue.check_sync_write(target_id, forwarding=True)
+                            if task.grouped_id is not None and not self.task_queue.observed_album_ids(task).issubset(reserved):
+                                raise AlbumNotReady('准备发布期间收到新的相册成员')
                             self.monitor_message_map().start_tdl_upload(source_id, target_id, reserved)
                             publishing = True
                         with self.task_queue.sync_write(task, forwarding=True):
@@ -3392,6 +3423,8 @@ class TelegramBot:
                     if self._stopping:
                         raise asyncio.CancelledError
                     self.task_queue.check_sync_write(target_id, forwarding=True)
+                    if task.grouped_id is not None and not self.task_queue.observed_album_ids(task).issubset(reserved):
+                        raise AlbumNotReady('准备发布期间收到新的相册成员')
                     # Set before commit: an uncertain commit must not enable a duplicate send.
                     publishing = True
                     try:
@@ -3634,8 +3667,7 @@ class TelegramBot:
                         if task.grouped_id is not None:
                             # Both live and recovered members are durable observations. Old waiters
                             # can also have all the IDs without an explicit complete album event.
-                            observed = set(task.album_event_ids or ()).union(message_ids)
-                            observed.update(self.task_queue.journal.album_observations(source_id, target_id, task.grouped_id))
+                            observed = self.task_queue.observed_album_ids(task)
                             if len(observed) < 2:
                                 raise AlbumNotReady('等待更多已观察的相册成员')
                             snapshot = sorted(observed)
@@ -3652,9 +3684,6 @@ class TelegramBot:
                                 raise
                             if [p.id for p in posts] != snapshot:
                                 raise AlbumNotReady('已观察的相册成员与源频道回读结果不同')
-                            task.album_event_ids = snapshot
-                            task.message_ids = message_ids = snapshot
-                            task.link = f'https://t.me/c/{source_id}/{message_ids[0]}'
                     except AlbumNotReady as exc:
                         self.task_queue.defer_album(task, exc)
                         return
@@ -3673,6 +3702,14 @@ class TelegramBot:
                     async with self._monitor_db_lock:
                         self.task_queue.check_sync_write(target_id, forwarding=True)
                         mappings = self.monitor_message_map()
+                        if whole_album:
+                            # A new member can be admitted during the source RPC or while acquiring the map lock.
+                            if self.task_queue.observed_album_ids(task) != observed:
+                                self.task_queue.defer_album(task, AlbumNotReady('回读期间相册成员记录已变化'))
+                                return
+                            task.album_event_ids = snapshot
+                            task.message_ids = message_ids = snapshot
+                            task.link = f'https://t.me/c/{source_id}/{message_ids[0]}'
                         # Journal first for crash recovery; a rolled-back reservation has not sent any RPC.
                         self.task_queue.journal.save(task, 'sending')
                         reserved = mappings.reserve(source_id, target_id, message_ids, whole_album=whole_album)
