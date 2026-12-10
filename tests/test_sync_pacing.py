@@ -65,6 +65,52 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.forward.await_args.args[0].to_peer.channel_id, TARGET)
         self.assertEqual(self.journal.sync_pacing(TARGET)[1], self.now)
 
+    async def test_rejected_album_is_rebuilt_with_late_member_after_restart(self):
+        client = self.bot.client
+        client.account_id = 31337
+        album = self.event(8, 9, album=60)
+        late = self.event(10, album=60)
+        client.get_messages.return_value = album.messages
+        rejected, sent = [], []
+
+        async def forward(request):
+            if not rejected:
+                rejected.append(request.id)
+                raise app.errors.FloodWait(60)
+            sent.append(request.id)
+            return client.forward_response(request)
+
+        client.forward.side_effect = forward
+        await self.enqueue(album)
+        rejected_task = await self.process()
+        self.assertEqual(rejected, [[8, 9]])
+        with patch.object(app, 'MONITOR_ALBUM_WAIT', 900):
+            await self.bot.enqueue_monitor_post(late, late.messages, album_member=True)
+        client.get_messages.return_value = album.messages + late.messages
+
+        await self.queue.stop()
+        self.queue._restore()
+        original = next(item for item in self.queue._retry_timers.values() if item.job_id == rejected_task.job_id)
+        await self.process()  # The separate late observation is already queued at restore.
+        self.now = original.ready_at + 1
+        save = self.journal.save
+
+        def interrupt_after_release(task, state='pending', **kwargs):
+            if state == 'pending' and task.job_id == rejected_task.job_id:
+                raise sqlite3.OperationalError('simulated interruption before committing the new pending state')
+            return save(task, state, **kwargs)
+
+        with patch.object(self.journal, 'save', side_effect=interrupt_after_release):
+            self.assertEqual((await self.run_due(original)).status, app.TaskStatus.PENDING)
+        self.assertEqual(sent, [])
+        self.assertTrue(self.queue.queue.empty())
+        await self.queue.stop()
+        self.queue._restore()
+        completed = await self.process()
+        self.assertEqual((completed.job_id, completed.status), (rejected_task.job_id, app.TaskStatus.COMPLETED))
+        self.assertEqual(sent, [[8, 9, 10]])
+        self.assertIsNotNone(self.bot.monitor_message_map().get(SOURCE, 10, TARGET))
+
     async def test_copy_delay_and_target_cooldown_survive_queue_restart(self):
         self.journal.set_sync_interval(TARGET, 8)
         await self.enqueue(self.event(1))

@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import time
 import unittest
@@ -399,6 +400,44 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'https://t.me/c/{TARGET}/600', self.targets[581].raw_text)
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 13, TARGET), (601, True))
         self.assertEqual(queue.journal.restore(), [])
+
+    async def test_flood_album_marker_rechecks_members_admitted_during_source_read(self):
+        self.native_wait = app.errors.FloodWait(60)
+        task = await self.fail_forward(photo(8, group=60), photo(9, group=60))
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'ready')
+        self.native_wait = None
+        self.reject_native = False
+        reading, release = asyncio.Event(), asyncio.Event()
+
+        async def read(peer, *, ids):
+            found = await self.read(peer, ids=ids)
+            if peer.channel_id == SOURCE and not isinstance(ids, int):
+                reading.set()
+                await release.wait()
+            return found
+
+        self.client.get_messages.side_effect = read
+        pending = asyncio.create_task(self.run_retry())
+        try:
+            await asyncio.wait_for(reading.wait(), 2)
+            late = self.event(10, album=60)
+            self.posts[10] = photo(10, group=60)
+            with patch.object(app, 'MONITOR_ALBUM_WAIT', 900):
+                await self.bot.enqueue_monitor_post(late, late.messages, album_member=True)
+        finally:
+            release.set()
+            retried = await asyncio.wait_for(pending, 3)
+        self.assertEqual(retried.status, app.TaskStatus.PENDING)
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'ready')
+
+        self.client.get_messages.side_effect = self.read
+        self.assertEqual((await self.run_retry()).status, app.TaskStatus.COMPLETED)
+        forwards = [call.args[0].id for call in self.client.forward.await_args_list
+                    if isinstance(call.args[0], app.functions.messages.ForwardMessages)]
+        self.assertEqual(forwards, [[8, 9], [8, 9, 10]])  # The first request was explicitly rejected.
+        self.assertEqual(self.sent, ['marker', 'album'])
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 10, TARGET), 602)
 
     async def test_original_partial_delivery_goes_to_review_without_trying_marker(self):
         self.reject_native = False

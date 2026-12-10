@@ -17,7 +17,7 @@ import accounts
 import relay_delivery
 from clone_receipts import Uncertain
 from forward_records import post_url
-from monitor_clone import media_key, receipt_pairs, source_posts, upload_batch, uploaded_media_key
+from monitor_clone import AlbumNotReady, media_key, receipt_pairs, source_posts, upload_batch, uploaded_media_key
 from task_journal import SyncWriteDeferred
 from telegram_client import FLOOD_WAIT, input_media
 
@@ -372,9 +372,13 @@ class ReviewPlaceholders:
                    self.bot.monitor_message_map().copy_state(record['source'], mid, record['target']).value == 'completed'
                    for mid in record['members']):
                 raise ValueError('已有送达记录，请核对并绑定正式目标帖。')
-            source, posts = await self.source(task, client, record)
             if record['album']:
-                return await self.repair_album(task, record, client, source, target, posts)
+                source = await self.bot.get_monitor_channel_peer(client, record['source'])
+                observed, posts = await self.bot.task_queue.read_album_snapshot(
+                    task, client, source, expected=record['members'], confirm_extra=True, reader=source_posts,
+                )
+                return await self.repair_album(task, record, client, source, target, observed, posts)
+            source, posts = await self.source(task, client, record)
             post, = posts
             return await self.repair_single(task, record, client, source, target, post)
 
@@ -423,18 +427,24 @@ class ReviewPlaceholders:
             return await self.edit_single(task, self.get(record['job']), client, target, latest, file, key,
                                           uploaded_media_key(file))
 
-    async def repair_album(self, task, record, client, source, target, posts):
+    async def repair_album(self, task, record, client, source, target, observed, posts):
+        queue = self.bot.task_queue
+        if queue.observed_album_ids(task).union(record['members']) != observed:
+            raise AlbumNotReady('占位补齐回读期间相册成员已变化')
         # Do not start another album when any original member is already delivered.
-        if any(self.bot.monitor_message_map().copy_state(record['source'], post.id, record['target']).value == 'completed'
-               for post in posts):
-            raise ValueError('相册已有送达成员，请核对并绑定完整目标相册。')
+        maps = self.bot.monitor_message_map()
+        for post in posts:
+            state = maps.copy_state(record['source'], post.id, record['target']).value
+            if state == 'completed' or (post.id not in record['members'] and state != 'pending'):
+                raise ValueError('相册已有送达或待核对成员，请核对并绑定完整目标相册。')
         reserved = {post.id: secrets.randbits(63) or 1 for post in posts}
         request = functions.messages.ForwardMessages(from_peer=source, to_peer=target, drop_author=True,
                                                      id=list(reserved), random_id=list(reserved.values()))
         role = self.bot.monitor_publisher(client)
         try:
             with self.sync_write(task, forwarding=True):
-                record = self.change(record, 'publishing', nonces=reserved)
+                record = self.change(record, 'publishing', members=list(reserved), nonces=reserved)
+                task.message_ids = task.album_event_ids = list(reserved)
                 result = await client(request)
         except errors.ChatForwardsRestricted:
             record = self.change(record, 'ready')
@@ -443,7 +453,9 @@ class ReviewPlaceholders:
             if self.bot.console_data is None or not accounts.summary(self.bot.console_data)['tdl']:
                 raise ValueError('原生转发被拒绝，请先在 WebUI 授权 TDL。') from None
             try:
-                async with self.bot.task_queue.tdl_step(task):
+                async with queue.tdl_step(task):
+                    if not queue.observed_album_ids(task).issubset(reserved):
+                        raise AlbumNotReady('占位补齐准备期间相册成员已变化')
                     with self.sync_write(task, forwarding=True):
                         record = self.change(record, 'publishing', nonces=reserved)
                         pairs = await relay_delivery.clone(self.bot, task, record['source'], list(reserved))

@@ -1247,7 +1247,9 @@ class AdminPanel:
                 controls.append(Button.url('打开目标频道', task['target_url']))
             if task['target_posts']:
                 controls.append(Button.url('打开已确认目标帖', task['target_posts'][0]))
-            if review and review['mode'] == 'monitor_copy':
+            if review and review.get('boundary_review'):
+                lines.append(task['resolution_hint'])
+            elif review and review['mode'] == 'monitor_copy':
                 if marker and marker['mid']:
                     lines.append(f'占位帖：消息 #{marker["mid"]}')
                     controls.append(Button.url('打开占位帖', post_url(marker['target'], marker['mid'])))
@@ -1281,6 +1283,9 @@ class AdminPanel:
             task = self.bot.review_copy_task(job)
         except ValueError as exc:
             await self._result(s, f'❌ {exc}')
+            return
+        if task.boundary_review:
+            await self._result(s, '请先核实原帖的发布时间，再按任务详情中的命令确认。')
             return
         if verb == 'bind':
             s.review_job = job

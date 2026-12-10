@@ -13,7 +13,7 @@ HELD_EDIT_KEY = ("json_extract(payload,'$.source_chat_id'), json_extract(payload
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
-          'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding',
+          'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding', 'boundary_review',
           'last_edit_at', 'manual_review_album')
 
 
@@ -36,19 +36,19 @@ class TaskJournal:
             try:
                 db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, '
                            'state TEXT NOT NULL, payload TEXT NOT NULL)')
+                db.execute("CREATE INDEX IF NOT EXISTS boundary_review_by_route ON jobs("
+                           "json_extract(payload,'$.source_chat_id'),json_extract(payload,'$.target_chat_id')) "
+                           "WHERE state='review' AND json_extract(payload,'$.boundary_review') IS NOT NULL")
                 db.execute('CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state)')
                 db.execute(f"CREATE INDEX IF NOT EXISTS early_by_post ON jobs({HELD_EDIT_KEY}) WHERE state='early'")
                 db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
-                           'bootstrap_since INTEGER, bootstrap_post_id INTEGER NOT NULL DEFAULT 0, '
-                           'PRIMARY KEY(listener,channel))')
+                           'bootstrap_since INTEGER, PRIMARY KEY(listener,channel))')
                 cursor_columns = {row[1] for row in db.execute('PRAGMA table_info(channel_update_pts)')}
                 if 'post_id' not in cursor_columns:
                     db.execute('ALTER TABLE channel_update_pts ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0')
                 if 'bootstrap_since' not in cursor_columns:
                     db.execute('ALTER TABLE channel_update_pts ADD COLUMN bootstrap_since INTEGER')
-                if 'bootstrap_post_id' not in cursor_columns:
-                    db.execute('ALTER TABLE channel_update_pts ADD COLUMN bootstrap_post_id INTEGER NOT NULL DEFAULT 0')
                 db.execute('CREATE TABLE IF NOT EXISTS channel_stop_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
                            'stopped_at INTEGER, PRIMARY KEY(listener,channel))')
@@ -129,8 +129,7 @@ class TaskJournal:
 
     def channel_cursors(self, listener):
         return self.open().execute(
-            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id,current.bootstrap_since, '
-            'current.bootstrap_post_id '
+            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id,current.bootstrap_since '
             'FROM channel_update_pts AS current '
             'LEFT JOIN (SELECT channel,max(pts) AS pts FROM channel_stop_pts GROUP BY channel) AS stopped USING(channel) '
             'WHERE current.listener=? '
@@ -156,25 +155,16 @@ class TaskJournal:
                        (listener, channel, since))
 
     def channel_bootstrap_since(self, listener, channel):
-        return self.channel_bootstrap_scope(listener, channel)[0]
-
-    def channel_bootstrap_scope(self, listener, channel):
-        return self.open().execute('SELECT bootstrap_since,bootstrap_post_id FROM channel_update_pts '
-                                   'WHERE listener=? AND channel=?', (listener, channel)).fetchone() or (None, 0)
-
-    def note_bootstrap_post(self, listener, channel, since, post_id):
-        with self.open() as db:
-            db.execute('UPDATE channel_update_pts SET bootstrap_post_id=? WHERE listener=? AND channel=? '
-                       'AND bootstrap_since=? AND (bootstrap_post_id=0 OR bootstrap_post_id>?)',
-                       (post_id, listener, channel, since, post_id))
+        row = self.open().execute('SELECT bootstrap_since FROM channel_update_pts WHERE listener=? AND channel=?',
+                                  (listener, channel)).fetchone()
+        return row[0] if row else None
 
     def save_channel_pts(self, listener, channel, pts, post_id=0, *, reset_post_id=False, finish_bootstrap=False):
         with self.open() as db:
             db.execute('INSERT INTO channel_update_pts(listener,channel,pts,post_id) VALUES(:listener,:channel,:pts,:post) '
                        'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, '
                        'post_id=CASE WHEN :reset THEN excluded.post_id ELSE max(post_id,excluded.post_id) END, '
-                       'bootstrap_since=CASE WHEN :finish THEN NULL ELSE bootstrap_since END, '
-                       'bootstrap_post_id=CASE WHEN :finish THEN 0 ELSE bootstrap_post_id END '
+                       'bootstrap_since=CASE WHEN :finish THEN NULL ELSE bootstrap_since END '
                        'WHERE excluded.pts >= pts', dict(listener=listener, channel=channel, pts=pts, post=post_id,
                                                          reset=reset_post_id, finish=finish_bootstrap))
 
@@ -226,6 +216,16 @@ class TaskJournal:
             "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=?",
             (source, target, group),
         )}
+
+    def boundary_review_for(self, source, target, ids, group):
+        row = self.open().execute(
+            "SELECT id,payload FROM jobs WHERE state='review' AND json_extract(payload,'$.boundary_review') IS NOT NULL "
+            "AND json_extract(payload,'$.source_chat_id')=? AND json_extract(payload,'$.target_chat_id')=? "
+            "AND (json_extract(payload,'$.grouped_id')=? OR EXISTS (SELECT 1 FROM json_each(payload,'$.message_ids') "
+            "WHERE value IN (SELECT value FROM json_each(?)))) ORDER BY id LIMIT 1",
+            (source, target, group, json.dumps(ids)),
+        ).fetchone()
+        return dict(json.loads(row[1]), job_id=row[0]) if row else None
 
     def manual_receipt_waiters(self):
         return [(jid, json.loads(payload)) for jid, payload in self.open().execute(
@@ -363,7 +363,7 @@ class TaskJournal:
             stops = dict(db.execute('SELECT channel,max(pts) FROM channel_stop_pts GROUP BY channel'))
             db.executemany('UPDATE channel_update_pts SET pts=?,post_id=0 WHERE channel=? AND pts<?',
                            [(pts, channel, pts) for channel, pts in stops.items()])
-            db.executemany('UPDATE channel_update_pts SET bootstrap_since=NULL,bootstrap_post_id=0 WHERE channel=? AND pts<=?',
+            db.executemany('UPDATE channel_update_pts SET bootstrap_since=NULL WHERE channel=? AND pts<=?',
                            [(channel, pts) for channel, pts in stops.items() if pts > 0])
             return stops
 
