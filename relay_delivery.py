@@ -1,6 +1,7 @@
 """Album-aware publication used by both front ends in the integrated deployment."""
 
 import logging
+import json
 from pathlib import Path
 import re
 import secrets
@@ -123,6 +124,60 @@ def recover_manual_receipt(bot, task, members):
         raise
     except Uncertain:
         return {}
+
+
+def prepare_automatic_clone(bot, task, actor, reserved, *, edit_target=None):
+    channel, ids = task.source_chat_id, task.message_ids
+    request = SimpleNamespace(channel=channel, ids=ids, grouped=len(ids) > 1,
+                              target=edit_target, actor=actor, durable_intent=True)
+    dest = bot.tdl.normalize_chat_id(task.target_chat_id)
+    command, receipt, token = prepare_clone(bot.console_data, bot.tdl.tdl_path,
+                                            {"id": task.job_id, "dest": dest}, request)
+    task.auto_tdl_attempt = {
+        "directory": receipt.parent.name, "token": token, "actor": actor,
+        "reserved": list(reserved.items()), "edit_target": edit_target,
+    }
+    return [*command, "--disable-progress-ps"]
+
+
+class TDLRateLimited(Exception):
+    def __init__(self, at, wait, slow):
+        self.at = at
+        self.ready_at = at + wait
+        self.forwarding = not slow
+
+
+def recover_automatic_clone(bot, task):
+    attempt = task.auto_tdl_attempt
+    if not attempt or not bot.console_data:
+        raise Uncertain("缺少 TDL 投递记录，请核对目标频道")
+    directory = attempt.get("directory", "")
+    if (not re.fullmatch(rf"{task.job_id}-[a-z0-9_]+", directory)
+            or set(dict(attempt["reserved"])) != set(task.message_ids)):
+        raise Uncertain("TDL 投递记录不匹配，请核对目标频道")
+    base = Path(bot.console_data) / "receipts" / directory
+    try:
+        return read_receipts(base / "result.jsonl", attempt["token"], task.source_chat_id,
+                             bot.tdl.normalize_chat_id(task.target_chat_id), task.message_ids,
+                             target=attempt.get("edit_target"), actor=attempt["actor"])
+    except ReceiptUnavailable:
+        raise
+    except Uncertain:
+        # An invalid or missing receipt is retryable only if publication never started.
+        base.stat()
+        try:
+            (base / "intent").stat()
+        except FileNotFoundError:
+            return None
+        try:
+            rejected = json.loads((base / "intent.rejected").read_text("utf-8"))
+            if (rejected["token"] == attempt["token"] and type(rejected["at"]) is int
+                    and rejected["at"] > 0 and type(rejected["wait"]) is int and rejected["wait"] > 0
+                    and type(rejected["slow"]) is bool):
+                raise TDLRateLimited(rejected["at"], rejected["wait"], rejected["slow"])
+        except (FileNotFoundError, ValueError, TypeError, KeyError):
+            pass
+        raise
 
 
 async def publish(bot, task, route, channel, batches, mark, delivery, *, progress=None):

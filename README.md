@@ -37,8 +37,8 @@ docker logs telegram-forwarder-bot 2>&1 | grep -E '\[启动/WebUI\]|HTTPS SHA256
 
 登录 WebUI 后，打开「工作台设置」。在所需账号的卡片上点「扫码登录」，再点「生成二维码」并用 Telegram 扫码。
 
-- **TDL 转发账号**用于文件下载、禁转回退及编辑由 TDL Clone 发布的目标帖。普通自动转发、手动转发和批量转发由 Kurigram 完成。
-- **Kurigram 用户会话**用于通过个人 Telegram 账号监听源频道。如果 Bot 已能收到所需频道的更新，可以跳过。首次登录默认使用安装时填写的 `API_ID` 和 `API_HASH`，重新扫码默认沿用原会话的应用凭据。
+- **TDL 转发账号**用于自动监听、断线补拉、整组复制、编辑同步和下载。账号需要加入源频道，并在目标频道拥有发帖和相应的编辑权限。
+- **Kurigram 用户会话**可用于手动投稿、批量转发和人工核对。首次登录默认使用安装时填入的 `API_ID` 和 `API_HASH`。
 
 从 Telethon 版本升级后，请在工作台为 Kurigram 用户会话重新扫码。有自定义应用凭据时，在扫码设置中填写原 API ID 和 API Hash。TDL 授权、历史和转发映射继续使用原有数据。
 
@@ -58,52 +58,19 @@ Bot 首页的「📡 频道管理」集中显示默认目标、监听频道数�
 
 列表有记录时，可选择「清理全部映射…」并确认。原帖和目标帖会保留，已复制的帖子仍会去重。清理后的旧帖失去编辑同步和手动同步所需的对应关系，新帖会继续建立映射。
 
-## TDL 单路自动转发试运行
+## TDL 自动转发
 
-`relay-watch` 随 Bot + WebUI 镜像提供。启用后由 Bot 容器自动启动和重拉起，使用 TDL 监听一个广播频道并复制到另一个广播频道。先选两个专用测试频道。若它们已用于旧的自动转发，请先等旧任务处理完。
+升级后继续使用 Bot 和 WebUI 中的频道配置、任务队列、源帖映射和记录。TDL 监听从现有频道游标接续。首次配置的频道会建立独立游标，两个管理入口的配对变更会同步生效。可在「工作台设置 → TDL 转发账号」查看监听状态。会话失效时自动任务保留在队列中，重新扫码后继续。
 
-在当前 Bot 容器里建立监听会话。新会话使用挂载在 `/data` 下的账号目录，与 WebUI 现有的下载和回退会话独立。下例使用默认容器名 `telegram-forwarder-bot`。
-
-```sh
-docker exec -u 10001:10001 telegram-forwarder-bot sh -c 'umask 077; mkdir -p /data/tdl-watch/home'
-docker exec -it -u 10001:10001 -e HOME=/data/tdl-watch/home telegram-forwarder-bot tdl -n relay-pilot login -T qr
-docker exec -u 10001:10001 -e HOME=/data/tdl-watch/home telegram-forwarder-bot tdl -n relay-pilot chat ls
-```
-
-TDL 账号必须已加入源频道，并有目标频道的发帖权限。从列表取两个频道的原始数字 ID，在挂载到 `/data` 的目录下保存 `tdl-watch/settings.json`，将其中 ID 换成测试频道的 ID，再重启 Bot 容器。
-
-```json
-{"source": 1234567890, "target": 1234567891}
-```
-
-容器日志会显示监听状态，游标和发送回执保存在 `/data/tdl-watch/`。试运行的两端不参与 Kurigram 自动监听，Kurigram 也不会把自动任务发入试运行源频道。试运行队列通过日志查看。移走配置文件并重启容器可停用试运行。
-
-<details>
-<summary>从源码构建并验证命令</summary>
-
-在源码根目录运行。构建需要 Python 3.11+ 和 Go 1.25.8。
-
-```sh
-python3 tdl_patch/build.py ../tdl-pilot-src
-go -C ../tdl-pilot-src test ./cmd ./core/relaywatch ./core/forwarder
-go -C ../tdl-pilot-src build -buildvcs=false -o ../tdl-relay-watch .
-../tdl-relay-watch -n relay-pilot login -T qr
-../tdl-relay-watch -n relay-pilot --reconnect-timeout 0 --disable-progress-ps relay-watch \
-  --source @source_channel --target @target_channel --state ../relay-pilot/state.db
-```
-
-Windows PowerShell 中使用 `python`，将构建输出及执行路径改为 `../tdl-relay-watch.exe`，并把最后一条命令写成一行。若 namespace 已登录，可直接运行 `relay-watch`。TDL 账号必须加入源频道，并有目标频道的发帖权限。私有频道可先用同一 namespace 运行 `tdl -n relay-pilot chat ls`，再填列表中的频道原始正整数 ID。
-
-</details>
-
-首次启动会从源频道当前游标开始，等日志出现 `source baseline saved` 后再发布测试帖。重启时继续使用同一个 `--state` 文件及其相邻的 `state.db.receipts` 目录。有完整 Telegram 回执的帖子会去重。若发送开始后缺少完整回执，日志会列出待核对的源帖 ID，供查看目标频道是否已收到。进程会继续处理其他任务。
+TDL 按源相册的实际成员整组发布，并根据 Telegram 回执保存每项消息的目标 ID。明确限流时按服务端期限重试。发送开始后回执缺失的任务进入「待核对」。历史目标帖若由其他账号发布，编辑任务会保留供管理员核对。
 
 | 验收项 | 测试频道上的操作与预期 |
 | --- | --- |
 | 实时监听 | 发布一条带唯一标记的纯文字，确认目标频道收到一条副本。 |
-| 断线补拉 | 停止监听后发布两条不同的文字，用同一状态文件启动，确认两条各出现一次。 |
+| 断线补拉 | 停止 Bot 容器后发布两条不同的文字，使用同一数据卷重新启动，确认两条各出现一次。 |
 | 相册整组复制 | 一次发布三张带标记的照片，确认目标频道只有一组，成员数量和顺序一致。 |
 | 重启去重 | 等日志确认相册已发送，再重启两次并发布一条新帖，确认旧帖没有重复，新帖出现一次。 |
+| 编辑同步 | 修改已复制源帖的正文，确认目标帖在原消息 ID 上更新。 |
 
 ## 下载暂存
 
@@ -124,9 +91,9 @@ Bot 和 WebUI 的「任务队列」可按「全部」「转发」「下载」「
 
 WebUI 的「转发记录 → 清空转发记录…」可在确认后清空所有管理员共用的本地转发记录。
 
-- 自动转发、手动转发和批量转发通过 Kurigram 读取并发布。遇到 Telegram 明确的禁转回执后，被拒绝的消息或相册进入 TDL Clone。权限不足、限流、超时或回执缺失仍按各自规则处理。
-- 文件下载与禁转回退共用 TDL 队列。每完成一个文件就归还 TDL 执行权，让已排队的禁转回退先执行。等待 TDL 时，Kurigram 的原生转发和编辑仍可继续。
-- 编辑同步沿用原发布账号。Kurigram 帖用原 Kurigram 会话编辑，TDL Clone 帖用原 TDL 账号编辑。
+- 自动任务由 TDL Clone 发布。手动和批量任务继续使用现有 Bot、Kurigram 和 TDL 路径。
+- 文件下载与 TDL Clone 共用 TDL 执行队列。下载每完成一个文件就释放执行权，让其他任务运行。
+- 编辑同步按发帖账号和已保存的目标消息 ID 原地更新。
 
 ### 自动转发待核对与占位帖
 

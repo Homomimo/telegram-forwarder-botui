@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"time"
 
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
@@ -21,11 +24,87 @@ type Relay struct {
 	EditTarget int
 	Members    []int
 	BeforeSend func() error
+	IntentPath string
+	Publisher  *tg.Client
 }
 
-func (f *Forwarder) relayBeforeSend() error {
-	if relay := f.opts.Relay; relay != nil && relay.BeforeSend != nil {
-		return relay.BeforeSend()
+func (f *Forwarder) relayPublishClient(ctx context.Context, elem Elem) *tg.Client {
+	if relay := f.opts.Relay; relay != nil && relay.Publisher != nil {
+		return relay.Publisher
+	}
+	return f.forwardClient(ctx, elem)
+}
+
+func (f *Forwarder) relayPublishError(sendErr error) error {
+	relay := f.opts.Relay
+	if relay == nil || relay.IntentPath == "" {
+		return sendErr
+	}
+	rpc, ok := tgerr.As(sendErr)
+	if !ok || (rpc.Type != "FLOOD_WAIT" && rpc.Type != "FLOOD_PREMIUM_WAIT" && rpc.Type != "SLOWMODE_WAIT") {
+		return sendErr
+	}
+	file, err := os.OpenFile(relay.IntentPath+".rejected", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return sendErr
+	}
+	defer file.Close()
+	if json.NewEncoder(file).Encode(map[string]any{"token": relay.Token, "wait": rpc.Argument,
+		"at": time.Now().Unix(), "slow": rpc.Type == "SLOWMODE_WAIT"}) == nil {
+		_ = file.Sync()
+	}
+	return sendErr
+}
+
+func (f *Forwarder) relayBeforeSend(ctx context.Context, elem Elem) error {
+	relay := f.opts.Relay
+	if relay == nil {
+		return nil
+	}
+	if relay.BeforeSend != nil {
+		if err := relay.BeforeSend(); err != nil {
+			return err
+		}
+	}
+	if relay.IntentPath != "" {
+		if relay.EditTarget == 0 && len(relay.Members) > 1 {
+			api := f.opts.Pool.Default(ctx)
+			peer := elem.From().InputPeer()
+			anchor, err := tutil.GetSingleMessage(ctx, api, peer, elem.Msg().ID)
+			if err != nil {
+				return err
+			}
+			if anchor == nil {
+				return fmt.Errorf("album anchor is no longer available")
+			}
+			current, err := tutil.GetGroupedMessages(ctx, api, peer, anchor)
+			if err != nil {
+				return err
+			}
+			if err := relay.Validate(elem, current); err != nil {
+				return err
+			}
+		}
+		file, err := os.OpenFile(relay.IntentPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if _, err := file.WriteString(relay.Token); err != nil {
+			return err
+		}
+		if err := file.Sync(); err != nil {
+			return err
+		}
+		// Sync the directory entry before a Linux publisher can issue an RPC.
+		if runtime.GOOS != "windows" {
+			dir, err := os.Open(filepath.Dir(relay.IntentPath))
+			if err != nil {
+				return err
+			}
+			defer dir.Close()
+			return dir.Sync()
+		}
 	}
 	return nil
 }
@@ -51,7 +130,7 @@ func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
 	if _, ok := elem.To().InputPeer().(*tg.InputPeerChannel); !ok {
 		return fmt.Errorf("relay destination must be a channel")
 	}
-	if _, isAlbum := elem.Msg().GetGroupedID(); r.BeforeSend != nil && isAlbum && len(grouped) < 2 {
+	if _, isAlbum := elem.Msg().GetGroupedID(); r.EditTarget == 0 && (r.BeforeSend != nil || r.IntentPath != "") && isAlbum && len(grouped) < 2 {
 		return fmt.Errorf("relay watch requires complete album membership")
 	}
 	ids := []int{elem.Msg().ID}
@@ -171,8 +250,11 @@ func (f *Forwarder) relayEdit(ctx context.Context, elem Elem, convert func(*tg.M
 		return fmt.Errorf("unsupported edit media %T", msg.Media)
 	}
 	req.SetFlags()
-	if _, err = client.MessagesEditMessage(ctx, req); err != nil && !tgerr.Is(err, "MESSAGE_NOT_MODIFIED") {
-		return fmt.Errorf("edit existing message: %w", err)
+	if err := f.relayBeforeSend(ctx, elem); err != nil {
+		return err
+	}
+	if _, err = f.relayPublishClient(ctx, elem).MessagesEditMessage(ctx, req); err != nil && !tgerr.Is(err, "MESSAGE_NOT_MODIFIED") {
+		return fmt.Errorf("edit existing message: %w", f.relayPublishError(err))
 	}
 	return r.Write(elem, []int{msg.ID}, []int{r.EditTarget}, "edit")
 }

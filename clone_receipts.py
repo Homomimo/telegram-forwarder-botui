@@ -81,8 +81,10 @@ def prepare_clone(data, binary, job, request):
              "--relay-members", ",".join(map(str, request.ids))]
     if target is not None:
         args += ["--relay-edit-target", str(target)]
-        if request.actor:
-            args += ["--relay-actor", str(request.actor)]
+    if request.actor:
+        args += ["--relay-actor", str(request.actor)]
+    if getattr(request, "durable_intent", False):
+        args += ["--relay-intent", str(attempt / "intent")]
     (attempt / "request.json").write_text(json.dumps({
         "job": job["id"], "token": token, "channel": request.channel, "dest": job["dest"],
         "members": request.ids, "target": target, "actor": request.actor,

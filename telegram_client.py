@@ -252,6 +252,9 @@ class RelayClient:
         for update_type in (*_NEW_MESSAGES, *_EDITED_MESSAGES, *_CALLBACKS):
             self._client.dispatcher.update_parsers.pop(update_type, None)
         self._client.add_handler(RawUpdateHandler(self._handle_update))
+        self._init_channel_monitor()
+
+    def _init_channel_monitor(self):
         self._handlers = {}
         self._albums: dict[tuple[int, int], _PendingAlbum] = {}
         self._album_tasks: set[asyncio.Task] = set()
@@ -804,16 +807,7 @@ class RelayClient:
         return True
 
     async def disconnect(self):
-        self._closing = True
-        self._startup_since = None
-        recoveries = [state.recovery for state in self._channel_updates.values() if state.recovery is not None]
-        if self._cursor_restore is not None:
-            recoveries.append(self._cursor_restore)
-            self._cursor_restore = None
-        for task in recoveries:
-            task.cancel()
-        await asyncio.gather(*recoveries, return_exceptions=True)
-        self._channel_updates.clear()
+        await self._stop_channel_monitor()
         try:
             if self._client.is_initialized:
                 await self._client.terminate(clear_handlers=False)
@@ -829,6 +823,18 @@ class RelayClient:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             self._albums.clear()
+
+    async def _stop_channel_monitor(self):
+        self._closing = True
+        self._startup_since = None
+        recoveries = [state.recovery for state in self._channel_updates.values() if state.recovery is not None]
+        if self._cursor_restore is not None:
+            recoveries.append(self._cursor_restore)
+            self._cursor_restore = None
+        for task in recoveries:
+            task.cancel()
+        await asyncio.gather(*recoveries, return_exceptions=True)
+        self._channel_updates.clear()
 
     async def run_until_disconnected(self):
         # Kurigram reconnects internally. Only report a disconnect after its

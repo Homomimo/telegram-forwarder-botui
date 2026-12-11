@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
-from launch import read_tdl_watch_route
 from telegram_client import RelayClient
+from tdl_monitor import TDLMonitor
 
 
 class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
@@ -22,28 +22,30 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                        USER_SESSION_STRING='fake-session-secret', USER_SESSION_FILE='private-session-location',
                        MONITOR_MAP_RETENTION_DAYS=0).start()
 
-    def test_tdl_watch_route_is_opt_in_and_uses_raw_channel_ids(self):
-        path = Path(app.MONITOR_MAP_FILE).parent / 'settings.json'
-        self.assertIsNone(read_tdl_watch_route(path, app.numeric_channel))
-        path.write_text(f'{{"source":"-100{SOURCE}","target":{TARGET}}}', "utf-8")
-        self.assertEqual(read_tdl_watch_route(path, app.numeric_channel), (SOURCE, TARGET))
-        path.write_text(f'{{"source":{SOURCE},"target":{SOURCE}}}', "utf-8")
-        with self.assertRaises(SystemExit):
-            read_tdl_watch_route(path, app.numeric_channel)
-
-    def test_tdl_watch_excludes_legacy_automatic_routes_that_could_repeat(self):
-        other = SOURCE + 9
-        self.bot.tdl_watch_route = SOURCE, TARGET
-        self.bot.monitor_chat_ids = [SOURCE, TARGET, other]
+    def test_tdl_owns_automatic_listener_and_preserves_configured_routes(self):
+        self.bot.tdl_monitor = monitor = TDLMonitor(self.bot, Path(app.MONITOR_MAP_FILE).parent)
+        monitor._actor = 42
+        monitor.process = SimpleNamespace(returncode=None)
+        self.bot.monitor_chat_ids = [SOURCE]
         self.bot.target_chat_id = TARGET
-        self.assertFalse(self.bot.has_monitor_chat_id(SOURCE))
-        self.assertFalse(self.bot.has_monitor_chat_id(TARGET))
-        self.assertTrue(self.bot.has_monitor_chat_id(other))
-        self.assertEqual(self.bot.automatic_target(other), TARGET)
-        self.bot.strict_pairs = True
-        self.bot.channel_pairs = {SOURCE: (TARGET, True, 0), other: (SOURCE, True, 0)}
-        self.assertIsNone(self.bot.automatic_target(other))
-        self.assertEqual(self.bot._configured_monitor_routes(None, [], self.bot.channel_pairs, True), {})
+        with patch.object(self.bot.client, 'watch_channels') as watch:
+            self.bot.register_monitor_events(self.bot.client, fallback=True)
+        self.assertFalse(watch.call_args.args[0](SOURCE))
+        self.bot.register_monitor_events(monitor, tdl=True)
+        self.assertTrue(monitor._watches_channel(SOURCE))
+        self.assertEqual(self.bot.automatic_target(SOURCE), TARGET)
+        self.assertEqual(self.bot.automatic_listener_status(), 'TDL 已连接')
+
+    def test_tdl_upgrade_seeds_latest_channel_cursor_without_rewinding(self):
+        journal = self.bot.task_queue.journal
+        journal.save_channel_pts('bot:1', SOURCE, 12, 50)
+        journal.save_channel_pts('user:2', SOURCE, 13, 51)
+        journal.seed_tdl_channel_cursors('tdl:42')
+        self.assertEqual(journal.channel_pts('tdl:42', SOURCE), 13)
+        self.assertEqual(journal.channel_post_id('tdl:42', SOURCE), 51)
+        journal.save_channel_pts('user:2', SOURCE, 14, 52)
+        journal.seed_tdl_channel_cursors('tdl:42')
+        self.assertEqual(journal.channel_pts('tdl:42', SOURCE), 13)
 
     async def test_successful_startup_is_ordered_and_reports_empty_queue(self):
         with self.assertLogs(app.logger, 'INFO') as logs:

@@ -13,6 +13,7 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 func TestReceiptIDsUseRandomIDInsteadOfResponseOrder(t *testing.T) {
@@ -244,5 +245,35 @@ func TestRelayWatchClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
 	relay.BeforeSend = func() error { ready = true; return nil }
 	if err := f.forwardMessage(t.Context(), elem, group...); err != nil || sends != 1 {
 		t.Fatalf("album clone failed: sends=%d error=%v", sends, err)
+	}
+}
+
+func TestAutomaticRelayOnlyRecordsExplicitRateLimitAsRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "intent")
+	f := New(Options{Relay: &Relay{IntentPath: path, Token: "attempt"}})
+	transport := errors.New("response lost")
+	if f.relayPublishError(transport) != transport {
+		t.Fatal("transport failure changed")
+	}
+	if _, err := os.Stat(path + ".rejected"); !os.IsNotExist(err) {
+		t.Fatalf("unknown send was mistaken for a rejection: %v", err)
+	}
+	limit := tgerr.New(420, "SLOWMODE_WAIT_45")
+	if f.relayPublishError(limit) != limit {
+		t.Fatal("explicit rejection changed")
+	}
+	raw, err := os.ReadFile(path + ".rejected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marker struct {
+		Token string
+		Wait  int
+		At    int64
+		Slow  bool
+	}
+	if err := json.Unmarshal(raw, &marker); err != nil || marker.Token != "attempt" ||
+		marker.Wait != 45 || !marker.Slow || marker.At <= 0 {
+		t.Fatalf("invalid rejection marker %s: %v", raw, err)
 	}
 }

@@ -97,7 +97,7 @@ function accountCards() {
         i ? "kurigramLogin" : "tdlLogin",
         saved ? "重新扫码登录" : "扫码登录",
       );
-      return `<div class="authcard"><div class="cardhead"><span class="authmark">${i ? "KG" : "TD"}</span>${tag(saved ? "on" : "off", saved ? "会话已保存" : "未配置")}</div><h3>${i ? "Kurigram 用户会话" : "TDL 转发账号"}</h3><p class="hint">${i ? "可用于频道监听、转发和编辑。Bot 具备相应频道权限时，可直接使用 Bot 会话。" : "用于文件下载、禁转回退和编辑由 TDL Clone 发布的目标帖。容器已内置 TDL。"}</p>${i ? `<p class="note">监听状态：${esc(s.listener_status)}</p>` : ""}${saved ? "<small>会话已保存不代表授权有效；失效后可重新扫码。</small>" : ""}<div class="card-actions">${action}</div></div>`;
+      return `<div class="authcard"><div class="cardhead"><span class="authmark">${i ? "KG" : "TD"}</span>${tag(saved ? "on" : "off", saved ? "会话已保存" : "未配置")}</div><h3>${i ? "Kurigram 用户会话" : "TDL 转发账号"}</h3><p class="hint">${i ? "用于手动任务的频道访问和发布。" : "用于自动监听、频道转发、编辑同步和文件下载。"}</p>${i ? "" : `<p class="note">监听状态：${esc(s.listener_status)}</p>`}${saved ? "<small>会话已保存不代表授权有效；失效后可重新扫码。</small>" : ""}<div class="card-actions">${action}</div></div>`;
     })
     .join("")}</div></section>`;
 }
@@ -1141,7 +1141,7 @@ async function pollLogin(my, flow, title) {
         loginTicket = null;
         modal(
           title,
-          `<p>${esc(v.error || { done: title.includes("Kurigram") ? "会话已保存，正在自动启动监听。请查看工作台设置中的监听状态。" : "已授权，会话已保存在本容器的数据卷。", expired: "登录已超时，请重新开始。", cancelled: "登录已取消。" }[v.phase])}</p>`,
+          `<p>${esc(v.error || { done: title.includes("Kurigram") ? "会话已保存。" : "已授权。可在工作台设置中查看 TDL 监听状态。", expired: "登录已超时，请重新开始。", cancelled: "登录已取消。" }[v.phase])}</p>`,
           null,
           null,
         );
