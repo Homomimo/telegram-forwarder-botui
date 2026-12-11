@@ -345,8 +345,12 @@ class TaskJournal:
                 db.executemany('DELETE FROM jobs WHERE id=?', ids)
 
     def discard_held_edit(self, job_id):
+        return bool(self.discard_held_edits([job_id]))
+
+    def discard_held_edits(self, job_ids):
         with self.open() as db:
-            return bool(db.execute("DELETE FROM jobs WHERE id=? AND state='early'", (job_id,)).rowcount)
+            return db.execute("DELETE FROM jobs WHERE state='early' AND id IN (SELECT value FROM json_each(?))",
+                              (json.dumps(job_ids),)).rowcount
 
     def held_edit(self, key):
         return self.open().execute(

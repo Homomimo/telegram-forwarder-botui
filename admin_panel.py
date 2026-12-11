@@ -20,7 +20,7 @@ from channel_input import parse_reference
 from file_staging import MAX_DOWNLOAD_LINKS, MAX_DOWNLOAD_RANGE, PAGE_SIZE as FILE_PAGE_SIZE, parse_link, size_label
 from forward_records import PAGE_SIZE, history_list, history_detail
 from forward_records import post_url
-from queue_view import QUEUE_FILTERS, QUEUE_ICONS, download_row, forward_task, queue_excerpt, unified_queue
+from queue_view import QUEUE_CLEANUP_LABELS, QUEUE_FILTERS, QUEUE_ICONS, download_row, forward_task, queue_excerpt, unified_queue
 from task_journal import SyncWriteDeferred
 import update_bridge
 from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
@@ -80,7 +80,6 @@ CHANNEL_INPUT_TITLES = {
     'pair-edit': '🔀 更改配对目标',
 }
 DANGERS = {
-    'reviewclear': (('/queue', 'done', 'all'), '从列表移除全部待核对记录。不会删除频道消息，也不会重新发送。'),
     'logclear': (('/flog', 'clear'), '清空全部本地转发记录。不会删除频道消息或同步映射。'),
     'mapclear': (('clear_mappings',), '清理全部已确认的源帖映射。源帖和目标帖会保留，'
                  '已清理的对应关系将无法用于自动编辑同步或手动同步，已复制的帖子不会因此重发。'),
@@ -530,15 +529,9 @@ class AdminPanel:
                 await self._file_job(s, int(job))
             else:
                 await self._forward_job(s, int(job))
-        elif action.startswith('queue-review:'):
-            job = action.partition(':')[2]
-            await self._confirm(s, ('/queue', 'done', job),
-                                f'标记转发 #{job} 已核对。请先检查目标频道。')
-        elif action.startswith('queue-clear-held:'):
-            job = int(action.rsplit(':', 1)[1])
-            await self._confirm(s, ('clear-held-edit', job),
-                                '清理这条等待记录吗？清理后，Bot 就不会再为这条记录补同步。'
-                                '原帖、目标帖和其他任务都会保留。', ok_label='确认清理')
+        elif action.startswith(('queue-cleanup:', 'queue-cleanup-preview:')):
+            verb, selected, page, mask = action.split(':')
+            await self._queue_cleanup(s, selected, int(page), int(mask), preview=verb.endswith('-preview'))
         elif action.startswith('repair:'):
             _, verb, job = action.split(':')
             await self._review_action(s, verb, int(job))
@@ -1197,8 +1190,7 @@ class AdminPanel:
         actions = []
         if selected in ('all', 'forward'):
             actions.append(('⏹ 停止任务…', 'ask:stop'))
-        if selected in ('all', 'forward', 'review'):
-            actions.append(('✅ 清空待核对…', 'ask:reviewclear'))
+        actions.append(('清理…', f'queue-cleanup:{selected}:{page}:0'))
         if actions:
             rows.append(actions)
         if selected in ('all', 'download') and view['downloads_configured']:
@@ -1222,6 +1214,32 @@ class AdminPanel:
         s.stage = f'queue:{selected}:{page}'
         return True
 
+    async def _queue_cleanup(self, s, selected, page, mask, *, preview=False):
+        scope = f'{selected}:{page}'
+        categories = [kind for bit, kind in enumerate(QUEUE_CLEANUP_LABELS) if mask & (1 << bit)]
+        if preview:
+            candidates, snapshot = self.bot.task_queue.queue_cleanup(categories)
+            total = sum(map(len, candidates.values()))
+            detail = '\n'.join(f'{QUEUE_CLEANUP_LABELS[kind]} {len(ids)} 项' for kind, ids in candidates.items())
+            back = f'queue-cleanup:{scope}:{mask}'
+            if not total:
+                await self._screen(s, detail + '\n\n当前所选范围没有可清理的记录。', [[('返回选择', back)]])
+                return
+            if 'placeholder' in categories:
+                detail += '\n\n清理占位帖待核对会结束对应任务的补齐。'
+            if 'held' in categories:
+                detail += '\n\n清理待映射编辑会放弃这次等待同步。'
+            await self._confirm(s, ('queue-cleanup', selected, page, snapshot, *categories),
+                                f'共清理 {total} 项\n{detail}\n\n频道帖子和已确认的映射会保留。',
+                                ok_label='确认清理', cancel_action=back)
+            return
+        rows = [[(f'{"☑" if kind in categories else "☐"} {label}', f'queue-cleanup:{scope}:{mask ^ (1 << bit)}')]
+                for bit, (kind, label) in enumerate(QUEUE_CLEANUP_LABELS.items())]
+        if categories:
+            rows.append([('预览清理数量', f'queue-cleanup-preview:{scope}:{mask}')])
+        rows.append([('⬅️ 返回队列', f'queue:{scope}')])
+        await self._screen(s, '清理任务队列\n\n选择一项或多项，再预览清理数量。', rows)
+
     async def _forward_job(self, s, job, *, replace_panel=False):
         task = forward_task(self.bot, job)
         back_label = '⬅️ 返回源帖映射' if s.queue_return.startswith('mappings:') else '⬅️ 返回队列'
@@ -1243,7 +1261,6 @@ class AdminPanel:
                     '比如，原帖刚发出就改了，首次转发可能还在排队。',
                 '', '找到对应的目标帖后，Bot 会把原帖的最新内容同步过去。',
             ))
-            controls.append(('清理这条待映射编辑…', f'queue-clear-held:{job}'))
         elif task['bucket'] == 'review':
             review = self.journal.review(job)
             marker = (self.bot.review_placeholders.get(job)
@@ -1277,8 +1294,6 @@ class AdminPanel:
                     if (not marker or marker['phase'] == 'new') and not task['confirmed'] and (
                             self.bot.review_placeholders.enabled(review['target_chat_id'])):
                         controls.append(('确认缺失…' if not marker else '重试创建占位帖…', f'repair:missing:{job}'))
-            if not self.journal.review_held(job):
-                controls.append(('标记已核对…', f'queue-review:{job}'))
         elif task['progress']:
             lines.append(task['progress'])
         if task['status'] == '等待相册补齐':
@@ -1751,7 +1766,7 @@ class AdminPanel:
 
     async def _confirm(self, s, cmd, detail, *, event=None, ok_label='确认执行', cancel_action='cancel'):
         s.command, s.guard = cmd, self._snapshot(cmd)
-        cancel_label = '⬅️ 取消并返回' if cmd[0] in ('/export_range', 'update', 'review-repair') else '取消'
+        cancel_label = '⬅️ 取消并返回' if cmd[0] in ('/export_range', 'update', 'review-repair', 'queue-cleanup') else '取消'
         text = f'⚠️ 待确认 · 尚未执行\n\n{detail}\n\n请在 5 分钟内选择「{ok_label}」或「{cancel_label}」。'
         rows = [[(ok_label, 'confirm'), (cancel_label, cancel_action)]]
         if event is not None:
@@ -1828,7 +1843,7 @@ class AdminPanel:
             except ValueError as exc:
                 await result(f'⚠️ {exc}')
             except (errors.RPCError, OSError, TimeoutError, sqlite3.Error):
-                logger.warning('补齐任务 #%s 未完成', job, exc_info=True)
+                logger.warning('占位任务 #%s 的操作未完成', job, exc_info=True)
                 await result('⚠️ 暂未确认操作结果，请回到待核对任务查看。')
             else:
                 await result(f'✅ {notice}')
@@ -1868,13 +1883,19 @@ class AdminPanel:
             else:
                 await result(f'✅ 已清理 {removed} 条源帖映射。')
             return
-        if cmd[0] == 'clear-held-edit':
+        if cmd[0] == 'queue-cleanup':
+            selected, page, snapshot, *categories = cmd[1:]
             try:
-                self.bot.task_queue.clear_held_edit(cmd[1])
-                notice = '已清理这条等待记录。'
+                removed = await self.bot.task_queue.confirm_queue_cleanup(categories, snapshot)
             except ValueError as exc:
                 notice = str(exc)
-            await self._queue_panel(s, 'held', int(s.queue_return.rsplit(':', 1)[1]), notice=notice)
+            except (sqlite3.Error, OSError):
+                logger.warning('队列清理未全部完成', exc_info=True)
+                notice = '清理未全部完成，请重新预览。'
+            else:
+                detail = '、'.join(f'{QUEUE_CLEANUP_LABELS[kind]} {count} 项' for kind, count in removed.items())
+                notice = f'已清理 {sum(removed.values())} 项（{detail}）。'
+            await self._queue_panel(s, selected, page, notice=notice)
             return
         if cmd[0] == 'set-mapping-retention':
             days, previous, page = cmd[1:]

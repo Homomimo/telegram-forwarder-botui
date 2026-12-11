@@ -9,6 +9,7 @@ from forward_records import post_channel_url, post_url
 MODE_LABELS = {'clone': '手动转发', 'export_range': '批量转发',
                'monitor_copy': '自动复制', 'monitor_edit': '自动编辑'}
 QUEUE_FILTERS = {'all': '全部', 'forward': '转发', 'download': '下载', 'review': '待核对', 'held': '待映射编辑'}
+QUEUE_CLEANUP_LABELS = {'review': '普通待核对', 'placeholder': '占位帖待核对', 'held': '待映射编辑'}
 FORWARD_STATES = {'current_task': '执行中', 'tdl_steps': '等待 TDL', 'queued': '排队中', 'retry': '定时重试',
                   'albums': '收集相册', 'peer': '等待频道实体', 'store': '等待映射库'}
 DOWNLOAD_STATES = {'pending': '排队中', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
@@ -53,12 +54,16 @@ def review_row(bot, row, evidence=None, *, held):
         count = ' <相册实际项数>' if row.get('grouped_id') is not None else ''
         reason = '旧频道游标缺少消息边界' if row['boundary_review'] == 'gap' else f'发布时间与{action}同秒'
         hint = f'{reason}。核实原帖后，在 Telegram Bot 发送 /queue confirm {row["job_id"]}{count}。'
+    job = row['job_id']
+    active = any(task.job_id == job for task in bot.task_queue.active_tasks())
+    can_dismiss_placeholder = (held and not active and not row.get('boundary_review')
+                               and row.get('mode') == 'monitor_copy' and bot.review_placeholders.get(job) is not None)
     return dict(type='forward', id=row['job_id'], label=mode_label(row.get('mode')),
                 status='待核对', bucket='review', source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=row['link'],
                 target_posts=target_posts, confirmed=sum(mid > 0 for _, mid in members) if members else None,
                 count=len(members) if members else None, progress='',
-                can_resolve=not held and row['job_id'] != getattr(bot.task_queue.current_task, 'job_id', None),
+                can_resolve=not held and not active, can_dismiss_placeholder=can_dismiss_placeholder,
                 resolution_hint=hint)
 
 

@@ -36,6 +36,8 @@ def init_db(db):
                'job INTEGER PRIMARY KEY, source INTEGER NOT NULL, target INTEGER NOT NULL, '
                'mid INTEGER, phase TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(target,mid))')
     db.execute('CREATE INDEX IF NOT EXISTS review_markers_channels ON review_markers(source,target)')
+    db.execute("CREATE INDEX IF NOT EXISTS review_markers_dismissed ON review_markers(source,target) "
+               "WHERE phase='dismissed'")
 
 
 def marker_text(job):
@@ -85,7 +87,7 @@ class ReviewPlaceholders:
 
     def find(self, source, message, target):
         return unpack(self.db.execute(
-            "SELECT * FROM review_markers WHERE source=? AND target=? AND phase!='done' "
+            "SELECT * FROM review_markers WHERE source=? AND target=? AND phase NOT IN ('done','dismissed') "
             "AND EXISTS (SELECT 1 FROM json_each(payload,'$.members') WHERE value=?) ORDER BY job LIMIT 1",
             (source, target, message),
         ).fetchone())
@@ -138,6 +140,23 @@ class ReviewPlaceholders:
     def require_idle(self, task):
         if self.bot.task_queue.active_copy(task):
             raise ValueError('该源帖仍有投递操作在执行，请等回执后再核对。')
+
+    async def dismiss_review(self, task):
+        lock = self.target_lock(task)
+        if lock.locked():
+            raise ValueError('该目标频道正在处理占位任务，请稍后再试。')
+        async with lock:
+            if self.bot._stopping:
+                raise ValueError('Bot 正在停止，请稍后重试。')
+            self.require_idle(task)
+            record = self.get(task.job_id)
+            if (not record or task.boundary_review or not self.journal.review(task.job_id)
+                    or not self.journal.review_held(task.job_id)):
+                raise ValueError('该占位任务已离开待核对队列，请刷新。')
+            if record['phase'] not in ('done', 'dismissed'):
+                # Persist the decision before removing the queue entry, so restart cannot retry publication.
+                self.change(record, 'dismissed', grouped_id=task.grouped_id)
+            self.journal.finish_held_review(task.job_id)
 
     def claim(self, task, phase='new', *, state='review'):
         self.journal.hold_review(task, state=state)
@@ -352,6 +371,8 @@ class ReviewPlaceholders:
             record = self.get(task.job_id)
             if not record or not record['mid']:
                 raise ValueError('没有可补齐的占位帖。')
+            if record['phase'] == 'dismissed':
+                raise ValueError('该占位任务已移出待核对队列。')
             if record['phase'] in ('ready', 'link_pending'):
                 fixed = task.ready_at if task.retry_ready_at is None else task.retry_ready_at
                 ready_at = max(record.get('retry_at', 0), fixed)
@@ -552,7 +573,7 @@ class ReviewPlaceholders:
                     raise ValueError('该消息无法确认为原账号发出的占位帖。')
                 self.change(record, 'ready', mid=target_mid)
                 return '已绑定已有占位帖。'
-            if record and record['phase'] in ('editing', 'link_pending', 'done'):
+            if record and record['phase'] in ('editing', 'link_pending', 'done', 'dismissed'):
                 raise ValueError('该任务需从占位详情核对原地编辑或更新链接。')
             if record and record['mid'] == target_mid:
                 raise ValueError('请提供正式目标帖的链接。')
