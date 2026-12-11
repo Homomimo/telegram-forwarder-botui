@@ -60,9 +60,28 @@ Bot 首页的「📡 频道管理」集中显示默认目标、监听频道数�
 
 ## TDL 单路自动转发试运行
 
-`relay-watch` 直接使用 TDL 登录会话，监听一个广播频道并把新帖复制到另一个广播频道。试运行从命令行配置频道和查看日志。为试运行使用独立的 TDL namespace，并让这对测试频道只由一个转发进程处理。
+`relay-watch` 随 Bot + WebUI 镜像提供。启用后由 Bot 容器自动启动和重拉起，使用 TDL 监听一个广播频道并复制到另一个广播频道。先选两个专用测试频道。若它们已用于旧的自动转发，请先等旧任务处理完。
 
-在源码根目录执行以下命令。构建需要 Python 3.11+ 和 Go 1.25.8，`tdl-pilot-src` 应为空目录或尚不存在。
+在当前 Bot 容器里建立监听会话。新会话使用挂载在 `/data` 下的账号目录，与 WebUI 现有的下载和回退会话独立。下例使用默认容器名 `telegram-forwarder-bot`。
+
+```sh
+docker exec -u 10001:10001 telegram-forwarder-bot sh -c 'umask 077; mkdir -p /data/tdl-watch/home'
+docker exec -it -u 10001:10001 -e HOME=/data/tdl-watch/home telegram-forwarder-bot tdl -n relay-pilot login -T qr
+docker exec -u 10001:10001 -e HOME=/data/tdl-watch/home telegram-forwarder-bot tdl -n relay-pilot chat ls
+```
+
+TDL 账号必须已加入源频道，并有目标频道的发帖权限。从列表取两个频道的原始数字 ID，在挂载到 `/data` 的目录下保存 `tdl-watch/settings.json`，将其中 ID 换成测试频道的 ID，再重启 Bot 容器。
+
+```json
+{"source": 1234567890, "target": 1234567891}
+```
+
+容器日志会显示监听状态，游标和发送回执保存在 `/data/tdl-watch/`。试运行的两端不参与 Kurigram 自动监听，Kurigram 也不会把自动任务发入试运行源频道。试运行队列通过日志查看。移走配置文件并重启容器可停用试运行。
+
+<details>
+<summary>从源码构建并验证命令</summary>
+
+在源码根目录运行。构建需要 Python 3.11+ 和 Go 1.25.8。
 
 ```sh
 python3 tdl_patch/build.py ../tdl-pilot-src
@@ -74,6 +93,8 @@ go -C ../tdl-pilot-src build -buildvcs=false -o ../tdl-relay-watch .
 ```
 
 Windows PowerShell 中使用 `python`，将构建输出及执行路径改为 `../tdl-relay-watch.exe`，并把最后一条命令写成一行。若 namespace 已登录，可直接运行 `relay-watch`。TDL 账号必须加入源频道，并有目标频道的发帖权限。私有频道可先用同一 namespace 运行 `tdl -n relay-pilot chat ls`，再填列表中的频道原始正整数 ID。
+
+</details>
 
 首次启动会从源频道当前游标开始，等日志出现 `source baseline saved` 后再发布测试帖。重启时继续使用同一个 `--state` 文件及其相邻的 `state.db.receipts` 目录。有完整 Telegram 回执的帖子会去重。若发送开始后缺少完整回执，日志会列出待核对的源帖 ID，供查看目标频道是否已收到。进程会继续处理其他任务。
 

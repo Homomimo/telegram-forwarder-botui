@@ -2682,6 +2682,7 @@ class TelegramBot:
         self._user_monitor_watch: Optional[asyncio.Task] = None
         self.console_data = None
         self.tdl = TDLDownloader()
+        self.tdl_watch_route: Optional[tuple[int, int]] = None
         self.target_chat_id: Optional[int] = TARGET_CHAT_ID
         self.monitor_chat_ids: list[int] = MONITOR_CHAT_IDS.copy()
         self.channel_pairs: dict[int, tuple[int, bool, int]] = {}  # source -> (target, enabled, since)
@@ -2766,6 +2767,8 @@ class TelegramBot:
 
     def has_monitor_chat_id(self, chat_id: int) -> bool:
         normalized_chat_id = self.normalize_source_chat_id(chat_id)
+        if self.tdl_watch_route and normalized_chat_id in self.tdl_watch_route:
+            return False
         if self.strict_pairs:
             pair = self.channel_pairs.get(normalized_chat_id)
             return bool(pair and pair[1])
@@ -3101,16 +3104,25 @@ class TelegramBot:
         return utils.get_raw_peer_id(self.target_chat_id)
 
     def automatic_target(self, source: int) -> Optional[int]:
+        if self.tdl_watch_route and source in self.tdl_watch_route:
+            return None
         if not self.strict_pairs:
-            return self.monitor_target_channel_id()
-        pair = self.channel_pairs.get(source)
-        return pair[0] if pair and pair[1] else None
+            target = self.monitor_target_channel_id()
+        else:
+            pair = self.channel_pairs.get(source)
+            target = pair[0] if pair and pair[1] else None
+        return None if self.tdl_watch_route and target == self.tdl_watch_route[0] else target
 
     def _configured_monitor_routes(self, target, sources, pairs, strict):
         if strict:
-            return {source: (strict, target, since) for source, (target, enabled, since) in pairs.items() if enabled}
-        target = self.normalize_source_chat_id(target) if target else None
-        return {self.normalize_source_chat_id(source): (strict, target, 0) for source in sources}
+            routes = {source: (strict, target, since) for source, (target, enabled, since) in pairs.items() if enabled}
+        else:
+            target = self.normalize_source_chat_id(target) if target else None
+            routes = {self.normalize_source_chat_id(source): (strict, target, 0) for source in sources}
+        if self.tdl_watch_route:
+            routes = {source: route for source, route in routes.items()
+                      if source not in self.tdl_watch_route and route[1] != self.tdl_watch_route[0]}
+        return routes
 
     async def _admit_monitor(self, event, source, target, ids, *, mode, epoch, route_revision,
                              grouped_id=None, album_member=False, boundary_review=None):

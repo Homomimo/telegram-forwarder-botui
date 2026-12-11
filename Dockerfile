@@ -1,9 +1,29 @@
 # syntax=docker/dockerfile:1
-# Supplies the receipted TDL build and its corresponding source.
-FROM ghcr.io/homomimo/telegram-forwarder-web@sha256:596d0b2fb7648d4827fef791742c262687950684a3571324d80b49ab8fe999d7
+# Reuse the pinned runtime and build the bundled TDL from this checkout.
+ARG RELAY_RUNTIME=ghcr.io/homomimo/telegram-forwarder-web@sha256:596d0b2fb7648d4827fef791742c262687950684a3571324d80b49ab8fe999d7
+FROM --platform=$BUILDPLATFORM ${RELAY_RUNTIME} AS tdl-source
 USER 0:0
-# Keep the bundled TDL and discard the upstream web application.
-RUN rm -rf /app && mkdir /app
+COPY tdl_patch/ /build/tdl_patch/
+RUN python /build/tdl_patch/build.py /build/tdl-source
+
+FROM --platform=$BUILDPLATFORM golang:1.25.8-bookworm@sha256:4557cf171e3cdf5053a298d5171b1a5f5734d920260c25f22c79e94760eb2084 AS tdl-build
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src
+COPY --from=tdl-source /build/tdl-source/ ./
+ENV CGO_ENABLED=0
+RUN go test ./cmd ./core/forwarder ./core/relaywatch \
+    && GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false \
+        -ldflags '-s -w -X github.com/iyear/tdl/pkg/consts.Version=0.20.4-relay2' -o /out/tdl .
+
+FROM ${RELAY_RUNTIME}
+USER 0:0
+# Replace the bundled binary and its corresponding source. Drop the upstream web application.
+RUN rm -rf /app /usr/share/doc/tdl/source /usr/share/doc/tdl/patch && mkdir /app
+COPY --from=tdl-build /out/tdl /usr/local/bin/tdl
+COPY --from=tdl-source /build/tdl-source/ /usr/share/doc/tdl/source/
+COPY --from=tdl-source /build/tdl-source/LICENSE /usr/share/doc/tdl/LICENSE
+COPY tdl_patch/ /usr/share/doc/tdl/patch/
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip uninstall -y Telethon && python -m pip install --no-cache-dir -r requirements.txt
