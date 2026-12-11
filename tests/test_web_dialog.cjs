@@ -63,6 +63,7 @@ test("queue cleanup previews selected counts before sending confirmation", async
   let selected = [];
   context.FormData = class { *[Symbol.iterator]() { yield* selected; } };
   vm.runInContext('notify = () => {}; handlers.queueCleanup();', context);
+  assert.equal(select("#mt").textContent, "清理任务队列");
   assert.match(select("#fields").innerHTML, /普通待核对.*占位帖待核对.*待映射编辑/);
   await select("#form").onsubmit({ preventDefault() {} });
   assert.equal(calls.length, 0);
@@ -94,6 +95,8 @@ test("held reviews point to the Bot and the queue has one cleanup entry", async 
     'renderQueue({ items: [auditItem], counts: {}, pages: 1 }, (_, rows) => rows.join(""))', context,
   );
   assert.equal(list().match(/data-act="queueCleanup"/g).length, 1);
+  await vm.runInContext('page = "jobs"; s = { tasks: { items: [auditItem], counts: {}, pages: 1 } }; draw();', context);
+  assert.match(select("#page").innerHTML, /data-act="queueCleanup"[^>]*>清理任务队列<\/button>/);
   await vm.runInContext('page = "jobs"; queueDetail("forward:24");', context);
   assert.doesNotMatch(select("#fields").innerHTML, /data-act="resolve"/);
   assert.match(select("#fields").innerHTML, /Telegram Bot.*补齐占位帖/);
