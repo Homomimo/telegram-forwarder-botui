@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
+from launch import read_tdl_watch_route
 from telegram_client import RelayClient
 
 
@@ -20,6 +21,29 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         patch.multiple(app, API_ID=123, API_HASH='fake-api-secret', BOT_TOKEN='fake-token-secret',
                        USER_SESSION_STRING='fake-session-secret', USER_SESSION_FILE='private-session-location',
                        MONITOR_MAP_RETENTION_DAYS=0).start()
+
+    def test_tdl_watch_route_is_opt_in_and_uses_raw_channel_ids(self):
+        path = Path(app.MONITOR_MAP_FILE).parent / 'settings.json'
+        self.assertIsNone(read_tdl_watch_route(path, app.numeric_channel))
+        path.write_text(f'{{"source":"-100{SOURCE}","target":{TARGET}}}', "utf-8")
+        self.assertEqual(read_tdl_watch_route(path, app.numeric_channel), (SOURCE, TARGET))
+        path.write_text(f'{{"source":{SOURCE},"target":{SOURCE}}}', "utf-8")
+        with self.assertRaises(SystemExit):
+            read_tdl_watch_route(path, app.numeric_channel)
+
+    def test_tdl_watch_excludes_legacy_automatic_routes_that_could_repeat(self):
+        other = SOURCE + 9
+        self.bot.tdl_watch_route = SOURCE, TARGET
+        self.bot.monitor_chat_ids = [SOURCE, TARGET, other]
+        self.bot.target_chat_id = TARGET
+        self.assertFalse(self.bot.has_monitor_chat_id(SOURCE))
+        self.assertFalse(self.bot.has_monitor_chat_id(TARGET))
+        self.assertTrue(self.bot.has_monitor_chat_id(other))
+        self.assertEqual(self.bot.automatic_target(other), TARGET)
+        self.bot.strict_pairs = True
+        self.bot.channel_pairs = {SOURCE: (TARGET, True, 0), other: (SOURCE, True, 0)}
+        self.assertIsNone(self.bot.automatic_target(other))
+        self.assertEqual(self.bot._configured_monitor_routes(None, [], self.bot.channel_pairs, True), {})
 
     async def test_successful_startup_is_ordered_and_reports_empty_queue(self):
         with self.assertLogs(app.logger, 'INFO') as logs:

@@ -219,6 +219,8 @@ async def serve(data):
     except ValueError as exc:
         raise SystemExit(f"[启动/WebUI] {exc}") from None
     bot = core.TelegramBot()
+    watch_dir = data / "tdl-watch"
+    bot.tdl_watch_route = read_tdl_watch_route(watch_dir / "settings.json", core.numeric_channel)
     bot.console_data = data
     if downloads := mounted_downloads():
         if not os.access(downloads, os.R_OK | os.W_OK | os.X_OK):
@@ -275,6 +277,8 @@ async def serve(data):
     ]
     if update_bridge.enabled(bot.admin_panel.update_root):
         tasks.append(asyncio.create_task(notify_update_result(bot, data)))
+    if bot.tdl_watch_route is not None:
+        tasks.append(asyncio.create_task(run_tdl_watch(bot.tdl.tdl_path, watch_dir, bot.tdl_watch_route)))
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -288,6 +292,56 @@ async def serve(data):
         await asyncio.to_thread(server.shutdown)
         server.server_close()
     return bot.restart_requested
+
+
+def read_tdl_watch_route(path, numeric_channel):
+    try:
+        settings = json.loads(path.read_text("utf-8"))
+        source = numeric_channel(str(settings["source"]))
+        target = numeric_channel(str(settings["target"]))
+        if source is None or target is None or source == target:
+            raise ValueError
+    except FileNotFoundError:
+        return None
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        raise SystemExit("[启动/TDL 监听] settings.json 需要两个不同的频道数字 ID。") from exc
+    return source, target
+
+
+async def run_tdl_watch(binary, directory, route):
+    source, target = route
+    home = directory / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
+    env = {**os.environ, "HOME": str(home)}
+    command = [
+        binary, "-n", "relay-pilot", "--reconnect-timeout", "0", "--disable-progress-ps",
+        "relay-watch", "--source", str(source), "--target", str(target),
+        "--state", str(directory / "state.db"),
+    ]
+    logger.info("[启动/TDL 监听] 来源 %s → 目标 %s", source, target)
+    while True:
+        try:
+            process = await asyncio.create_subprocess_exec(*command, env=env)
+        except OSError as exc:
+            logger.warning("[TDL 监听] 启动失败（%s），30 秒后重试。", type(exc).__name__)
+        else:
+            try:
+                status = await process.wait()
+            finally:
+                if process.returncode is None:
+                    try:
+                        process.send_signal(signal.SIGINT if sys.platform != "win32" else signal.SIGTERM)
+                        await asyncio.wait_for(process.wait(), 8)
+                    except ProcessLookupError:
+                        pass
+                    except TimeoutError:
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                        await process.wait()
+            logger.warning("[TDL 监听] 已退出（%s），30 秒后重试。", status)
+        await asyncio.sleep(30)
 
 
 if __name__ == "__main__":

@@ -5,3 +5,5 @@
 !*.py
 !static/
 !static/**
+!tdl_patch/
+!tdl_patch/**
