@@ -97,6 +97,36 @@ test("mapping retention explains the starting date and validates the number", ()
   assert.deepEqual(messages, ["请输入 0 到 36500 之间的整数。", ""]);
 });
 
+test("a pending mapping links to the placeholder and opens the review task", async () => {
+  const requests = [];
+  const { select, context } = loadWorkbench(async (url) => {
+    if (!url.startsWith("/api/queue-task?")) return new Promise(() => {});
+    requests.push(url);
+    return { ok: true, json: async () => ({
+      id: 24, type: "forward", label: "自动复制", status: "待核对", bucket: "review",
+      resolution_hint: "在 Telegram Bot 补齐占位帖。",
+    }) };
+  });
+  context.URLSearchParams = URLSearchParams;
+  vm.runInContext(`
+    page = "mappings";
+    s = {};
+    mappings = {
+      page: 1, pages: 1, total: 1, confirmed_total: 0, retention_days: 7,
+      rows: [{ source_message: 42, source_label: "来源", source_url: "https://t.me/c/1234567890/42",
+               target_message: 581, target_label: "目标", target_url: "https://t.me/c/1098765432/581",
+               placeholder_job: 24 }],
+    };
+    draw();
+  `, context);
+  assert.match(select("#page").innerHTML, /https:\/\/t\.me\/c\/1098765432\/581/);
+  assert.match(select("#page").innerHTML, /data-act="queueDetail" data-id="forward:24"[^>]*>占位帖待补齐/);
+  assert.doesNotMatch(select("#page").innerHTML, /data-act="clearMappings"/);
+  await vm.runInContext('handlers.queueDetail("forward:24");', context);
+  assert.deepEqual(requests, ["/api/queue-task?type=forward&id=24"]);
+  assert.match(select("#fields").innerHTML, /在 Telegram Bot 补齐占位帖/);
+});
+
 test("automatic sync settings list each target interval and the global wait", () => {
   const { select, context } = loadWorkbench();
   vm.runInContext(`

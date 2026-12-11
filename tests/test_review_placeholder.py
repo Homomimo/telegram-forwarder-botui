@@ -658,6 +658,11 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
     async def test_album_is_sent_once_even_if_writing_back_the_link_fails(self):
         task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
         self.assertEqual(self.sent, ['marker'])
+        pending = await self.bot.list_monitor_mappings(1)
+        self.assertEqual((pending['total'], pending['confirmed_total']), (2, 0))
+        self.assertEqual([(row['source_message'], row['target_message'], row['placeholder_job'])
+                          for row in pending['rows']], [(12, 581, task.job_id), (13, 581, task.job_id)])
+        self.assertEqual({row['target_url'] for row in pending['rows']}, {f'https://t.me/c/{TARGET}/581'})
         self.reject_native = False
         self.fail_link = True
         with self.assertRaises(TimeoutError):
@@ -665,6 +670,10 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.get(task.job_id)['phase'], 'link_pending')
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 12, TARGET), (600, True))
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 13, TARGET), (601, True))
+        confirmed = await self.bot.list_monitor_mappings(1)
+        self.assertEqual((confirmed['total'], confirmed['confirmed_total']), (2, 2))
+        self.assertEqual({(row['target_message'], row['placeholder_job']) for row in confirmed['rows']},
+                         {(600, None), (601, None)})
         self.fail_link = False
         await self.service.repair(self.bot.review_copy_task(task.job_id))
         self.assertEqual(self.sent, ['marker', 'album'])

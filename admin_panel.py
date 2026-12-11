@@ -253,11 +253,12 @@ class AdminPanel:
         page, pages = result['page'], result['pages']
         days = result['retention_days']
         retention = f'保留 {days} 天' if days else '永久保留'
-        lines = ['自动复制的源帖映射', '查看已确认自动复制的源帖及其对应的目标帖。点击链接可打开对应消息。',
+        lines = ['自动复制的源帖映射', '占位帖发出后显示为待补齐。可打开任务，确认后手动补齐。',
                  f'当前{retention}', f"第 {page}/{pages} 页 · 共 {result['total']} 条"]
         for row in result['rows']:
             links = []
-            for side, label in (('source', '源帖'), ('target', '目标帖')):
+            target_label = '占位帖' if row['placeholder_job'] else '目标帖'
+            for side, label in (('source', '源帖'), ('target', target_label)):
                 message = row[f'{side}_message']
                 channel = escape(row[f'{side}_label'])
                 url = row[f'{side}_url']
@@ -272,7 +273,9 @@ class AdminPanel:
         if page < pages:
             navigation.append(('下一页', f'mappings:{page + 1}'))
         buttons = [navigation] if navigation else []
-        if result['total']:
+        pending_jobs = dict.fromkeys(row['placeholder_job'] for row in result['rows'] if row['placeholder_job'])
+        buttons.extend([(f'待补齐任务 #{job}', f'mapping-marker:{page}:{job}')] for job in pending_jobs)
+        if result['confirmed_total']:
             buttons.append([('🗑 清理全部映射…', 'ask:mapclear')])
         buttons.append([('设置映射保留天数…', f'mapretention:{page}')])
         buttons.append([('🔄 刷新', f'mappings:{page}'), *BACK])
@@ -547,6 +550,10 @@ class AdminPanel:
         elif action.startswith('mappings:'):
             text, rows = await self.mappings_view(int(action.partition(':')[2]))
             await self._screen(s, text, rows, parse_mode='html')
+        elif action.startswith('mapping-marker:'):
+            _, page, job = action.split(':')
+            s.queue_return = f'mappings:{page}'
+            await self._forward_job(s, int(job))
         elif action.startswith('mapretention:'):
             await self._mapping_retention_input(s, int(action.split(':')[1]))
         elif action == 'channels':
@@ -1217,7 +1224,8 @@ class AdminPanel:
 
     async def _forward_job(self, s, job, *, replace_panel=False):
         task = forward_task(self.bot, job)
-        back = [('⬅️ 返回队列', s.queue_return)]
+        back_label = '⬅️ 返回源帖映射' if s.queue_return.startswith('mappings:') else '⬅️ 返回队列'
+        back = [(back_label, s.queue_return)]
         if not task:
             await self._screen(s, '任务已离开当前队列，请返回刷新。', [back], replace=replace_panel)
             return
