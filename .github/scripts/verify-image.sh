@@ -26,7 +26,8 @@ docker run --rm --network none --entrypoint python \
 docker run --rm --network none --entrypoint sh "$image" \
   -ec 'tdl forward --help | grep -q -- "--relay-edit-target"
        tdl relay-watch --help | grep -q -- "--state"
-       test -f /usr/share/doc/tdl/source/cmd/relay_watch.go'
+       tdl relay-listen --help | grep -q -- "Serve channel updates"
+       test -f /usr/share/doc/tdl/source/cmd/relay_listen.go'
 # Production must fail closed without Telegram credentials, even on an isolated network.
 if output=$(timeout 30s docker run --rm --network none "$image" 2>&1); then
   echo "Image started without required credentials" >&2

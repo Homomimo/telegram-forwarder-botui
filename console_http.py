@@ -151,9 +151,7 @@ class Console:
                 sources=bot.monitor_chat_ids,
                 pairing=bot.pairing_state(),
                 accounts=accounts.summary(self.data),
-                listener_status="用户会话已连接"
-                if bot.is_user_monitor_active()
-                else "仅 Bot / 用户会话未连接",
+                listener_status=bot.automatic_listener_status(),
             )
         if op in ('download-history', 'clear-download-history'):
             check(owner is not None, '请重新登录工作台')

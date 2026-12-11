@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 
 from pyrogram import errors
 from pyrogram.raw import functions, types
@@ -358,6 +359,9 @@ class ReviewPlaceholders:
                     raise SyncWriteDeferred(ready_at)
             if record['phase'] == 'link_pending':
                 return await self.update_marker_link(record, task)
+            if self.bot.tdl_monitor is not None and (
+                    record['phase'] == 'ready' or record.get('auto_tdl_attempt')):
+                return await self.repair_tdl(task, record)
             if record['phase'] not in ('ready', 'editing'):
                 raise ValueError('上次发布结果仍待核对，请先核对并绑定已有目标帖。')
             client, target = await self.original_publisher(record)
@@ -382,6 +386,62 @@ class ReviewPlaceholders:
             source, posts = await self.source(task, client, record)
             post, = posts
             return await self.repair_single(task, record, client, source, target, post)
+
+    async def repair_tdl(self, task, record):
+        queue = self.bot.task_queue
+        attempt = record.get('auto_tdl_attempt')
+        if not attempt:
+            actor = self.bot.tdl_monitor.account_id
+            if actor is None:
+                raise SyncWriteDeferred(time.time() + 5)
+            client, target = await self.original_publisher(record)
+            current = await client.get_messages(target, ids=record['mid'])
+            if not current or current.raw_text != marker_text(record['job']) or media_key(current) != 'text':
+                raise ValueError('占位帖已被修改或不可读，未发布源帖。')
+            ids = record['members']
+            observed = None
+            if record['album']:
+                queue.require_album_boundary_confirmation(task, ids)
+                reader, peer = await self.bot.monitor_album_reader(task)
+                observed, posts = await queue.read_album_snapshot(
+                    task, reader, peer, expected=ids, confirm_extra=True,
+                )
+                ids = [post.id for post in posts]
+            if self.confirmed_members(task):
+                raise ValueError('已有送达记录，请核对并绑定正式目标帖。')
+            maps = self.bot.monitor_message_map()
+            for mid in ids:
+                state = maps.copy_state(record['source'], mid, record['target']).value
+                if state == 'completed' or (mid not in record['members'] and state != 'pending'):
+                    raise ValueError('已有送达或待核对成员，请核对目标频道。')
+            async with queue.tdl_step(task):
+                if record['album']:
+                    queue.require_album_boundary_confirmation(task, ids)
+                    if queue.observed_album_ids(task).union(record['members']) != observed:
+                        raise AlbumNotReady('占位补齐准备期间相册成员已变化')
+                edit = record['mid'] if not record['album'] and record['actor'] == actor else None
+                clone = replace(task, message_ids=ids, auto_tdl_attempt=None)
+                command = relay_delivery.prepare_automatic_clone(
+                    self.bot, clone, actor, dict.fromkeys(ids, 0), edit_target=edit,
+                )
+                with self.sync_write(task, forwarding=edit is None):
+                    record = self.change(record, 'publishing', members=ids, auto_tdl_attempt=clone.auto_tdl_attempt)
+                    await self.bot.tdl._run_command(command)
+                attempt = record['auto_tdl_attempt']
+        clone = replace(task, message_ids=record['members'], auto_tdl_attempt=attempt)
+        try:
+            pairs = relay_delivery.recover_automatic_clone(self.bot, clone)
+        except relay_delivery.TDLRateLimited as exc:
+            queue.journal.save_sync_wait(task.target_chat_id, exc.ready_at, exc.at, forwarding=exc.forwarding)
+            self.change(record, 'ready', auto_tdl_attempt=None)
+            raise SyncWriteDeferred(exc.ready_at, forwarding=exc.forwarding) from exc
+        if pairs is None:
+            self.change(record, 'ready', auto_tdl_attempt=None)
+            raise SyncWriteDeferred(time.time() + 5)
+        record = await self.finish(task, record, pairs, f'tdl:{pairs.actor}')
+        if record['phase'] == 'link_pending':
+            return await self.update_marker_link(record, task)
+        return post_url(record['target'], record['mid'])
 
     async def confirm_edit(self, task, record, current):
         if not current or fingerprint(current, media_key(current)) != record['fingerprint']:

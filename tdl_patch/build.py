@@ -45,14 +45,18 @@ def edit(file, before, after, count=1):
     path.write_text(text.replace(before, after), encoding='utf-8')
 
 
-edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayWatch(),')
+edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayWatch(), NewRelayListen(),')
 edit('cmd/forward.go', '\treturn cmd\n', '''\tcmd.Flags().StringVar(&opts.RelayReceipt, "relay-receipt", "", "Web: API receipt file (exclusive create)")
 \tcmd.Flags().StringVar(&opts.RelayToken, "relay-token", "", "Web: receipt correlation token")
 \tcmd.Flags().IntSliceVar(&opts.RelayMembers, "relay-members", nil, "Web: exact source message IDs")
 \tcmd.Flags().IntVar(&opts.RelayEditTarget, "relay-edit-target", 0, "Web: edit this existing target message only")
 \tcmd.Flags().Int64Var(&opts.RelayActor, "relay-actor", 0, "Web: required original sending account")
+\tcmd.Flags().StringVar(&opts.RelayIntent, "relay-intent", "", "Web: durable marker created immediately before publishing")
 \treturn cmd
 ''')
+edit('app/forward/forward.go', '\t"github.com/gotd/td/telegram/peers"\n',
+     '\t"github.com/gotd/td/telegram/peers"\n\t"github.com/gotd/td/tg"\n')
+edit('app/forward/forward.go', '\t"strings"\n', '\t"strings"\n\t"strconv"\n')
 edit('app/forward/forward.go', '\tDesc   bool\n', '''\tDesc   bool
 \tRelayReceipt string
 \tRelayToken string
@@ -60,6 +64,7 @@ edit('app/forward/forward.go', '\tDesc   bool\n', '''\tDesc   bool
 \tRelayEditTarget int
 \tRelayActor int64
 \tRelayBeforeSend func() error
+\tRelayIntent string
 ''')
 edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\tvar relay *forwarder.Relay
 \tif opts.RelayReceipt != "" {
@@ -72,12 +77,31 @@ edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\t
 \t\tfile, err := os.OpenFile(opts.RelayReceipt, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 \t\tif err != nil { return err }
 \t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(file))
-\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, BeforeSend: opts.RelayBeforeSend}
-\t} else if opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayBeforeSend != nil {
+\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, BeforeSend: opts.RelayBeforeSend, IntentPath: opts.RelayIntent}
+\t\tif opts.RelayIntent != "" {
+\t\t\tpublisher, err := c.Pool(1)
+\t\t\tif err != nil { return err }
+\t\t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(publisher))
+\t\t\trelay.Publisher = tg.NewClient(publisher)
+\t\t}
+\t} else if opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayBeforeSend != nil || opts.RelayIntent != "" {
 \t\treturn fmt.Errorf("web relay options require --relay-receipt")
 \t}
 \tfw := forwarder.New(forwarder.Options{
 \t\tRelay: relay,''')
+edit('app/forward/forward.go', '\tdialogs, err := collectDialogs(ctx, opts.From, opts.Desc)', '''\tif opts.RelayIntent != "" {
+\t\tif len(opts.From) != 1 { return fmt.Errorf("automatic relay requires one source link") }
+\t\tpath, ok := strings.CutPrefix(opts.From[0], "https://t.me/c/")
+\t\tif !ok { return fmt.Errorf("automatic relay requires a raw channel link") }
+\t\tsource, _, _ := strings.Cut(path, "/")
+\t\tmanager := peers.Options{Storage: storage.NewPeers(kvd)}.Build(pool.Default(ctx))
+\t\tfor _, raw := range []string{source, opts.To} {
+\t\t\tid, err := strconv.ParseInt(raw, 10, 64)
+\t\t\tif err != nil || id <= 0 { return fmt.Errorf("invalid automatic relay channel ID") }
+\t\t\tif _, err := tutil.ResolveRelayChannel(ctx, manager, id); err != nil { return err }
+\t\t}
+\t}
+\tdialogs, err := collectDialogs(ctx, opts.From, opts.Desc)''')
 edit('core/forwarder/forwarder.go', '\tProgress Progress\n', '\tProgress Progress\n\tRelay *Relay\n')
 # Strict mode must not swallow errors or partially degrade an album to text.
 edit('core/forwarder/forwarder.go', '\t\t\tif err != nil {\n\t\t\t\tcontinue\n\t\t\t}',
@@ -116,15 +140,23 @@ edit('core/forwarder/forwarder.go', '\t\tif _, err := f.forwardClient(ctx, elem)
      '\t\tupdates, err := f.forwardClient(ctx, elem).MessagesSendMedia(ctx, req)\n\t\tif err != nil { return errors.Wrap(err, "send single media") }\n\t\treturn f.relaySent(elem, updates, []int{elem.Msg().ID}, []int64{req.RandomID})')
 for rpc in ('MessagesSendMessage', 'MessagesSendMultiMedia', 'MessagesSendMedia'):
     indent = '\t\t\t\t' if rpc == 'MessagesSendMultiMedia' else '\t\t'
-    send = f'{indent}updates, err := f.forwardClient(ctx, elem).{rpc}'
-    edit('core/forwarder/forwarder.go', send, f'{indent}if err := f.relayBeforeSend(); err != nil {{ return err }}\n{send}')
+    send = f'{indent}updates, err := f.forwardClient(ctx, elem).{rpc}(ctx, req)\n{indent}if err != nil {{ return errors.Wrap(err, "'
+    publish = f'{indent}updates, err := f.relayPublishClient(ctx, elem).{rpc}(ctx, req)\n'
+    edit('core/forwarder/forwarder.go', send,
+         f'{indent}if err := f.relayBeforeSend(ctx, elem); err != nil {{ return err }}\n{publish}'
+         f'{indent}if err != nil {{ return errors.Wrap(f.relayPublishError(err), "')
 edit('core/util/tutil/tutil.go', 'for i := 0; it.Next(ctx) && i < batchSize; i++ {',
      'for i := 0; i < batchSize && it.Next(ctx); i++ {')
 edit('core/util/tutil/tutil.go', '\t// reverse messages from oldest to latest',
      '\tif err := it.Err(); err != nil { return nil, err }\n\n\t// reverse messages from oldest to latest')
+edit('core/tmedia/photo.go', '\tsize := sizes[len(sizes)-1]',
+     '\tif len(sizes) == 0 { return "", 0, false }\n\tsize := sizes[len(sizes)-1]')
+edit('core/tmedia/photo.go', '\t\treturn s.Type, s.Sizes[len(s.Sizes)-1], true',
+     '\t\tif len(s.Sizes) == 0 { return "", 0, false }\n\t\treturn s.Type, s.Sizes[len(s.Sizes)-1], true')
 for name in ('relay.go', 'relay_test.go'):
     shutil.copy2(PATCH / name, root / 'core/forwarder' / name)
-for name in ('relay_watch.go', 'relay_watch_test.go'):
+for name in ('relay_watch.go', 'relay_watch_test.go', 'relay_listen.go'):
     shutil.copy2(PATCH / name, root / 'cmd' / name)
+shutil.copy2(PATCH / 'channel_cache.go', root / 'core/util/tutil' / 'channel_cache.go')
 shutil.copytree(PATCH / 'relaywatch', root / 'core' / 'relaywatch')
 print('Applied verified TDL source patch:', REV)

@@ -14,7 +14,7 @@ FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'g
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
           'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding', 'boundary_review',
-          'last_edit_at', 'manual_review_album')
+          'last_edit_at', 'manual_review_album', 'auto_tdl_attempt')
 
 
 class SyncWriteDeferred(Exception):
@@ -129,6 +129,19 @@ class TaskJournal:
         row = self.open().execute('SELECT CASE WHEN pts=0 AND bootstrap_since IS NOT NULL THEN NULL ELSE pts END '
                                   'FROM channel_update_pts WHERE listener=? AND channel=?', (listener, channel)).fetchone()
         return row[0] if row else None
+
+    def seed_tdl_channel_cursors(self, listener):
+        # A channel's PTS belongs to the channel, independently of the previous listener.
+        with self.open() as db:
+            db.execute("""
+                INSERT OR IGNORE INTO channel_update_pts(listener, channel, pts, post_id, bootstrap_since)
+                SELECT ?, channel, pts, post_id, bootstrap_since FROM (
+                    SELECT *, row_number() OVER (
+                        PARTITION BY channel ORDER BY pts DESC, post_id DESC, bootstrap_since
+                    ) AS priority
+                    FROM channel_update_pts WHERE listener <> ?
+                ) WHERE priority = 1
+            """, (listener, listener))
 
     def channel_cursors(self, listener):
         return self.open().execute(
