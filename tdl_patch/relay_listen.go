@@ -27,6 +27,7 @@ type listenRequest struct {
 	Source    int64  `json:"source"`
 	PTS       int    `json:"pts"`
 	IDs       []int  `json:"ids"`
+	Offset    int    `json:"offset"`
 }
 
 type listenMessage struct {
@@ -41,6 +42,7 @@ type listenPage struct {
 	PTS      int             `json:"pts"`
 	Final    bool            `json:"final"`
 	Top      *int            `json:"top,omitempty"`
+	Next     int             `json:"next,omitempty"`
 	Messages []listenMessage `json:"messages"`
 }
 
@@ -62,6 +64,7 @@ func NewRelayListen() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			opts.ReportFloodWait = true
 			opts.UpdateHandler = telegram.UpdateHandlerFunc(func(_ context.Context, updates tg.UpdatesClass) error {
 				for _, source := range listenChangedChannels(updates) {
 					select {
@@ -123,8 +126,9 @@ func NewRelayListen() *cobra.Command {
 							reply.Result = &page
 						} else {
 							// Bound the retry without exposing access hashes or account data.
-							wait, _ := tgerr.AsFloodWait(err)
-							reply.Retry = int(wait / time.Second)
+							if wait, limited := tgerr.AsFloodWait(err); limited {
+								reply.Retry = max(1, int(wait/time.Second))
+							}
 						}
 						if err := out.Encode(reply); err != nil {
 							return err
@@ -265,6 +269,34 @@ func listenQuery(ctx context.Context, manager *peers.Manager, channels map[int64
 		}
 		for _, m := range messages.GetMessages() {
 			add(m, 0)
+		}
+	case "history":
+		if req.Offset < 0 || req.Offset >= 1<<31 {
+			return page, fmt.Errorf("invalid history offset")
+		}
+		response, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+			Peer: channel.InputPeer(), OffsetID: req.Offset, Limit: 100,
+		})
+		if err != nil {
+			return page, err
+		}
+		history, ok := response.AsModified()
+		if !ok {
+			return page, fmt.Errorf("missing history")
+		}
+		messages := history.GetMessages()
+		for _, m := range messages {
+			id := m.GetID()
+			if id <= 0 || (req.Offset != 0 && id >= req.Offset) {
+				continue
+			}
+			if page.Next == 0 || id < page.Next {
+				page.Next = id
+			}
+			add(m, 0)
+		}
+		if len(messages) != 0 && page.Next == 0 {
+			return page, fmt.Errorf("history cursor did not advance")
 		}
 	default:
 		return page, fmt.Errorf("unknown listener operation")

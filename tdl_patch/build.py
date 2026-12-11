@@ -46,6 +46,30 @@ def edit(file, before, after, count=1):
 
 
 edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayWatch(), NewRelayListen(),')
+for file in ('pkg/tclient/tclient.go', 'core/tclient/tclient.go'):
+    edit(file, '\tUpdateHandler    telegram.UpdateHandler\n',
+         '\tUpdateHandler    telegram.UpdateHandler\n\tReportFloodWait bool\n')
+edit('pkg/tclient/tclient.go', '\t\tUpdateHandler:    o.UpdateHandler,',
+     '\t\tUpdateHandler:    o.UpdateHandler,\n\t\tReportFloodWait: o.ReportFloodWait,')
+edit('core/tclient/tclient.go', 'append(NewDefaultMiddlewares(ctx, o.ReconnectTimeout), o.Middlewares...)',
+     'append(newMiddlewares(ctx, o.ReconnectTimeout, o.ReportFloodWait), o.Middlewares...)')
+edit('core/tclient/tclient.go', '''func NewDefaultMiddlewares(ctx context.Context, timeout time.Duration) []telegram.Middleware {
+	return []telegram.Middleware{
+		recovery.New(ctx, newBackoff(timeout)),
+		retry.New(5),
+		floodwait.NewSimpleWaiter(),
+	}
+}''', '''func NewDefaultMiddlewares(ctx context.Context, timeout time.Duration) []telegram.Middleware {
+	return newMiddlewares(ctx, timeout, false)
+}
+
+func newMiddlewares(ctx context.Context, timeout time.Duration, reportFloodWait bool) []telegram.Middleware {
+	middlewares := []telegram.Middleware{recovery.New(ctx, newBackoff(timeout)), retry.New(5)}
+	if !reportFloodWait {
+		middlewares = append(middlewares, floodwait.NewSimpleWaiter())
+	}
+	return middlewares
+}''')
 edit('cmd/forward.go', '\treturn cmd\n', '''\tcmd.Flags().StringVar(&opts.RelayReceipt, "relay-receipt", "", "Web: API receipt file (exclusive create)")
 \tcmd.Flags().StringVar(&opts.RelayToken, "relay-token", "", "Web: receipt correlation token")
 \tcmd.Flags().IntSliceVar(&opts.RelayMembers, "relay-members", nil, "Web: exact source message IDs")
@@ -158,5 +182,6 @@ for name in ('relay.go', 'relay_test.go'):
 for name in ('relay_watch.go', 'relay_watch_test.go', 'relay_listen.go'):
     shutil.copy2(PATCH / name, root / 'cmd' / name)
 shutil.copy2(PATCH / 'channel_cache.go', root / 'core/util/tutil' / 'channel_cache.go')
+shutil.copy2(PATCH / 'listener_rate_test.go', root / 'core/tclient' / 'listener_rate_test.go')
 shutil.copytree(PATCH / 'relaywatch', root / 'core' / 'relaywatch')
 print('Applied verified TDL source patch:', REV)

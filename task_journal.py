@@ -61,6 +61,7 @@ class TaskJournal:
                                'AND current.bootstrap_since IS NULL),0)')
                 if 'stopped_at' not in stop_columns:
                     db.execute('ALTER TABLE channel_stop_pts ADD COLUMN stopped_at INTEGER')
+                db.execute('CREATE TABLE IF NOT EXISTS tdl_channel_stops (channel INTEGER PRIMARY KEY, stopped_at INTEGER NOT NULL)')
                 db.execute('CREATE TABLE IF NOT EXISTS manual_members(job INTEGER, source INTEGER, result INTEGER, '
                            'PRIMARY KEY(job,source))')
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panels(bot INTEGER, owner INTEGER, mid INTEGER, '
@@ -368,8 +369,14 @@ class TaskJournal:
             return self.open().execute(query + ' AND id=?', (job_id,)).fetchall()
         return self.open().execute(query + ' ORDER BY id DESC LIMIT ? OFFSET ?', (limit, offset)).fetchall()
 
-    def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=(), channel_cursors=()):
+    def cancel_waiters(self, current_id, timer_ids, stop_current=False, *, protected_ids=(),
+                       channel_cursors=(), tdl_sources=()):
         with self.open() as db:
+            if tdl_sources:
+                stopped_at = int(time.time())
+                db.executemany('INSERT INTO tdl_channel_stops VALUES(?,?) ON CONFLICT(channel) DO UPDATE '
+                               'SET stopped_at=max(stopped_at,excluded.stopped_at)',
+                               [(channel, stopped_at) for channel in tdl_sources])
             db.executemany('INSERT INTO channel_update_pts(listener,channel,pts) VALUES(?,?,?) '
                            'ON CONFLICT(listener,channel) DO UPDATE SET pts=excluded.pts, post_id=0 '
                            'WHERE excluded.pts > pts', channel_cursors)
@@ -404,6 +411,10 @@ class TaskJournal:
             db.executemany('UPDATE channel_update_pts SET bootstrap_since=NULL WHERE channel=? AND pts<=?',
                            [(channel, pts) for channel, pts in stops.items() if pts > 0])
             return stops
+
+    def tdl_stop_date(self, channel):
+        row = self.open().execute('SELECT stopped_at FROM tdl_channel_stops WHERE channel=?', (channel,)).fetchone()
+        return row[0] if row else None
 
     def reviewed_copy_ids(self, task):
         return {mid for (mid,) in self.open().execute(
