@@ -3,6 +3,7 @@ package forwarder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -172,5 +173,76 @@ func TestRelaySortsAlbumMembersBeforeSending(t *testing.T) {
 		if msg.ID != 42+i {
 			t.Fatal("album members are out of source order")
 		}
+	}
+}
+
+type relayTestProgress struct{}
+
+func (relayTestProgress) OnAdd(Elem)                  {}
+func (relayTestProgress) OnClone(Elem, ProgressState) {}
+func (relayTestProgress) OnDone(Elem, error)          {}
+
+func TestRelayWatchClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
+	group := make([]*tg.Message, 0, 3)
+	for id := 41; id <= 43; id++ {
+		photo := &tg.Photo{ID: int64(id), DCID: 1, Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "m", Size: 4}}}
+		media := &tg.MessageMediaPhoto{}
+		media.SetPhoto(photo)
+		message := &tg.Message{ID: id, Message: fmt.Sprint(id)}
+		message.SetMedia(media)
+		message.SetGroupedID(500)
+		group = append(group, message)
+	}
+
+	reject := errors.New("could not persist send intent")
+	ready, uploads, sends := false, 0, 0
+	client := tg.NewClient(relayTestInvoker(func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+		switch req := in.(type) {
+		case *tg.UploadGetFileRequest:
+			file := &tg.UploadFile{Bytes: []byte("data")}
+			if req.Offset != 0 {
+				file.Bytes = nil
+			}
+			out.(*tg.UploadFileBox).File = file
+		case *tg.UploadSaveFilePartRequest:
+			out.(*tg.BoolBox).Bool = &tg.BoolTrue{}
+		case *tg.MessagesUploadMediaRequest:
+			uploads++
+			out.(*tg.MessageMediaBox).MessageMedia = group[(uploads-1)%len(group)].Media
+		case *tg.MessagesSendMultiMediaRequest:
+			sends++
+			if !ready || len(req.MultiMedia) != len(group) {
+				return fmt.Errorf("invalid album send: ready=%v count=%d", ready, len(req.MultiMedia))
+			}
+			var updates []tg.UpdateClass
+			for i, item := range req.MultiMedia {
+				if item.Message != group[i].Message {
+					return fmt.Errorf("album caption out of order: %s", item.Message)
+				}
+				updates = append(updates, &tg.UpdateMessageID{RandomID: item.RandomID, ID: 100 + group[i].ID})
+			}
+			out.(*tg.UpdatesBox).Updates = &tg.Updates{Updates: updates}
+		default:
+			return fmt.Errorf("unexpected RPC %T", in)
+		}
+		return nil
+	}))
+	manager := peers.Options{}.Build(client)
+	elem := relayTestElem{from: manager.Channel(&tg.Channel{ID: 11}), to: manager.Channel(&tg.Channel{ID: 22}), msg: group[0], grouped: true}
+	file, err := os.Create(filepath.Join(t.TempDir(), "album.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	relay := &Relay{File: file, Token: "album", Actor: 77, Members: []int{41, 42, 43}}
+	f := New(Options{Pool: relayTestPool{client}, Progress: relayTestProgress{}, Threads: 1, Relay: relay})
+
+	relay.BeforeSend = func() error { return reject }
+	if err := f.forwardMessage(t.Context(), elem, group...); !errors.Is(err, reject) || sends != 0 {
+		t.Fatalf("send proceeded without persisted intent: sends=%d error=%v", sends, err)
+	}
+	relay.BeforeSend = func() error { ready = true; return nil }
+	if err := f.forwardMessage(t.Context(), elem, group...); err != nil || sends != 1 {
+		t.Fatalf("album clone failed: sends=%d error=%v", sends, err)
 	}
 }

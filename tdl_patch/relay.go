@@ -20,6 +20,14 @@ type Relay struct {
 	Actor      int64
 	EditTarget int
 	Members    []int
+	BeforeSend func() error
+}
+
+func (f *Forwarder) relayBeforeSend() error {
+	if relay := f.opts.Relay; relay != nil && relay.BeforeSend != nil {
+		return relay.BeforeSend()
+	}
+	return nil
 }
 
 type relayReceipt struct {
@@ -42,6 +50,9 @@ func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
 	}
 	if _, ok := elem.To().InputPeer().(*tg.InputPeerChannel); !ok {
 		return fmt.Errorf("relay destination must be a channel")
+	}
+	if _, isAlbum := elem.Msg().GetGroupedID(); r.BeforeSend != nil && isAlbum && len(grouped) < 2 {
+		return fmt.Errorf("relay watch requires complete album membership")
 	}
 	ids := []int{elem.Msg().ID}
 	if len(grouped) > 0 {

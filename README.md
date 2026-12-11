@@ -58,6 +58,32 @@ Bot 首页的「📡 频道管理」集中显示默认目标、监听频道数�
 
 列表有记录时，可选择「清理全部映射…」并确认。原帖和目标帖会保留，已复制的帖子仍会去重。清理后的旧帖失去编辑同步和手动同步所需的对应关系，新帖会继续建立映射。
 
+## TDL 单路自动转发试运行
+
+`relay-watch` 直接使用 TDL 登录会话，监听一个广播频道并把新帖复制到另一个广播频道。试运行从命令行配置频道和查看日志。为试运行使用独立的 TDL namespace，并让这对测试频道只由一个转发进程处理。
+
+在源码根目录执行以下命令。构建需要 Python 3.11+ 和 Go 1.25.8，`tdl-pilot-src` 应为空目录或尚不存在。
+
+```sh
+python3 tdl_patch/build.py ../tdl-pilot-src
+go -C ../tdl-pilot-src test ./cmd ./core/relaywatch ./core/forwarder
+go -C ../tdl-pilot-src build -buildvcs=false -o ../tdl-relay-watch .
+../tdl-relay-watch -n relay-pilot login -T qr
+../tdl-relay-watch -n relay-pilot --reconnect-timeout 0 --disable-progress-ps relay-watch \
+  --source @source_channel --target @target_channel --state ../relay-pilot/state.db
+```
+
+Windows PowerShell 中使用 `python`，将构建输出及执行路径改为 `../tdl-relay-watch.exe`，并把最后一条命令写成一行。若 namespace 已登录，可直接运行 `relay-watch`。TDL 账号必须加入源频道，并有目标频道的发帖权限。私有频道可先用同一 namespace 运行 `tdl -n relay-pilot chat ls`，再填列表中的频道原始正整数 ID。
+
+首次启动会从源频道当前游标开始，等日志出现 `source baseline saved` 后再发布测试帖。重启时继续使用同一个 `--state` 文件及其相邻的 `state.db.receipts` 目录。有完整 Telegram 回执的帖子会去重。若发送开始后缺少完整回执，日志会列出待核对的源帖 ID，供查看目标频道是否已收到。进程会继续处理其他任务。
+
+| 验收项 | 测试频道上的操作与预期 |
+| --- | --- |
+| 实时监听 | 发布一条带唯一标记的纯文字，确认目标频道收到一条副本。 |
+| 断线补拉 | 停止监听后发布两条不同的文字，用同一状态文件启动，确认两条各出现一次。 |
+| 相册整组复制 | 一次发布三张带标记的照片，确认目标频道只有一组，成员数量和顺序一致。 |
+| 重启去重 | 等日志确认相册已发送，再重启两次并发布一条新帖，确认旧帖没有重复，新帖出现一次。 |
+
 ## 下载暂存
 
 - 在 Bot 管理员首页打开「📥 下载暂存 → 按原帖链接下载」。可一次粘贴最多 20 条链接，用换行或空格分隔，支持不同频道。Bot 自动识别相册并去重，确认前显示链接数、频道数、相册数和文件数。有无效或无法读取的链接时会指出对应位置，修正后可重新提交。

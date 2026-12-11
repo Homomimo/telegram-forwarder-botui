@@ -45,6 +45,7 @@ def edit(file, before, after, count=1):
     path.write_text(text.replace(before, after), encoding='utf-8')
 
 
+edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayWatch(),')
 edit('cmd/forward.go', '\treturn cmd\n', '''\tcmd.Flags().StringVar(&opts.RelayReceipt, "relay-receipt", "", "Web: API receipt file (exclusive create)")
 \tcmd.Flags().StringVar(&opts.RelayToken, "relay-token", "", "Web: receipt correlation token")
 \tcmd.Flags().IntSliceVar(&opts.RelayMembers, "relay-members", nil, "Web: exact source message IDs")
@@ -58,6 +59,7 @@ edit('app/forward/forward.go', '\tDesc   bool\n', '''\tDesc   bool
 \tRelayMembers []int
 \tRelayEditTarget int
 \tRelayActor int64
+\tRelayBeforeSend func() error
 ''')
 edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\tvar relay *forwarder.Relay
 \tif opts.RelayReceipt != "" {
@@ -70,8 +72,8 @@ edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\t
 \t\tfile, err := os.OpenFile(opts.RelayReceipt, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 \t\tif err != nil { return err }
 \t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(file))
-\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers}
-\t} else if opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 {
+\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, BeforeSend: opts.RelayBeforeSend}
+\t} else if opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayBeforeSend != nil {
 \t\treturn fmt.Errorf("web relay options require --relay-receipt")
 \t}
 \tfw := forwarder.New(forwarder.Options{
@@ -112,6 +114,17 @@ edit('core/forwarder/forwarder.go', '\n\t\t\tlog.Debug("Can\'t convert forwarded
 \t\t\tlog.Debug("Can't convert forwarded media", zap.Error(err))''')
 edit('core/forwarder/forwarder.go', '\t\tif _, err := f.forwardClient(ctx, elem).MessagesSendMedia(ctx, req); err != nil {\n\t\t\treturn errors.Wrap(err, "send single media")\n\t\t}\n\t\treturn nil',
      '\t\tupdates, err := f.forwardClient(ctx, elem).MessagesSendMedia(ctx, req)\n\t\tif err != nil { return errors.Wrap(err, "send single media") }\n\t\treturn f.relaySent(elem, updates, []int{elem.Msg().ID}, []int64{req.RandomID})')
+for rpc in ('MessagesSendMessage', 'MessagesSendMultiMedia', 'MessagesSendMedia'):
+    indent = '\t\t\t\t' if rpc == 'MessagesSendMultiMedia' else '\t\t'
+    send = f'{indent}updates, err := f.forwardClient(ctx, elem).{rpc}'
+    edit('core/forwarder/forwarder.go', send, f'{indent}if err := f.relayBeforeSend(); err != nil {{ return err }}\n{send}')
+edit('core/util/tutil/tutil.go', 'for i := 0; it.Next(ctx) && i < batchSize; i++ {',
+     'for i := 0; i < batchSize && it.Next(ctx); i++ {')
+edit('core/util/tutil/tutil.go', '\t// reverse messages from oldest to latest',
+     '\tif err := it.Err(); err != nil { return nil, err }\n\n\t// reverse messages from oldest to latest')
 for name in ('relay.go', 'relay_test.go'):
     shutil.copy2(PATCH / name, root / 'core/forwarder' / name)
+for name in ('relay_watch.go', 'relay_watch_test.go'):
+    shutil.copy2(PATCH / name, root / 'cmd' / name)
+shutil.copytree(PATCH / 'relaywatch', root / 'core' / 'relaywatch')
 print('Applied verified TDL source patch:', REV)
