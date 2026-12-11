@@ -23,7 +23,6 @@ type Relay struct {
 	Actor      int64
 	EditTarget int
 	Members    []int
-	BeforeSend func() error
 	IntentPath string
 	Publisher  *tg.Client
 }
@@ -60,11 +59,6 @@ func (f *Forwarder) relayBeforeSend(ctx context.Context, elem Elem) error {
 	relay := f.opts.Relay
 	if relay == nil {
 		return nil
-	}
-	if relay.BeforeSend != nil {
-		if err := relay.BeforeSend(); err != nil {
-			return err
-		}
 	}
 	if relay.IntentPath != "" {
 		if relay.EditTarget == 0 && len(relay.Members) > 1 {
@@ -130,8 +124,8 @@ func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
 	if _, ok := elem.To().InputPeer().(*tg.InputPeerChannel); !ok {
 		return fmt.Errorf("relay destination must be a channel")
 	}
-	if _, isAlbum := elem.Msg().GetGroupedID(); r.EditTarget == 0 && (r.BeforeSend != nil || r.IntentPath != "") && isAlbum && len(grouped) < 2 {
-		return fmt.Errorf("relay watch requires complete album membership")
+	if _, isAlbum := elem.Msg().GetGroupedID(); r.EditTarget == 0 && r.IntentPath != "" && isAlbum && len(grouped) < 2 {
+		return fmt.Errorf("automatic relay requires complete album membership")
 	}
 	ids := []int{elem.Msg().ID}
 	if len(grouped) > 0 {

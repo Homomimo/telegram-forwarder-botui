@@ -140,6 +140,16 @@ func NewRelayListen() *cobra.Command {
 	}
 }
 
+func relayMessageChannel(message tg.MessageClass) int64 {
+	switch m := message.(type) {
+	case *tg.Message:
+		return tutil.GetPeerID(m.PeerID)
+	case *tg.MessageService:
+		return tutil.GetPeerID(m.PeerID)
+	}
+	return 0
+}
+
 func listenChangedChannels(updates tg.UpdatesClass) []int64 {
 	var list []tg.UpdateClass
 	switch u := updates.(type) {
@@ -198,8 +208,6 @@ func listenQuery(ctx context.Context, manager *peers.Manager, channels map[int64
 		}
 	}
 	switch req.Operation {
-	case "resolve":
-		return page, nil
 	case "baseline":
 		full, err := channel.FullRaw(ctx)
 		if err != nil {

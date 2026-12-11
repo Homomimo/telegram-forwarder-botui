@@ -21,7 +21,7 @@ class ReceiptTest(unittest.TestCase):
     def test_valid_and_original_actor_edit_receipts(self):
         result = self.read([self.row])
         self.assertEqual(result, {42: 71})
-        self.assertEqual((result.engine, result.actor), ("tdl", "777"))
+        self.assertEqual(result.actor, "777")
         result = self.read([dict(self.row, operation="edit")], target=71, actor="777")
         self.assertEqual(result, {42: 71})
 

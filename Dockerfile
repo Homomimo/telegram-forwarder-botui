@@ -12,7 +12,7 @@ ARG TARGETARCH
 WORKDIR /src
 COPY --from=tdl-source /build/tdl-source/ ./
 ENV CGO_ENABLED=0
-RUN go test ./cmd ./core/forwarder ./core/relaywatch ./core/tclient \
+RUN go test ./cmd ./core/forwarder ./core/tclient \
     && GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false \
         -ldflags '-s -w -X github.com/iyear/tdl/pkg/consts.Version=0.20.4-relay4' -o /out/tdl .
 

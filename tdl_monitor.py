@@ -102,7 +102,7 @@ class TDLMonitor(RelayClient):
         while True:
             try:
                 self.resume_channel_updates(since=started_at)
-                source = self.session.stat()
+                self.session.stat()
                 with TemporaryDirectory(prefix="tdl-listener-", dir=self.data) as home:
                     session = Path(home) / ".tdl" / "data" / "default"
                     session.parent.mkdir(mode=0o700, parents=True)

@@ -6,8 +6,8 @@ Upstream is pinned to commit `9d7d49eef2bcb04da720c26e33598c49c68b9ddd` (v0.20.4
 
 The extension adds exclusive receipt files, exact album membership checks, strict errors instead of partial media degradation, and editing of an existing target message. Send receipts match Telegram `random_id` values, not response order or target history. Edits only call `messages.editMessage`, and verify the original sending account when one is recorded.
 
-Bot + WebUI runs `relay-listen` as a supervised TDL channel reader and saves the channel cursor together with its existing task queue. The automatic clone path writes a durable send intent immediately before publishing and records explicit Telegram rate-limit rejections for restart-safe retry. The `relay-watch` command remains available for one-pair diagnostics.
+Bot + WebUI runs `relay-listen` as a supervised TDL channel reader and saves the channel cursor together with its existing task queue. The automatic clone path writes a durable send intent immediately before publishing and records explicit Telegram rate-limit rejections for restart-safe retry.
 
-To produce the corresponding source, use Python 3.11+ to run `python tdl_patch/build.py /path/to/new-empty-directory`. In that directory, use Go 1.25.8+ to run `go test ./cmd ./core/forwarder ./core/relaywatch` and `go build -buildvcs=false .`. The Bot + WebUI Dockerfile compiles this source for Linux amd64 and arm64. No Telegram credentials are required for the tests.
+To produce the corresponding source, use Python 3.11+ to run `python tdl_patch/build.py /path/to/new-empty-directory`. In that directory, use Go 1.25.8+ to run `go test ./cmd ./core/forwarder ./core/tclient` and `go build -buildvcs=false .`. The Bot + WebUI Dockerfile compiles this source for Linux amd64 and arm64. No Telegram credentials are required for the tests.
 
 Each image also includes the complete modified source under `/usr/share/doc/tdl/source/`, these patch files under `/usr/share/doc/tdl/patch/`, and the upstream license at `/usr/share/doc/tdl/LICENSE`.

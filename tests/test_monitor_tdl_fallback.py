@@ -629,8 +629,11 @@ class RestrictedCloneTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTest
     async def test_legacy_completion_deduplicated_without_inventing_mapping(self):
         self.restrict(photo(5))
         m = self.bot.monitor_message_map()
-        nonce = m.reserve(SOURCE, TARGET, [5])[5]
-        m.start_tdl_clone(SOURCE, 5, TARGET, nonce); m.complete_tdl_clone(SOURCE, 5, TARGET, nonce)
+        # This record was written by an older TDL clone path.
+        with m.db:
+            m.db.execute("INSERT INTO monitor_copy_intents "
+                         "(source_chat_id, source_message_id, target_chat_id, random_id, transport, completed) "
+                         "VALUES (?, ?, ?, ?, 'tdl', 1)", (SOURCE, 5, TARGET, 42))
         await self.enqueue(self.event(5))
         self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
         self.bot.client.forward.assert_not_awaited()

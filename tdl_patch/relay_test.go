@@ -183,20 +183,21 @@ func (relayTestProgress) OnAdd(Elem)                  {}
 func (relayTestProgress) OnClone(Elem, ProgressState) {}
 func (relayTestProgress) OnDone(Elem, error)          {}
 
-func TestRelayWatchClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
+func TestAutomaticRelayClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
 	group := make([]*tg.Message, 0, 3)
 	for id := 41; id <= 43; id++ {
 		photo := &tg.Photo{ID: int64(id), DCID: 1, Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "m", Size: 4}}}
 		media := &tg.MessageMediaPhoto{}
 		media.SetPhoto(photo)
-		message := &tg.Message{ID: id, Message: fmt.Sprint(id)}
+		message := &tg.Message{ID: id, PeerID: &tg.PeerChannel{ChannelID: 11}, Message: fmt.Sprint(id)}
 		message.SetMedia(media)
 		message.SetGroupedID(500)
 		group = append(group, message)
 	}
 
-	reject := errors.New("could not persist send intent")
-	ready, uploads, sends := false, 0, 0
+	dir := t.TempDir()
+	intent := filepath.Join(dir, "intent")
+	uploads, sends := 0, 0
 	client := tg.NewClient(relayTestInvoker(func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
 		switch req := in.(type) {
 		case *tg.UploadGetFileRequest:
@@ -210,10 +211,17 @@ func TestRelayWatchClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
 		case *tg.MessagesUploadMediaRequest:
 			uploads++
 			out.(*tg.MessageMediaBox).MessageMedia = group[(uploads-1)%len(group)].Media
+		case *tg.MessagesGetHistoryRequest:
+			messages := []tg.MessageClass{group[2], group[1], group[0]}
+			if req.Limit == 1 {
+				messages = []tg.MessageClass{group[0]}
+			}
+			out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesMessages{Messages: messages}
 		case *tg.MessagesSendMultiMediaRequest:
 			sends++
-			if !ready || len(req.MultiMedia) != len(group) {
-				return fmt.Errorf("invalid album send: ready=%v count=%d", ready, len(req.MultiMedia))
+			token, err := os.ReadFile(intent)
+			if err != nil || string(token) != "album" || len(req.MultiMedia) != len(group) {
+				return fmt.Errorf("invalid album send: intent=%q count=%d error=%v", token, len(req.MultiMedia), err)
 			}
 			var updates []tg.UpdateClass
 			for i, item := range req.MultiMedia {
@@ -230,19 +238,19 @@ func TestRelayWatchClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
 	}))
 	manager := peers.Options{}.Build(client)
 	elem := relayTestElem{from: manager.Channel(&tg.Channel{ID: 11}), to: manager.Channel(&tg.Channel{ID: 22}), msg: group[0], grouped: true}
-	file, err := os.Create(filepath.Join(t.TempDir(), "album.jsonl"))
+	file, err := os.Create(filepath.Join(dir, "album.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	relay := &Relay{File: file, Token: "album", Actor: 77, Members: []int{41, 42, 43}}
+	relay := &Relay{File: file, Token: "album", Actor: 77, Members: []int{41, 42, 43},
+		IntentPath: filepath.Join(dir, "missing", "intent")}
 	f := New(Options{Pool: relayTestPool{client}, Progress: relayTestProgress{}, Threads: 1, Relay: relay})
 
-	relay.BeforeSend = func() error { return reject }
-	if err := f.forwardMessage(t.Context(), elem, group...); !errors.Is(err, reject) || sends != 0 {
+	if err := f.forwardMessage(t.Context(), elem, group...); !errors.Is(err, os.ErrNotExist) || sends != 0 {
 		t.Fatalf("send proceeded without persisted intent: sends=%d error=%v", sends, err)
 	}
-	relay.BeforeSend = func() error { ready = true; return nil }
+	relay.IntentPath = intent
 	if err := f.forwardMessage(t.Context(), elem, group...); err != nil || sends != 1 {
 		t.Fatalf("album clone failed: sends=%d error=%v", sends, err)
 	}

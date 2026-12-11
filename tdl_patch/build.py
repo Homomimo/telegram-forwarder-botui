@@ -45,7 +45,7 @@ def edit(file, before, after, count=1):
     path.write_text(text.replace(before, after), encoding='utf-8')
 
 
-edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayWatch(), NewRelayListen(),')
+edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayListen(),')
 for file in ('pkg/tclient/tclient.go', 'core/tclient/tclient.go'):
     edit(file, '\tUpdateHandler    telegram.UpdateHandler\n',
          '\tUpdateHandler    telegram.UpdateHandler\n\tReportFloodWait bool\n')
@@ -87,7 +87,6 @@ edit('app/forward/forward.go', '\tDesc   bool\n', '''\tDesc   bool
 \tRelayMembers []int
 \tRelayEditTarget int
 \tRelayActor int64
-\tRelayBeforeSend func() error
 \tRelayIntent string
 ''')
 edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\tvar relay *forwarder.Relay
@@ -101,14 +100,14 @@ edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\t
 \t\tfile, err := os.OpenFile(opts.RelayReceipt, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 \t\tif err != nil { return err }
 \t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(file))
-\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, BeforeSend: opts.RelayBeforeSend, IntentPath: opts.RelayIntent}
+\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, IntentPath: opts.RelayIntent}
 \t\tif opts.RelayIntent != "" {
 \t\t\tpublisher, err := c.Pool(1)
 \t\t\tif err != nil { return err }
 \t\t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(publisher))
 \t\t\trelay.Publisher = tg.NewClient(publisher)
 \t\t}
-\t} else if opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayBeforeSend != nil || opts.RelayIntent != "" {
+\t} else if opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayIntent != "" {
 \t\treturn fmt.Errorf("web relay options require --relay-receipt")
 \t}
 \tfw := forwarder.New(forwarder.Options{
@@ -179,9 +178,8 @@ edit('core/tmedia/photo.go', '\t\treturn s.Type, s.Sizes[len(s.Sizes)-1], true',
      '\t\tif len(s.Sizes) == 0 { return "", 0, false }\n\t\treturn s.Type, s.Sizes[len(s.Sizes)-1], true')
 for name in ('relay.go', 'relay_test.go'):
     shutil.copy2(PATCH / name, root / 'core/forwarder' / name)
-for name in ('relay_watch.go', 'relay_watch_test.go', 'relay_listen.go'):
+for name in ('relay_listen.go', 'relay_listen_test.go'):
     shutil.copy2(PATCH / name, root / 'cmd' / name)
 shutil.copy2(PATCH / 'channel_cache.go', root / 'core/util/tutil' / 'channel_cache.go')
 shutil.copy2(PATCH / 'listener_rate_test.go', root / 'core/tclient' / 'listener_rate_test.go')
-shutil.copytree(PATCH / 'relaywatch', root / 'core' / 'relaywatch')
 print('Applied verified TDL source patch:', REV)
