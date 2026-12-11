@@ -121,6 +121,7 @@ let stagedLayout = "grid";
 let queueFilter = "all", queuePage = 1, queueDetailRequest = 0;
 let stateRequest = 0;
 const queueFilters = { all: "全部", forward: "转发", download: "下载", review: "待核对", held: "待映射编辑" };
+const queueCleanupLabels = { review: "普通待核对", placeholder: "占位帖待核对", held: "待映射编辑" };
 try {
   if (localStorage.getItem("relay-staged-layout") === "list") stagedLayout = "list";
 } catch {}
@@ -162,8 +163,7 @@ function renderQueue(view, table) {
   const rows = view.items.map((item) => {
     const source = item.source || item.link || "—";
     const detail = item.id == null ? "" : btn("queueDetail", "详情", "", item.type + ":" + item.id);
-    const review = item.can_resolve ? btn("resolve", "标记已核对…", "", item.id) : "";
-    return `<tr><td>${esc(queueName(item))}<small class="cellSub">${esc(item.label)}</small></td><td>${tag(queueState[item.bucket] || "off", item.status)}${item.progress ? '<small class="cellSub">' + esc(item.progress) + "</small>" : ""}</td><td>${esc(source)}</td><td>${esc(item.target || "—")}</td><td><div class="actions">${detail}${review}</div></td></tr>`;
+    return `<tr><td>${esc(queueName(item))}<small class="cellSub">${esc(item.label)}</small></td><td>${tag(queueState[item.bucket] || "off", item.status)}${item.progress ? '<small class="cellSub">' + esc(item.progress) + "</small>" : ""}</td><td>${esc(source)}</td><td>${esc(item.target || "—")}</td><td><div class="actions">${detail}</div></td></tr>`;
   });
   const tabs = Object.entries(queueFilters)
     .filter(([key]) => key !== "held" || view.held_edits || queueFilter === "held")
@@ -183,7 +183,33 @@ function renderQueue(view, table) {
   const empty = queueFilter === "held" ? "目前没有等待同步的编辑。" :
     queueFilter === "download" && !view.downloads_configured ? "文件暂存区尚未配置。" : "当前筛选下队列为空。";
   const summary = `执行中 ${counts.active} 项 · 排队 ${counts.waiting} 项 · 已暂停 ${counts.paused} 项 · 待核对 ${counts.review} 项`;
-  return `<div class="actions" role="group" aria-label="任务筛选">${tabs}</div><p class="hint">${queueFilter === "all" ? "" : "队列总计 · "}${summary}</p>${indicators.length ? '<p class="note">' + indicators.map(esc).join(" ") + "</p>" : ""}${table(["任务", "状态", "来源", "目标", "操作"], rows, empty)}${pager}<div class="actions">${btn("queueRefresh", "刷新")}${pause}</div>`;
+  return `<div class="actions" role="group" aria-label="任务筛选">${tabs}</div><p class="hint">${queueFilter === "all" ? "" : "队列总计 · "}${summary}</p>${indicators.length ? '<p class="note">' + indicators.map(esc).join(" ") + "</p>" : ""}${table(["任务", "状态", "来源", "目标", "操作"], rows, empty)}${pager}<div class="actions">${btn("queueRefresh", "刷新")}${btn("queueCleanup", "清理…")}${pause}</div>`;
+}
+
+function queueCleanup() {
+  const fields = Object.entries(queueCleanupLabels)
+    .map(([kind, label]) => `<label class="queue-cleanup-choice"><input type="checkbox" name="${kind}" value="1"> ${label}</label>`)
+    .join("");
+  modal("清理任务队列", `<p>选择一项或多项，再预览清理数量。</p>${fields}`, "预览清理数量", async (form) => {
+    const categories = Object.keys(queueCleanupLabels).filter((kind) => form[kind] === "1");
+    if (!categories.length) throw Error("请选择至少一种要清理的记录。");
+    const revision = modalRevision;
+    const { counts, total, snapshot } = await act("queue-cleanup", { categories });
+    if (revision !== modalRevision || !$("#dlg").open) return;
+    const rows = categories.map((kind) => pair(queueCleanupLabels[kind], `${counts[kind]} 项`)).join("");
+    if (!total) {
+      modal("清理数量", rows + "<p>当前所选范围没有可清理的记录。</p>", null, null);
+      return;
+    }
+    let detail = `<p>共清理 ${esc(total)} 项。</p>${rows}`;
+    if (counts.placeholder) detail += "<p>清理占位帖待核对会结束对应任务的补齐。</p>";
+    if (counts.held) detail += "<p>清理待映射编辑会放弃这次等待同步。</p>";
+    detail += "<p>频道帖子和已确认的映射会保留。</p>";
+    modal("确认清理任务队列", detail, "确认清理", async () => {
+      const result = await act("queue-cleanup", { categories, snapshot, confirmed: true });
+      notify(`已清理 ${result.total} 项`);
+    }, "取消");
+  }, "取消");
 }
 
 function telegramTaskLink(value) {
@@ -217,14 +243,12 @@ async function queueDetail(key, inHistory = false) {
         content += pair("原帖消息 ID", item.message_id);
         if (item.created_at) content += pair("开始等待时间", new Date(item.created_at * 1000).toLocaleString());
         content += `<p>${esc(item.reason)}</p>`;
-        content += btn("clearHeldEdit", "清理这条待映射编辑…", "", id);
       } else if (item.bucket === "review") {
         if (item.confirmed != null) content += pair("已确认送达", `${item.confirmed}/${item.count} 条`);
         if (item.target_url) content += pair("核对位置", "打开目标频道", telegramTaskLink(item.target_url));
         content += "<p>请到目标频道核对投递结果。</p>";
         content += (item.target_posts || []).map((url) => pair("已确认目标帖", url, telegramTaskLink(url))).join("");
         if (item.resolution_hint) content += `<p>${esc(item.resolution_hint)}</p>`;
-        if (item.can_resolve) content += btn("resolve", "标记已核对…", "", id);
       } else if (item.status === "等待相册补齐") {
         content += `<p>核对相册后可在 Bot 使用 /queue album ${esc(id)} &lt;实际项数&gt;。</p>`;
       }
@@ -859,6 +883,7 @@ const handlers = {
   queuePage: (number) => { queuePage = Number(number); return refresh(true); },
   queueRefresh: () => refresh(true),
   queueDetail,
+  queueCleanup,
   queueDownloadAll: (action) => {
     act("download-control", { action }).then(() => notify(action === "pause-all" ? "下载队列已暂停" : "下载队列已恢复"))
       .catch((error) => notify(error.message));
@@ -954,17 +979,6 @@ const handlers = {
     input.oninvalid = () => input.setCustomValidity("请输入 0 到 36500 之间的整数。");
     input.oninput = () => input.setCustomValidity("");
   },
-  clearHeldEdit: (id) =>
-    modal(
-      "清理待映射编辑",
-      "<p>清理这条等待记录吗？清理后，Bot 就不会再为这条记录补同步。原帖、目标帖和其他任务都会保留。</p>",
-      "确认清理",
-      async () => {
-        await act("clear-held-edit", { id, confirmed: true });
-        notify("已清理这条等待记录。");
-      },
-      "取消",
-    ),
   clearMappings: () =>
     modal(
       "清理已确认的源帖映射",
@@ -996,13 +1010,6 @@ const handlers = {
       `<p>停止监听 ${esc(channelLabel(id))}，不会删除已有帖子。</p>`,
       "移除",
       () => act("remove-source", { source: id }),
-    ),
-  resolve: (id) =>
-    modal(
-      "确认已核对",
-      `<p>请先检查目标频道。移除 #${esc(id)} 的待核对标记不会重发消息。</p>`,
-      "已核对",
-      () => act("resolve", { id }),
     ),
   detail: (id) => {
     const r = s.history.find((x) => String(x.id) === id);

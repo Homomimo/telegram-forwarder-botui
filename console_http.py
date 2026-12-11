@@ -252,6 +252,14 @@ class Console:
             check(re.fullmatch(r"[1-9][0-9]{0,18}", identifier) and int(identifier) < 2**63, "无效的任务 ID")
             queue.clear_held_edit(int(identifier))
             return {"ok": True}
+        if op == "queue-cleanup":
+            categories = p.get("categories")
+            if p.get("confirmed") is True:
+                removed = await queue.confirm_queue_cleanup(categories, p.get("snapshot"))
+                return {"removed": removed, "total": sum(removed.values())}
+            candidates, snapshot = queue.queue_cleanup(categories)
+            counts = {kind: len(ids) for kind, ids in candidates.items()}
+            return {"counts": counts, "total": sum(counts.values()), "snapshot": snapshot}
         if op == "preview-channel":
             cid, title = await bot.resolve_channel(p.get("channel", ""))
             return {
@@ -356,6 +364,12 @@ class Console:
                 [job], current_id=getattr(queue.current_task, "job_id", None)
             )
             check(changed, "任务不是待核对状态")
+        elif op == "dismiss-placeholder-review":
+            check(p.get("confirmed") is True, "请确认将占位任务移出待核对队列。")
+            identifier = str(p.get("id", ""))
+            check(re.fullmatch(r"[1-9][0-9]{0,18}", identifier) and int(identifier) < 2**63, "无效的任务 ID")
+            await bot.review_placeholders.dismiss_review(bot.review_copy_task(int(identifier)))
+            return {"ok": True}
         else:
             raise ValueError("不支持此操作")
 
@@ -603,7 +617,8 @@ class Handler(BaseHTTPRequestHandler):
                       else self.server.console.dispatch(self.path[5:], p))
             self.reply(200, result if self.path in HISTORY_WRITE_ERRORS or self.path in (
                 "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control",
-                "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit")
+                "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/dismiss-placeholder-review",
+                "/api/queue-cleanup")
                        else {"id": result})
         except TimeoutError:
             self.reply(503, {"error": "请求超时，请刷新核对操作结果。"})

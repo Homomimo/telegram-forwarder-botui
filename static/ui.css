@@ -392,6 +392,15 @@ label select {
   width: 100%;
   font-weight: 400;
 }
+.queue-cleanup-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.queue-cleanup-choice input {
+  width: auto;
+  margin: 0;
+}
 .err {
   color: #a73545;
   font-size: 13px;

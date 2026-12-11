@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import hashlib
 import logging
 import math
 from logging.handlers import RotatingFileHandler
@@ -37,7 +38,7 @@ from admin_panel import (
     parse_sync_pacing_seconds, return_panel_buttons, sync_pacing_label,
 )
 from file_staging import size_label, tdl_transfer_bytes
-from queue_view import queue_excerpt, render_queue_status
+from queue_view import QUEUE_CLEANUP_LABELS, queue_excerpt, render_queue_status
 from task_journal import SyncWriteDeferred, TaskJournal
 from telegram_client import EventKind, FLOOD_WAIT, SERVER_ERRORS, MessageEvent, RelayClient, input_media
 from monitor_clone import AlbumNotReady, read_members, media_key, source_posts, upload_batch, uploaded_media_key, publish_request, receipt_pairs
@@ -393,7 +394,7 @@ class TaskQueue:
                 if marker is None:
                     if self._restore_missing_marker(task, state):
                         ready.append(task)
-                elif marker['phase'] == 'done':
+                elif marker['phase'] in ('done', 'dismissed'):
                     self.journal.finish_held_review(jid)
                 elif state == 'wait_marker':
                     if (marker['phase'] in ('ready', 'link_pending') or marker.get('auto_tdl_attempt')) and task.flood_marker == 'scheduled':
@@ -991,6 +992,48 @@ class TaskQueue:
             return
         raise ValueError('这条记录已更新或离开队列。请刷新列表后再核对。')
 
+    def queue_cleanup(self, categories):
+        if (not isinstance(categories, (list, tuple)) or not categories
+                or any(not isinstance(kind, str) or kind not in QUEUE_CLEANUP_LABELS for kind in categories)):
+            raise ValueError('请选择至少一种要清理的记录。')
+        candidates = {kind: [] for kind in QUEUE_CLEANUP_LABELS if kind in categories}
+        active = {task.job_id for task in self.active_tasks()}
+        if 'review' in candidates or 'placeholder' in candidates:
+            for row in self.journal.reviews(limit=-1)[1]:
+                kind = 'placeholder' if row['review_held'] else 'review'
+                if kind not in candidates or row['job_id'] in active:
+                    continue
+                if kind == 'placeholder':
+                    if row['mode'] != 'monitor_copy' or row.get('boundary_review'):
+                        continue
+                    task = self.bot.review_copy_task(row['job_id'])
+                    service = self.bot.review_placeholders
+                    lock = service.target_locks.get(task.target_chat_id)
+                    if (lock is not None and lock.locked()) or self.active_copy(task) or not service.get(task.job_id):
+                        continue
+                candidates[kind].append(row['job_id'])
+        if 'held' in candidates:
+            candidates['held'] = [job for _, _, _, job, _ in self.journal.held_edit_rows()]
+        snapshot = hashlib.sha256(json.dumps(candidates).encode('ascii')).hexdigest()
+        return candidates, snapshot
+
+    async def confirm_queue_cleanup(self, categories, snapshot):
+        if self.bot._stopping:
+            raise ValueError('Bot 正在停止，请稍后重试。')
+        candidates, current = self.queue_cleanup(categories)
+        if snapshot != current:
+            raise ValueError('清理对象已变化，请重新预览后确认。')
+        removed = dict.fromkeys(candidates, 0)
+        if 'review' in candidates:
+            removed['review'] = self.journal.resolve_reviews(candidates['review'])
+        if 'held' in candidates:
+            removed['held'] = self.journal.discard_held_edits(candidates['held'])
+            self._early_edit_count -= removed['held']
+        for job in candidates.get('placeholder', ()):
+            await self.bot.review_placeholders.dismiss_review(self.bot.review_copy_task(job))
+            removed['placeholder'] += 1
+        return removed
+
     async def enqueue_edit(self, event, source_id: int, mid: int, target_id: int, *, admission_epoch=None) -> Optional[int]:
         return await self.add_task(event, f"https://t.me/c/{source_id}/{mid}", None, event.chat_id,
                                    mode="monitor_edit", message_ids=[mid], source_chat_id=source_id,
@@ -1068,6 +1111,8 @@ class TaskQueue:
                 and getattr(event, 'chat_id', None) == utils.get_peer_id(types.PeerChannel(channel_id=source_chat_id))):
             observer = 'bot' if event.client is self.bot.client else 'user'
         if mode == 'monitor_copy':
+            if self.bot.monitor_message_map().dismissed_copy(source_chat_id, target_chat_id, message_ids, grouped_id):
+                return self.queue.qsize()
             review = self.journal.boundary_review_for(source_chat_id, target_chat_id, message_ids, grouped_id)
             if boundary_review or review:
                 if not review and self.journal.boundary_approved(source_chat_id, target_chat_id, message_ids):
@@ -2174,7 +2219,7 @@ class MonitorMessageMap:
         # Pending markers link to a task, while monitor_messages records confirmed delivery.
         pending = """
             FROM review_markers AS marker, json_each(marker.payload, '$.members') AS member
-            WHERE marker.mid IS NOT NULL AND marker.phase NOT IN ('done', 'link_pending')
+            WHERE marker.mid IS NOT NULL AND marker.phase NOT IN ('done', 'link_pending', 'dismissed')
               AND NOT EXISTS (
                   SELECT 1 FROM monitor_messages
                   WHERE source_chat_id = marker.source AND source_message_id = member.value
@@ -2230,11 +2275,23 @@ class MonitorMessageMap:
         """, {"src": source_chat_id, "mid": source_message_id, "dst": target_chat_id}).fetchone()
         return TaskStatus(row[0])
 
+    def dismissed_copy(self, source_id, target_id, ids, grouped_id=None):
+        return self.db.execute("""
+            SELECT 1 FROM review_markers AS marker
+            WHERE source=? AND target=? AND phase='dismissed'
+              AND (json_extract(payload,'$.grouped_id')=?
+                   OR EXISTS (SELECT 1 FROM json_each(marker.payload,'$.members') AS member
+                              JOIN json_each(?) AS requested ON requested.value=member.value))
+            LIMIT 1
+        """, (source_id, target_id, grouped_id, json.dumps(ids))).fetchone() is not None
+
     def can_await_mapping(self, source_id, mid, target_id):
+        if self.dismissed_copy(source_id, target_id, [mid]):
+            return False
         # An explicitly rate-limited native copy still owns a live reservation and can acquire a mapping.
         # A pending marker repair/binding can also produce an exact target receipt.
         if self.db.execute("SELECT 1 FROM review_markers WHERE source=? AND target=? "
-                           "AND phase NOT IN ('done','link_pending') "
+                           "AND phase NOT IN ('done','link_pending','dismissed') "
                            "AND EXISTS (SELECT 1 FROM json_each(payload,'$.members') WHERE value=?)",
                            (source_id, target_id, mid)).fetchone():
             return True
@@ -3978,6 +4035,9 @@ class TelegramBot:
                         await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
                 logger.info("已同步频道编辑：任务=%s %s -> %s/%s", task.job_id, task.link, target_id, mapped)
             else:
+                if self.monitor_message_map().dismissed_copy(source_id, target_id, message_ids, task.grouped_id):
+                    task.status = TaskStatus.COMPLETED
+                    return
                 if self.tdl_monitor is not None:
                     await self.process_tdl_monitor_copy(task, delivery)
                     return

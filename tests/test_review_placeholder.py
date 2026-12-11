@@ -680,6 +680,91 @@ class ReviewPlaceholderTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'https://t.me/c/{TARGET}/600', self.targets[581].raw_text)
         self.assertIsNone(self.bot.task_queue.journal.review(task.job_id))
 
+    async def test_dismissed_placeholder_stays_out_of_queue_after_restart_and_album_replay(self):
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        review = self.bot.review_copy_task(task.job_id)
+        queue = self.bot.task_queue
+        with patch.object(queue.journal, 'finish_held_review', side_effect=OSError), self.assertRaises(OSError):
+            await self.service.dismiss_review(review)
+        self.assertEqual(self.service.get(task.job_id)['phase'], 'dismissed')
+        self.assertEqual((await self.bot.list_monitor_mappings(1))['rows'], [])
+        with self.assertRaisesRegex(ValueError, '已移出'):
+            await self.service.repair(review)
+
+        await queue.stop()
+        queue._restore()
+        self.assertIsNone(queue.journal.review(task.job_id))
+        self.assertFalse(queue.journal.review_held(task.job_id))
+        self.assertIsNone(self.service.find(SOURCE, 12, TARGET))
+        self.assertFalse(self.bot.monitor_message_map().can_await_mapping(SOURCE, 12, TARGET))
+        await self.enqueue(self.event(12, 13, album=7))
+        await self.enqueue(self.event(14, album=7))
+        self.assertTrue(queue.queue.empty())
+        self.assertEqual(self.sent, ['marker'])
+        self.assertEqual(self.targets[581].raw_text, marker_text(task.job_id))
+
+    async def test_web_dismissal_requires_confirmation_and_preserves_confirmed_album(self):
+        from console_http import Console
+
+        task = await self.fail_forward(photo(12, group=7), photo(13, group=7))
+        self.reject_native = False
+        self.fail_link = True
+        with self.assertRaises(TimeoutError):
+            await self.service.repair(self.bot.review_copy_task(task.job_id))
+        queue = self.bot.task_queue
+        queue.running = True
+        console = Console(self.bot, app, self.bot.console_data)
+        command = 'dismiss-placeholder-review'
+        self.assertTrue(forward_task(self.bot, task.job_id)['can_dismiss_placeholder'])
+        with self.assertRaisesRegex(ValueError, '请确认'):
+            await console.command(command, {'id': task.job_id})
+        async with self.service.target_lock(task):
+            with self.assertRaisesRegex(ValueError, '正在处理占位任务'):
+                await console.command(command, {'id': task.job_id, 'confirmed': True})
+        self.assertEqual(await console.command(command, {'id': task.job_id, 'confirmed': True}), {'ok': True})
+        self.assertIsNone(forward_task(self.bot, task.job_id))
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 12, TARGET), 600)
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 13, TARGET), 601)
+        self.assertEqual(self.sent, ['marker', 'album'])
+
+    async def test_unified_cleanup_preview_excludes_new_records_and_clears_selected_categories(self):
+        from console_http import Console
+
+        marker = await self.fail_forward(text(12))
+        queue = self.bot.task_queue
+        queue.running = True
+        console = Console(self.bot, app, self.bot.console_data)
+        command = 'queue-cleanup'
+
+        def hold_edit(mid):
+            task = app.ForwardTask(None, f'https://t.me/c/{SOURCE}/{mid}', None, 1, TARGET,
+                                   mode='monitor_edit', source_chat_id=SOURCE, message_ids=[mid])
+            queue.note_early_edit(task)
+            return task.job_id
+
+        first_edit = hold_edit(13)
+        await queue.add_task(None, f'https://t.me/c/{SOURCE}/14', None, 1, target_chat_id=TARGET)
+        ordinary = queue.queue.get_nowait()
+        queue.queue.task_done()
+        queue.journal.save(ordinary, 'review')
+        categories = ['placeholder', 'held']
+        preview = await console.command(command, {'categories': categories})
+        self.assertEqual(preview['counts'], {'placeholder': 1, 'held': 1})
+        second_edit = hold_edit(15)
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            await console.command(command, {'categories': categories, 'snapshot': preview['snapshot'], 'confirmed': True})
+        self.assertEqual({edit.job_id for _, edit in queue.held_edits()}, {first_edit, second_edit})
+        self.assertIsNotNone(queue.journal.review(marker.job_id))
+        preview = await console.command(command, {'categories': categories})
+        result = await console.command(command, {'categories': categories, 'snapshot': preview['snapshot'], 'confirmed': True})
+        self.assertEqual(result, {'removed': {'placeholder': 1, 'held': 2}, 'total': 3})
+        self.assertEqual(queue.snapshot()['counts']['early_edits'], 0)
+        self.assertIsNone(queue.journal.review(marker.job_id))
+        self.assertIsNotNone(queue.journal.review(ordinary.job_id))
+        await self.enqueue(self.event(12))
+        self.assertTrue(queue.queue.empty())
+        self.assertEqual(self.sent, ['marker'])
+
     async def test_partial_delivery_can_bind_full_album_but_cannot_create_another(self):
         self.lose_native = True
         task = await self.fail_forward(photo(12, group=7), photo(13, group=7))

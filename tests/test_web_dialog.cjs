@@ -50,16 +50,37 @@ test("a delayed channel preview cannot replace another setting", async () => {
   assert.equal(select("#fields").innerHTML, "user input");
 });
 
-test("held edit confirmation explains what clearing the record does", () => {
-  const { select, context } = loadWorkbench();
-  vm.runInContext('handlers.clearHeldEdit("42")', context);
+test("queue cleanup previews selected counts before sending confirmation", async () => {
+  const calls = [];
+  const { select, context } = loadWorkbench(async (url, options) => {
+    if (url !== "/api/queue-cleanup") return new Promise(() => {});
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    return { ok: true, json: async () => body.confirmed ? { total: 5 } : {
+      counts: { placeholder: 2, held: 3 }, total: 5, snapshot: "preview-snapshot",
+    } };
+  });
+  let selected = [];
+  context.FormData = class { *[Symbol.iterator]() { yield* selected; } };
+  vm.runInContext('notify = () => {}; handlers.queueCleanup();', context);
+  assert.match(select("#fields").innerHTML, /普通待核对.*占位帖待核对.*待映射编辑/);
+  await select("#form").onsubmit({ preventDefault() {} });
+  assert.equal(calls.length, 0);
+  assert.match(select("#error").textContent, /请选择至少一种/);
+  selected = [["placeholder", "1"], ["held", "1"]];
+  await select("#form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls, [{ categories: ["placeholder", "held"] }]);
   const copy = select("#fields").innerHTML;
-  assert.match(copy, /Bot 就不会再为这条记录补同步/);
-  assert.match(copy, /原帖、目标帖和其他任务都会保留/);
+  assert.match(copy, /共清理 5 项/);
+  assert.match(copy, /占位帖待核对<\/span><span>2 项/);
+  assert.match(copy, /待映射编辑<\/span><span>3 项/);
+  assert.match(copy, /放弃这次等待同步/);
   assert.equal(select("#submit").textContent, "确认清理");
+  await select("#form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls[1], { categories: ["placeholder", "held"], snapshot: "preview-snapshot", confirmed: true });
 });
 
-test("held reviews point to the Bot and ordinary reviews retain the resolve action", async () => {
+test("held reviews point to the Bot and the queue has one cleanup entry", async () => {
   const item = {
     id: 24, type: "forward", label: "自动复制", status: "待核对", bucket: "review",
     can_resolve: false, resolution_hint: "请到 Telegram Bot 的任务详情补齐占位帖，或绑定已有目标帖。",
@@ -72,15 +93,15 @@ test("held reviews point to the Bot and ordinary reviews retain the resolve acti
   const list = () => vm.runInContext(
     'renderQueue({ items: [auditItem], counts: {}, pages: 1 }, (_, rows) => rows.join(""))', context,
   );
-  assert.doesNotMatch(list(), /data-act="resolve"/);
+  assert.equal(list().match(/data-act="queueCleanup"/g).length, 1);
   await vm.runInContext('page = "jobs"; queueDetail("forward:24");', context);
   assert.doesNotMatch(select("#fields").innerHTML, /data-act="resolve"/);
   assert.match(select("#fields").innerHTML, /Telegram Bot.*补齐占位帖/);
   item.can_resolve = true;
   item.resolution_hint = "";
-  assert.match(list(), /data-act="resolve"/);
+  assert.doesNotMatch(list(), /data-act="resolve"/);
   await vm.runInContext('queueDetail("forward:24");', context);
-  assert.match(select("#fields").innerHTML, /data-act="resolve"/);
+  assert.doesNotMatch(select("#fields").innerHTML, /data-act="resolve"/);
 });
 
 test("mapping retention explains the starting date and validates the number", () => {
