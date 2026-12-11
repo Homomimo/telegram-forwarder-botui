@@ -2171,20 +2171,40 @@ class MonitorMessageMap:
         return row or (None, False)
 
     def list_mappings(self, page: int, page_size: int) -> dict:
-        total = self.db.execute('SELECT COUNT(*) FROM monitor_messages').fetchone()[0]
+        # Pending markers link to a task, while monitor_messages records confirmed delivery.
+        pending = """
+            FROM review_markers AS marker, json_each(marker.payload, '$.members') AS member
+            WHERE marker.mid IS NOT NULL AND marker.phase NOT IN ('done', 'link_pending')
+              AND NOT EXISTS (
+                  SELECT 1 FROM monitor_messages
+                  WHERE source_chat_id = marker.source AND source_message_id = member.value
+                    AND target_chat_id = marker.target
+              )
+        """
+        pending_total = self.db.execute('SELECT COUNT(*) ' + pending).fetchone()[0]
+        confirmed_total = self.db.execute('SELECT COUNT(*) FROM monitor_messages').fetchone()[0]
+        total = pending_total + confirmed_total
         pages = max(1, (total + page_size - 1) // page_size)
         page = min(max(1, page), pages)
+        offset = (page - 1) * page_size
+        pending_count = max(0, min(page_size, pending_total - offset))
         rows = self.db.execute(
-            'SELECT source_chat_id, source_message_id, target_chat_id, target_message_id, '
-            'confirmed_at, album_member FROM monitor_messages '
-            'ORDER BY confirmed_at DESC, rowid DESC LIMIT ? OFFSET ?',
-            (page_size, (page - 1) * page_size),
+            "SELECT marker.source, member.value, marker.target, marker.mid, NULL, "
+            "json_extract(marker.payload, '$.album'), marker.job " + pending +
+            ' ORDER BY marker.job DESC, member.value LIMIT ? OFFSET ?', (pending_count, offset),
         ).fetchall()
-        return dict(page=page, pages=pages, total=total, rows=[
+        rows += self.db.execute(
+            'SELECT source_chat_id, source_message_id, target_chat_id, target_message_id, '
+            'confirmed_at, album_member, NULL FROM monitor_messages '
+            'ORDER BY confirmed_at DESC, rowid DESC LIMIT ? OFFSET ?',
+            (page_size - pending_count, max(0, offset - pending_total)),
+        ).fetchall()
+        return dict(page=page, pages=pages, total=total, confirmed_total=confirmed_total, rows=[
             dict(source_channel=source, source_message=src_mid, target_channel=target, target_message=dst_mid,
-                 source_url=post_url(source, src_mid, album), target_url=post_url(target, dst_mid, album),
-                 confirmed_at=confirmed_at)
-            for source, src_mid, target, dst_mid, confirmed_at, album in rows
+                 source_url=post_url(source, src_mid, album),
+                 target_url=post_url(target, dst_mid, album and placeholder_job is None),
+                 confirmed_at=confirmed_at, placeholder_job=placeholder_job)
+            for source, src_mid, target, dst_mid, confirmed_at, album, placeholder_job in rows
         ])
 
     def copy_state(self, source_chat_id: int, source_message_id: int, target_chat_id: int) -> TaskStatus:

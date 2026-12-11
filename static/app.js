@@ -198,8 +198,10 @@ const downloadTimestamp = (value) => value ? new Date(value * 1000).toLocaleStri
 async function queueDetail(key, inHistory = false) {
   const [type, id] = key.split(":");
   const epoch = authEpoch, request = ++queueDetailRequest;
+  const origin = page;
   const isCurrent = () => epoch === authEpoch && request === queueDetailRequest &&
-    (inHistory ? page === "staged" && stagedView === "history" : page === "jobs");
+    (inHistory ? page === "staged" && stagedView === "history"
+      : (origin === "jobs" || origin === "mappings") && page === origin);
   try {
     const response = await fetch("/api/queue-task?" + new URLSearchParams({ type, id }), { cache: "no-store" });
     if (!isCurrent()) return;
@@ -308,23 +310,26 @@ function draw() {
         const source = post(row.source_label, row.source_message, row.source_url);
         const target = post(row.target_label, row.target_message, row.target_url);
         const confirmed = row.confirmed_at ? new Date(row.confirmed_at * 1000).toLocaleString() : "—";
-        return `<tr><td>${source}</td><td>${target}</td><td>${esc(confirmed)}</td></tr>`;
+        const status = row.placeholder_job
+          ? btn("queueDetail", "占位帖待补齐", "", `forward:${row.placeholder_job}`)
+          : esc(confirmed);
+        return `<tr><td>${source}</td><td>${target}</td><td>${status}</td></tr>`;
       });
       const { page: current, pages: totalPages, total } = mappings;
       const previous = current > 1 ? btn("mappingPage", "上一页", "", current - 1) : "";
       const next = current < totalPages ? btn("mappingPage", "下一页", "", current + 1) : "";
-      content += table(["源帖", "目标帖", "确认时间"], rows, "暂无已确认的源帖映射。");
+      content += table(["源帖", "目标帖或占位帖", "状态或确认时间"], rows, "暂无源帖映射。");
       content += `<div class="actions">${previous}<span>第 ${current}/${totalPages} 页 · 共 ${total} 条</span>${next}</div>`;
     } else if (!mappingError) {
       content = '<p class="hint" role="status">正在读取源帖映射…</p>';
     }
-    const clear = mappings?.total && !mappingError ? btn("clearMappings", "清理全部映射…") : "";
+    const clear = mappings?.confirmed_total && !mappingError ? btn("clearMappings", "清理已确认映射…") : "";
     if (mappings && !mappingError) {
       const days = mappings.retention_days;
       body += card("映射保留时间", pair("当前设置", days ? `保留 ${days} 天` : "永久保留"),
         btn("mappingRetention", "设置映射保留天数"));
     }
-    body += card("已确认映射", content, btn("mappingPage", "刷新", "", mappings?.page || 1) + clear);
+    body += card("源帖与目标帖", content, btn("mappingPage", "刷新", "", mappings?.page || 1) + clear);
   } else if (page === "staged") {
     body = stagedView === "history" ? renderDownloadHistory(table) : renderStaged();
   } else if (page === "pairs") {
@@ -369,7 +374,7 @@ function draw() {
   }
   const title = page === "mappings" ? "自动复制的源帖映射" : pages[page];
   const description = page === "mappings"
-    ? "查看已确认自动复制的源帖及其对应的目标帖。点击链接可打开对应消息。"
+    ? "占位帖发出后显示为待补齐。可在 Telegram Bot 中用原帖链接手动同步。"
     : page === "pairs" ? "自动复制按配对发送。手动和批量转发使用默认目标。"
     : page === "staged" ? "预览由 Bot 下载暂存的图片和视频。" : "";
   $("#page").innerHTML =
@@ -962,7 +967,7 @@ const handlers = {
     ),
   clearMappings: () =>
     modal(
-      "清理全部源帖映射",
+      "清理已确认的源帖映射",
       "<p>源帖和目标帖会保留。清理后，已有对应关系将无法用于自动编辑同步或手动同步。已复制的帖子不会因此重发。</p>",
       "确认清理",
       async () => {
