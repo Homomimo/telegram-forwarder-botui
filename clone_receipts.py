@@ -5,6 +5,8 @@ import tempfile
 from pathlib import Path
 
 import accounts
+
+
 class Uncertain(Exception):
     """A publication may already have reached Telegram."""
 
@@ -14,8 +16,6 @@ class ReceiptUnavailable(Uncertain):
 
 
 class Delivered(dict):
-    engine = "tdl"
-
     def __init__(self, mapping, actor):
         super().__init__(mapping)
         self.actor = str(actor)
@@ -85,8 +85,4 @@ def prepare_clone(data, binary, job, request):
         args += ["--relay-actor", str(request.actor)]
     if getattr(request, "durable_intent", False):
         args += ["--relay-intent", str(attempt / "intent")]
-    (attempt / "request.json").write_text(json.dumps({
-        "job": job["id"], "token": token, "channel": request.channel, "dest": job["dest"],
-        "members": request.ids, "target": target, "actor": request.actor,
-    }), encoding="utf-8")
     return args, receipt, token

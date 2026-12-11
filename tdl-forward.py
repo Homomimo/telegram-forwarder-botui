@@ -2342,18 +2342,6 @@ class MonitorMessageMap:
                 raise ValueError('相册已有已发送或待核对成员，未拆散发送，请人工核对')
         return reserved
 
-    def start_tdl_clone(self, source_id: int, mid: int, target_id: int, nonce: int) -> None:
-        # Atomically claim the rejected RPC reservation before starting an external process.
-        # A crash after this point is unresolved, never an invitation to send again.
-        with self.db:
-            changed = self.db.execute(
-                "UPDATE monitor_copy_intents SET transport='tdl' WHERE source_chat_id=? "
-                "AND source_message_id=? AND target_chat_id=? AND random_id=? "
-                "AND transport='telegram' AND completed=0", (source_id, mid, target_id, nonce),
-            ).rowcount
-            if changed != 1:
-                raise CopyOutcomeUnknown(f"TDL 发送记录已变化，未重复发送源消息 {mid}")
-
     def start_tdl_upload(self, source_id, target_id, reserved):
         # All members change transport in ONE transaction, immediately before publication.
         with self.db:
@@ -2363,16 +2351,6 @@ class MonitorMessageMap:
                     "AND transport='telegram' AND completed=0", (source_id, mid, target_id, nonce)).rowcount
                 if changed != 1:
                     raise CopyOutcomeUnknown('自动复制的发送记录已变化，未重复发送')
-
-    def complete_tdl_clone(self, source_id: int, mid: int, target_id: int, nonce: int) -> None:
-        with self.db:
-            changed = self.db.execute(
-                "UPDATE monitor_copy_intents SET completed=1 WHERE source_chat_id=? "
-                "AND source_message_id=? AND target_chat_id=? AND random_id=? "
-                "AND transport='tdl' AND completed=0", (source_id, mid, target_id, nonce),
-            ).rowcount
-            if changed != 1:
-                raise CopyOutcomeUnknown(f"TDL 完成记录未能保存，请核对源消息 {mid}")
 
     def release_rejected(self, source_id: int, target_id: int, reserved: dict[int, int]) -> None:
         # 只用于 Telegram 明确拒绝本次请求的情形，不用于网络中断或缺回执。

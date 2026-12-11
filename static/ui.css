@@ -5,7 +5,6 @@
   --ink: #252139;
   --muted: #756f83;
   --line: #e6e3ed;
-  --purple: #7350c1;
   --bg: #f7f7fb;
 }
 body {
@@ -283,8 +282,7 @@ main {
   color: #ad4852;
   background: #fcebef;
 }
-.review,
-.queued {
+.review {
   color: #92641b;
   background: #fff2d9;
 }

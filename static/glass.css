@@ -109,7 +109,7 @@ table .btn { min-height: 30px; padding: 3px 8px; }
 input, select { background: var(--soft); border-color: var(--line); }
 .tag { background: var(--soft); color: var(--muted); border-radius: 6px; }
 .done, .on { background: var(--positive-bg); color: var(--positive); }
-.review, .queued { background: var(--warning-bg); color: var(--warning); }
+.review { background: var(--warning-bg); color: var(--warning); }
 .failed { background: var(--danger-bg); color: var(--danger); }
 .err { color: var(--danger); }
 .note { background: var(--soft); color: var(--muted); }
