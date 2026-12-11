@@ -401,6 +401,8 @@ class ReviewPlaceholders:
             ids = record['members']
             observed = None
             if record['album']:
+                if not self.bot.tdl_monitor.album_caught_up(record['source']):
+                    raise SyncWriteDeferred(time.time() + 1)
                 queue.require_album_boundary_confirmation(task, ids)
                 reader, peer = await self.bot.monitor_album_reader(task)
                 observed, posts = await queue.read_album_snapshot(
@@ -416,6 +418,8 @@ class ReviewPlaceholders:
                     raise ValueError('已有送达或待核对成员，请核对目标频道。')
             async with queue.tdl_step(task):
                 if record['album']:
+                    if not self.bot.tdl_monitor.album_caught_up(record['source']):
+                        raise SyncWriteDeferred(time.time() + 1)
                     queue.require_album_boundary_confirmation(task, ids)
                     if queue.observed_album_ids(task).union(record['members']) != observed:
                         raise AlbumNotReady('占位补齐准备期间相册成员已变化')

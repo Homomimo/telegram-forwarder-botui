@@ -226,6 +226,7 @@ class _ChannelUpdates:
     ahead_posts: dict[int, int] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     recovery: asyncio.Task | None = None
+    caught_up: bool = False
 
 
 @dataclass
@@ -334,7 +335,11 @@ class RelayClient:
 
     def _start_channel_recovery(self, listener, channel, state):
         if state.recovery is None or state.recovery.done():
+            state.caught_up = False
             state.recovery = asyncio.create_task(self._recover_channel(listener, channel, state))
+
+    def _recovery_stop_date(self, channel):
+        return None
 
     def _save_channel_pts(self, listener, channel, state, pts, post_id=0, *, finish_bootstrap=False):
         pts = max(pts, state.pts or 0)
@@ -484,7 +489,7 @@ class RelayClient:
             return cutoff is None
 
     async def _admit_recovered_posts(self, peer, state, messages, chats, pts, stop_cursor, *, history_top=0,
-                                     history_stop_id=0, history_stop_date=None):
+                                     history_stop_id=0, history_stop_date=None, review_gap=False):
         channel = peer.channel_id
         groups = {}
         peer_id = types.PeerChannel(channel_id=channel)
@@ -513,6 +518,7 @@ class RelayClient:
             event.source_peer = peer
             event.bootstrap_since = since
             event.boundary_reason = boundary_reason
+            event.review_gap = review_gap
             if await handler(event) is False:
                 raise OSError('补拉的新帖未持久化')
             if stop_cursor != state.stopped_through:
@@ -523,7 +529,7 @@ class RelayClient:
         return len(groups), dispatched
 
     async def _recover_channel_history(self, channel, state, peer, after, top, pts, stop_cursor, *,
-                                       stop_post_id=0, stop_date=None):
+                                       stop_post_id=0, stop_date=None, review_gap=False):
         for start in range(after + 1, top + 1, _DIFFERENCE_LIMIT):
             async with self._difference_requests:
                 if stop_cursor != state.stopped_through or not self._watches_channel(channel):
@@ -537,6 +543,7 @@ class RelayClient:
                     await self._admit_recovered_posts(
                         peer, state, [message.raw for message in messages if message is not None], {}, pts, stop_cursor,
                         history_top=top, history_stop_id=stop_post_id, history_stop_date=stop_date,
+                        review_gap=review_gap,
                     )
         return True
 
@@ -631,21 +638,24 @@ class RelayClient:
                     since = state.bootstrap_since
                     state.through = max(state.through, next_pts)
                 if top > after:
-                    stop_post_id, stop_date = 0, None
+                    stop_post_id, stop_date = 0, self._recovery_stop_date(channel)
                     if listener is not None and stop_cursor:
-                        _, stop_post_id, stop_date = self._update_journal.channel_stop_boundary(channel)
+                        _, stop_post_id, observed_stop_date = self._update_journal.channel_stop_boundary(channel)
                         if stop_post_id:
                             after = max(after, stop_post_id)
-                            stop_date = None  # An exact message ID also distinguishes posts in the same second.
+                        elif observed_stop_date is not None:
+                            stop_date = max(stop_date or 0, observed_stop_date)
                     history_since = max(since or 0, stop_date or 0) or None
                     if not after and history_since is not None:
                         after = await self._history_start_at_date(peer, state, top, history_since, stop_cursor)
                         if after is None:
                             continue
-                    if after or history_since is not None:
+                    review_gap = not after and history_since is None and self._listener_role == 'tdl'
+                    if after or history_since is not None or review_gap:
                         logger.info('补扫频道历史：监听=%s 来源=%s 消息=%s→%s', self._listener_role, channel, after, top)
                         if not await self._recover_channel_history(channel, state, peer, after, top, next_pts, stop_cursor,
-                                                                   stop_post_id=stop_post_id, stop_date=stop_date):
+                                                                   stop_post_id=stop_post_id, stop_date=stop_date,
+                                                                   review_gap=review_gap):
                             continue
                     else:
                         logger.warning('频道差异已超出保留范围且没有旧帖边界，需核对历史：监听=%s 来源=%s 最新消息=%s',
@@ -659,6 +669,7 @@ class RelayClient:
                     chats = {chat.id: chat for chat in getattr(result, 'chats', ())}
                     group_count, dispatched = await self._admit_recovered_posts(
                         peer, state, new_posts, chats, next_pts, stop_cursor,
+                        history_stop_date=self._recovery_stop_date(channel),
                     )
                     candidates = {msg.id: msg for msg in messages
                                   if isinstance(msg, types.Message) and msg.edit_date and msg.peer_id == peer_id
@@ -674,6 +685,9 @@ class RelayClient:
                     for message in candidates.values():
                         if stop_cursor != state.stopped_through:
                             break
+                        stopped_at = self._recovery_stop_date(channel)
+                        if stopped_at is not None and (message.edit_date or 0) < stopped_at:
+                            continue
                         if await self._dispatch_message(EventKind.EDITED_MESSAGE, message, chats, recovered=True,
                                                         bootstrap_since=since) is False:
                             raise OSError('补拉的编辑未持久化')
@@ -685,6 +699,7 @@ class RelayClient:
                         self._save_channel_pts(listener, channel, state, next_pts, top, finish_bootstrap=finish_bootstrap)
                         state.initial_pts = None
                     if caught_up:
+                        state.caught_up = True
                         logger.info('已补拉频道差异：监听=%s 来源=%s pts=%s→%s 新帖组=%s 编辑=%s',
                                     self._listener_role, channel, cursor, state.pts, group_count, len(candidates))
                         state.recovery = None

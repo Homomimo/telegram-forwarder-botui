@@ -1,16 +1,18 @@
 """Exercise the TDL production listener and publisher without sending Telegram posts."""
 
+import asyncio
 import json
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import accounts
 import relay_delivery
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
 from tdl_monitor import TDLMonitor
+from telegram_client import _ChannelUpdates
 
 
 class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
@@ -71,6 +73,7 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                          {("monitor_copy", (21,)), ("monitor_edit", (20,))})
 
     async def test_album_clones_once_and_receipts_prevent_replay(self):
+        self.monitor._channel_updates['tdl:42', SOURCE] = _ChannelUpdates(10, caught_up=True)
         self.monitor._query = AsyncMock(return_value={"messages": [
             {"id": 21, "date": 10, "group": 99},
             {"id": 22, "date": 10, "group": 99},
@@ -127,3 +130,151 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command[command.index("--relay-edit-target") + 1], "808")
         self.assertEqual(task.status, app.TaskStatus.COMPLETED)
         self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 27, TARGET), 808)
+
+    async def test_nonfinal_difference_page_cannot_publish_half_an_album(self):
+        journal = self.bot.task_queue.journal
+        journal.save_channel_pts('tdl:42', SOURCE, 10, 20)
+        next_page = asyncio.Event()
+        entered = asyncio.Event()
+        rows = [{"id": mid, "date": 10, "group": 99} for mid in (21, 22, 23)]
+
+        async def query(operation, source, **args):
+            if operation == 'messages':
+                return {"messages": rows if next_page.is_set() else rows[:2]}
+            if args['pts'] == 10:
+                return {"pts": 11, "final": False, "messages": rows[:2]}
+            entered.set()
+            await next_page.wait()
+            return {"pts": 12, "final": True, "messages": rows[-1:]}
+
+        self.monitor._query = query
+        self.bot.tdl._run_command = AsyncMock(side_effect=self.reply)
+        self.monitor.resume_channel_updates()
+        state = self.monitor._channel_updates['tdl:42', SOURCE]
+        recovery = state.recovery
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            first = self.bot.task_queue.queue.get_nowait()
+            await self.bot.process_monitor_task(first)
+            self.bot.tdl._run_command.assert_not_awaited()
+            self.assertEqual(first.status, app.TaskStatus.PENDING)
+            self.assertEqual(journal.channel_pts('tdl:42', SOURCE), 11)
+        finally:
+            next_page.set()
+            await asyncio.wait_for(recovery, 3)
+        self.assertTrue(state.caught_up)
+        await self.bot.process_monitor_task(first)
+        command = self.bot.tdl._run_command.await_args.args[0]
+        self.assertEqual(command[command.index('--relay-members') + 1], '21,22,23')
+
+    async def test_activation_before_authorization_keeps_its_original_boundary(self):
+        journal = self.bot.task_queue.journal
+        self.monitor._actor = None
+        self.monitor.resume_channel_updates(since=100)
+        self.monitor._query = AsyncMock(side_effect=[
+            {"pts": 10},
+            {"pts": 11, "final": True, "messages": [{"id": 21, "date": 150}]},
+        ])
+
+        async def frames():
+            yield b'{"ready":42}\n'
+
+        with self.assertRaises(OSError):
+            await self.monitor._read(frames())
+        await asyncio.wait_for(self.monitor._channel_updates['tdl:42', SOURCE].recovery, 3)
+        self.assertEqual(journal.channel_pts('tdl:42', SOURCE), 11)
+        self.assertEqual(self.bot.task_queue.queue.get_nowait().message_ids, [21])
+
+    async def test_legacy_pts_without_post_boundary_keeps_visible_gap_for_review(self):
+        journal = self.bot.task_queue.journal
+        journal.save_channel_pts('user:1', SOURCE, 12)
+        journal.seed_tdl_channel_cursors('tdl:42')
+        post = {"id": 57, "date": 15}
+
+        async def query(operation, source, **args):
+            if operation == 'history':
+                return ({"messages": [post], "next": 57} if args['offset'] == 58 else {"messages": []})
+            if operation == 'messages':
+                return {"messages": [post]}
+            return {"pts": 30, "top": 57, "final": True, "messages": [post]}
+
+        self.monitor._query = query
+        self.monitor.resume_channel_updates()
+        await asyncio.wait_for(self.monitor._channel_updates['tdl:42', SOURCE].recovery, 3)
+        self.assertEqual(journal.channel_pts('tdl:42', SOURCE), 30)
+        ((_, state, fields),) = journal.restore()
+        self.assertEqual((state, fields['message_ids'], fields['boundary_review']), ('review', [57], 'gap'))
+        self.assertTrue(self.bot.task_queue.queue.empty())
+
+    async def test_single_observed_album_member_gets_a_recheck_and_source_read(self):
+        self.monitor._channel_updates['tdl:42', SOURCE] = _ChannelUpdates(10, caught_up=True)
+        self.monitor._query = AsyncMock(return_value={"messages": [
+            {"id": 21, "date": 10, "group": 99}, {"id": 22, "date": 10, "group": 99},
+        ]})
+        self.bot.tdl._run_command = AsyncMock(side_effect=self.reply)
+        task = self.task([21], album=99)
+        task.retries = 2
+        self.bot.task_queue.defer_album(task, ValueError('temporary read error'))
+        self.assertIn(task.job_id, self.bot.task_queue._album_rechecks)
+        self.bot.task_queue._leave_album_wait(task)
+        await self.bot.process_monitor_task(task)
+        self.assertEqual(task.status, app.TaskStatus.COMPLETED)
+        self.assertEqual(task.message_ids, [21, 22])
+
+    async def test_review_with_complete_receipt_rebuilds_mapping_at_restart(self):
+        task = self.task([26])
+        reserved = {26: 123}
+        command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, reserved)
+        queue = self.bot.task_queue
+        queue.journal.save(task, 'review')
+        self.bot.monitor_message_map().reserve(SOURCE, TARGET, task.message_ids, nonces=reserved)
+        self.reply(command)
+        queue._restore()
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 26, TARGET), 726)
+        self.assertIsNone(queue.journal.review(task.job_id))
+
+    async def test_older_edit_receipt_cannot_complete_a_newer_edit_after_restart(self):
+        queue = self.bot.task_queue
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {27: 808}, 'tdl:42')
+        first = self.task([27])
+        first.mode, first.last_edit_at = 'monitor_edit', 100
+        command = relay_delivery.prepare_automatic_clone(self.bot, first, 42, {27: 0}, edit_target=808)
+        self.reply(command)
+        queue.journal.save(first, 'sending')
+        second = self.task([27])
+        second.mode, second.last_edit_at = 'monitor_edit', 200
+        queue.journal.save(second)
+        queue._restore()
+        current = queue.queue.get_nowait()
+        self.assertEqual(current.last_edit_at, 200)
+        self.bot.tdl._run_command = AsyncMock(side_effect=self.reply)
+        await self.bot.process_monitor_task(current)
+        self.bot.tdl._run_command.assert_awaited_once()
+        self.assertEqual(current.status, app.TaskStatus.COMPLETED)
+
+    async def test_stop_invalidates_inflight_difference_and_keeps_post_stop_work(self):
+        queue = self.bot.task_queue
+        queue.journal.save_channel_pts('tdl:42', SOURCE, 10, 20)
+        entered = asyncio.Event()
+        pending = asyncio.Event()
+        rows = [{"id": 21, "date": 100}, {"id": 22, "date": 120}]
+
+        async def query(operation, source, **args):
+            if not entered.is_set():
+                entered.set()
+                await pending.wait()
+            return {"pts": 12, "final": True, "messages": rows}
+
+        self.monitor._query = query
+        self.monitor.resume_channel_updates()
+        await asyncio.wait_for(entered.wait(), 3)
+        state = self.monitor._channel_updates['tdl:42', SOURCE]
+        old = state.recovery
+        with patch('task_journal.time.time', return_value=110):
+            queue._cancel_pending()
+        await asyncio.gather(old, return_exceptions=True)
+        self.assertTrue(old.cancelled())
+        self.monitor.resume_channel_updates()
+        await asyncio.wait_for(state.recovery, 3)
+        self.assertEqual(queue.queue.get_nowait().message_ids, [22])
+        self.assertTrue(queue.queue.empty())

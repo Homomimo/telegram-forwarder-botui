@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -38,9 +39,69 @@ class TDLMonitor(RelayClient):
     def is_connected(self):
         return self._actor is not None and self.process is not None and self.process.returncode is None
 
+    def watched_sources(self):
+        return tuple(self._watch_sources())
+
+    def album_caught_up(self, source):
+        state = self._channel_updates.get((f'tdl:{self.account_id}', source))
+        return self.is_connected() and state is not None and state.caught_up
+
+    def resume_channel_updates(self, *, since=None):
+        if since is not None:
+            for source in self.watched_sources():
+                if self.bot.strict_pairs:
+                    configured = self.bot.channel_pairs[source][2]
+                else:
+                    configured = max(self.bot.legacy_resumed_at, self.bot.legacy_source_since.get(source, 0))
+                self._update_journal.begin_channel_bootstrap('tdl:pending', source, min(since, configured or since))
+        super().resume_channel_updates(since=since)
+
+    def cancel_channel_updates(self, stops):
+        for state in self._channel_updates.values():
+            state.caught_up = False
+            if state.recovery is not None:
+                state.recovery.cancel()
+                state.recovery = None
+        super().cancel_channel_updates(stops)
+
+    def _recovery_stop_date(self, channel):
+        return self._update_journal.tdl_stop_date(channel)
+
+    async def _recover_channel_history(self, channel, state, peer, after, top, pts, stop_cursor, *,
+                                       stop_post_id=0, stop_date=None, review_gap=False):
+        if not review_gap:
+            return await super()._recover_channel_history(
+                channel, state, peer, after, top, pts, stop_cursor,
+                stop_post_id=stop_post_id, stop_date=stop_date,
+            )
+        # With no known post ID, paginate available history rather than probing every numeric ID.
+        offset = top + 1 if top < 2**31 - 1 else 0
+        source = types.PeerChannel(channel_id=channel)
+        while True:
+            async with self._difference_requests:
+                if stop_cursor != state.stopped_through or not self._watches_channel(channel):
+                    return False
+                page = await self._query("history", channel, offset=offset)
+            async with state.lock:
+                if stop_cursor != state.stopped_through or not self._watches_channel(channel):
+                    return False
+                messages = [self._message(source, row) for row in page.get("messages") or ()
+                            if row["id"] <= top]
+                await self._admit_recovered_posts(
+                    peer, state, messages, {}, pts, stop_cursor, history_top=top, review_gap=True,
+                )
+            next_offset = page.get("next", 0)
+            if not next_offset:
+                return True
+            if offset and next_offset >= offset:
+                raise OSError("TDL history cursor did not advance")
+            offset = next_offset
+
     async def run(self):
+        started_at = int(time.time())
         while True:
             try:
+                self.resume_channel_updates(since=started_at)
                 source = self.session.stat()
                 with TemporaryDirectory(prefix="tdl-listener-", dir=self.data) as home:
                     session = Path(home) / ".tdl" / "data" / "default"

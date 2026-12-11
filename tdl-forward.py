@@ -409,10 +409,14 @@ class TaskQueue:
             if state in ('sending', 'review', 'retry_rejected'):
                 if task.mode == 'monitor_copy':
                     m = self.bot.monitor_message_map()
-                    if task.auto_tdl_attempt and state == 'sending':
+                    if task.auto_tdl_attempt and state in ('sending', 'review'):
                         try:
-                            pairs = relay_delivery.recover_automatic_clone(self.bot, task)
-                            if pairs is None:
+                            reserved = list(dict(task.auto_tdl_attempt['reserved']))
+                            if not set(task.message_ids).issubset(reserved):
+                                raise CopyOutcomeUnknown('TDL 回执与待核对任务不一致')
+                            pairs = relay_delivery.recover_automatic_clone(
+                                self.bot, replace(task, message_ids=reserved))
+                            if pairs is None and state == 'sending':
                                 m.release_rejected(task.source_chat_id, task.target_chat_id,
                                                    dict(task.auto_tdl_attempt['reserved']))
                                 task.auto_tdl_attempt = None
@@ -420,26 +424,28 @@ class TaskQueue:
                                 ready.append(task)
                                 continue
                             new = {}
-                            for src, dst in pairs.items():
+                            for src, dst in (pairs or {}).items():
                                 existing = m.get(task.source_chat_id, src, task.target_chat_id)
                                 if existing is None:
                                     new[src] = dst
                                 elif existing != dst:
                                     raise CopyOutcomeUnknown('TDL 回执与已保存的目标帖不一致')
-                            m.remember(task.source_chat_id, task.target_chat_id, new, f'tdl:{pairs.actor}',
-                                       album_member=task.grouped_id is not None)
-                            self.save_copy_receipts(task, pairs, state=state)
+                            if pairs:
+                                m.remember(task.source_chat_id, task.target_chat_id, new, f'tdl:{pairs.actor}',
+                                           album_member=task.grouped_id is not None)
+                                self.save_copy_receipts(task, pairs, state=state)
                         except relay_delivery.TDLRateLimited as exc:
-                            m.release_rejected(task.source_chat_id, task.target_chat_id,
-                                               dict(task.auto_tdl_attempt['reserved']))
-                            self.journal.save_sync_wait(task.target_chat_id, exc.ready_at, exc.at,
-                                                        forwarding=exc.forwarding)
-                            task.auto_tdl_attempt = None
-                            task.retry_ready_at = max(task.retry_ready_at or 0, exc.ready_at)
-                            task.ready_at = max(task.ready_at, task.retry_ready_at)
-                            self.journal.save(task)
-                            ready.append(task)
-                            continue
+                            if state == 'sending':
+                                m.release_rejected(task.source_chat_id, task.target_chat_id,
+                                                   dict(task.auto_tdl_attempt['reserved']))
+                                self.journal.save_sync_wait(task.target_chat_id, exc.ready_at, exc.at,
+                                                             forwarding=exc.forwarding)
+                                task.auto_tdl_attempt = None
+                                task.retry_ready_at = max(task.retry_ready_at or 0, exc.ready_at)
+                                task.ready_at = max(task.ready_at, task.retry_ready_at)
+                                self.journal.save(task)
+                                ready.append(task)
+                                continue
                         except (OSError, ValueError, KeyError, relay_delivery.Uncertain, CopyOutcomeUnknown):
                             logger.warning('未能恢复 TDL 自动投递回执，保留待核对：任务=%s', task.job_id)
                     if state == 'retry_rejected' and task.rejected_route:
@@ -495,6 +501,8 @@ class TaskQueue:
             if task.mode == 'monitor_edit':
                 if task.edit_key in edits:
                     existing = edits[task.edit_key]
+                    if task.last_edit_at >= existing.last_edit_at:
+                        existing.auto_tdl_attempt = task.auto_tdl_attempt
                     existing.edit_ready_at = max(existing.edit_ready_at, task.edit_ready_at)
                     existing.last_edit_at = max(existing.last_edit_at, task.last_edit_at)
                     existing.retry_ready_at = max(existing.retry_ready_at, task.retry_ready_at)
@@ -719,7 +727,7 @@ class TaskQueue:
 
     def require_album_boundary_confirmation(self, task, ids):
         if self.journal.boundary_review_for(task.source_chat_id, task.target_chat_id, ids, task.grouped_id):
-            raise AlbumNotReady('相册包含待核对的同秒帖子，等待确认后整组发送')
+            raise AlbumNotReady('相册包含待核对的帖子，等待确认后整组发送')
 
     def requeue_expanded_album(self, task, ids, client, mappings, reserved):
         role = 'bot' if client is self.bot.client else 'user'
@@ -742,7 +750,7 @@ class TaskQueue:
 
     async def read_album_snapshot(self, task, client, peer, *, expected=(), confirm_extra=False, reader=read_members):
         observed = self.observed_album_ids(task).union(expected)
-        if len(observed) < 2:
+        if len(observed) < 2 and client is not self.bot.tdl_monitor:
             raise AlbumNotReady('等待更多已观察的相册成员')
         posts = await reader(client, peer, sorted(observed), task.grouped_id)
         ids = [post.id for post in posts]
@@ -760,7 +768,7 @@ class TaskQueue:
         if task.retries < 2:
             self.retry_later(task, 2 ** (task.retries + 1))
         else:
-            recheck_members = len(self.observed_album_ids(task)) >= 2
+            recheck_members = self.bot.tdl_monitor is not None or len(self.observed_album_ids(task)) >= 2
             self.journal.save(task, 'wait_album')
             task.status = TaskStatus.PENDING
             task.waiting_for_album = True
@@ -891,6 +899,7 @@ class TaskQueue:
             self.current_task.job_id if self.current_task else None,
             [t.job_id for t in self._retry_timers.values()], stop_current, protected_ids=tuple(self._tdl_steps),
             channel_cursors=[row for row in cursors if row[0] is not None],
+            tdl_sources=self.bot.tdl_monitor.watched_sources() if self.bot.tdl_monitor is not None else (),
         )
         for _, channel, pts in cursors:
             stops[channel] = max(stops.get(channel, 0), pts)
@@ -1076,7 +1085,7 @@ class TaskQueue:
                                        target_chat_id=target_chat_id, source_chat_id=source_chat_id,
                                        created_at=time.time(), mode=mode, message_ids=message_ids,
                                        grouped_id=grouped_id, observer=observer, boundary_review=boundary_review)
-                    logger.warning('同秒来源需核对：%s → %s（%s）', link, target_chat_id, boundary_review)
+                    logger.warning('来源边界需核对：%s → %s（%s）', link, target_chat_id, boundary_review)
                 self.journal.save(held, 'review')
                 return self.queue.qsize()
         if observer is not None:
@@ -1138,10 +1147,11 @@ class TaskQueue:
                     existing.edit_dirty = True
                 merged = existing.followup or existing
                 if task is not merged and task.last_edit_at > merged.last_edit_at:
-                    updated = replace(merged, last_edit_at=task.last_edit_at)
+                    updated = replace(merged, last_edit_at=task.last_edit_at, auto_tdl_attempt=None)
                     self.refresh_deadline(updated)
                     self.journal.save(updated)
                     merged.last_edit_at = updated.last_edit_at
+                    merged.auto_tdl_attempt = updated.auto_tdl_attempt
                     merged.retry_ready_at = updated.retry_ready_at
                     merged.edit_ready_at, merged.ready_at = updated.edit_ready_at, updated.ready_at
                 if observer:
@@ -1282,6 +1292,7 @@ class TaskQueue:
                 if task.followup:
                     if task.followup.last_edit_at > task.last_edit_at:
                         task.last_edit_at = task.followup.last_edit_at
+                        task.auto_tdl_attempt = None
                         self.refresh_deadline(task)
                         if task.job_id in self._peer_wait:
                             self.journal.save(task, 'wait_peer')
@@ -3222,7 +3233,7 @@ class TelegramBot:
                  else max(self.legacy_resumed_at, self.legacy_source_since.get(source_id, 0)))
         bootstrap_since = getattr(event, 'bootstrap_since', None)
         boundary_reason = getattr(event, 'boundary_reason', 'bootstrap')
-        boundary_review = None
+        boundary_review = 'gap' if getattr(event, 'review_gap', False) and not edited else None
         if since or bootstrap_since is not None:
             for mid, item in list(members.items()):
                 date = getattr(item, 'date', None)
@@ -3246,7 +3257,7 @@ class TelegramBot:
                                                                  epoch=epoch, route_revision=route_revision)
                             accepted = admitted and accepted
                     del members[mid]
-                elif at_boundary and not edited:
+                elif at_boundary and not edited and boundary_review is None:
                     boundary_review = boundary_reason
         if not members:
             return accepted
@@ -3757,6 +3768,9 @@ class TelegramBot:
                 queue.defer_until(task, time.time() + 1)
             return
         if whole_album:
+            if not self.tdl_monitor.album_caught_up(source):
+                queue.defer_until(task, time.time() + 1)
+                return
             client, peer = await self.monitor_album_reader(task)
             try:
                 observed, posts = await queue.read_album_snapshot(task, client, peer, confirm_extra=True)
@@ -3771,6 +3785,9 @@ class TelegramBot:
             ids = task.message_ids
         async with queue.tdl_step(task):
             async with self._monitor_db_lock:
+                if whole_album and not self.tdl_monitor.album_caught_up(source):
+                    queue.defer_until(task, time.time() + 1)
+                    return
                 queue.check_sync_write(target, forwarding=True)
                 if queue.journal.boundary_review_for(source, target, ids, task.grouped_id):
                     task.status = TaskStatus.COMPLETED
@@ -4875,7 +4892,8 @@ class TelegramBot:
                     lines.append(f"#{item['job_id']} {item['mode']}：{source}{detail} · {source_label} → {target_label}{target_ref}\n")
                     if item.get('boundary_review'):
                         count = ' <相册实际项数>' if item.get('grouped_id') is not None else ''
-                        lines.append(f"发布时间与监听或停止边界同秒，核实后用 /queue confirm {item['job_id']}{count}\n")
+                        reason = '旧频道游标缺少消息边界' if item['boundary_review'] == 'gap' else '发布时间与监听或停止边界同秒'
+                        lines.append(f"{reason}，核实后用 /queue confirm {item['job_id']}{count}\n")
                 if len(recent) > 5:
                     lines.append(f"下一页：/queue {recent[4]['job_id']}\n")
                 lines.append('核对完成后：/queue done <任务ID> 或 /queue done all')

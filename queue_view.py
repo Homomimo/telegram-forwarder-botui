@@ -51,7 +51,8 @@ def review_row(bot, row, evidence=None, *, held):
     if row.get('boundary_review'):
         action = '启动监听' if row['boundary_review'] == 'bootstrap' else '停止任务'
         count = ' <相册实际项数>' if row.get('grouped_id') is not None else ''
-        hint = f'发布时间与{action}同秒。核实原帖后，在 Telegram Bot 发送 /queue confirm {row["job_id"]}{count}。'
+        reason = '旧频道游标缺少消息边界' if row['boundary_review'] == 'gap' else f'发布时间与{action}同秒'
+        hint = f'{reason}。核实原帖后，在 Telegram Bot 发送 /queue confirm {row["job_id"]}{count}。'
     return dict(type='forward', id=row['job_id'], label=mode_label(row.get('mode')),
                 status='待核对', bucket='review', source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=row['link'],
