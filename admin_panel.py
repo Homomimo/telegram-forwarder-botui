@@ -1190,7 +1190,7 @@ class AdminPanel:
         actions = []
         if selected in ('all', 'forward'):
             actions.append(('⏹ 停止任务…', 'ask:stop'))
-        actions.append(('清理…', f'queue-cleanup:{selected}:{page}:0'))
+        actions.append(('清理任务队列', f'queue-cleanup:{selected}:{page}:0'))
         if actions:
             rows.append(actions)
         if selected in ('all', 'download') and view['downloads_configured']:
