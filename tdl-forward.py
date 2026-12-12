@@ -965,8 +965,12 @@ class TaskQueue:
                 for runner in cancelled:
                     runner.cancel()
                 await asyncio.gather(*cancelled, return_exceptions=True)
-                self.journal.discard([task.job_id for runner, task in fallback
-                                      if runner.cancelled() and not task.send_started])
+                for runner, task in fallback:
+                    if runner.cancelled() and not task.send_started:
+                        try:
+                            self.journal.discard([task.job_id])
+                        except (sqlite3.Error, OSError):
+                            logger.exception("停止回退任务时清理发送记录失败：任务=%s", task.job_id)
                 for _, current in manual:
                     # A manual step still in preflight has no attempted members.
                     if current.manual_meta is None and not current.send_started:
