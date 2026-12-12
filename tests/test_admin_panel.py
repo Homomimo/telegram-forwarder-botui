@@ -1180,7 +1180,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         staging = FileStaging(self.bot, root, root)
         link = f'https://t.me/c/{SOURCE}/7'
-        item = dict(mid=7, group=None, name='clip.mp4', mime='video/mp4', expected=3)
+        item = dict(mid=7, group=None, name='照片.jpg', mime='image/jpeg', expected=8)
+        self.client.get_messages.return_value = [photo(7)]
         plan = dict(link=link, channel=SOURCE, title='素材', items=[item])
         job = staging.enqueue_download(UID, link, plan=plan)
         name = staged_name('素材', item['name'], 7)
@@ -1190,14 +1191,14 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         old_file.write_bytes(b'old bytes')
 
         async def transfer(url, path, *, on_progress):
-            Path(path).write_bytes(b'new')
+            Path(path).write_bytes(b'new-data')
 
         # A fresh worker uses the directory identity persisted with the new job.
         reopened = FileStaging(self.bot, root, root)
         with patch.object(self.bot.tdl, 'download_media', side_effect=transfer):
             await reopened.download(job, plan)
         self.assertEqual(old_file.read_bytes(), b'old bytes')
-        self.assertEqual((root / f'relay-job-{job}' / name).read_bytes(), b'new')
+        self.assertEqual((root / f'relay-job-{job}' / name).read_bytes(), b'new-data')
         self.assertEqual(reopened.job(UID, job).state, 'done')
 
     async def test_discard_failed_download_cleans_checkpoints_after_bot_and_web_confirmation(self):
@@ -1207,11 +1208,12 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)
         link = f'https://t.me/c/{SOURCE}/7'
         plan = dict(link=link, channel=SOURCE, title='素材',
-                    items=[dict(mid=mid, group=1, name='test.bin', mime='application/octet-stream', expected=4)
+                    items=[dict(mid=mid, group=1, name='照片.jpg', mime='image/jpeg', expected=8)
                            for mid in (7, 8)])
+        self.client.get_messages.return_value = [photo(7, group=1), photo(8, group=1)]
 
         async def transfer(url, path, *, on_progress):
-            Path(path).write_bytes(b'full' if url.endswith('/7') else b'ab')
+            Path(path).write_bytes(b'fullsize' if url.endswith('/7') else b'ab')
 
         async def failed_job():
             job = staging.enqueue_download(UID, link, plan=plan)
@@ -1222,7 +1224,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                 staging.finish(db, job, 'failed', '下载文件不完整')
             with closing(staging.connect()) as db:
                 working = staging._work_directory(db, job)
-            self.assertEqual(sorted(path.stat().st_size for path in working.iterdir()), [2, 4])
+            self.assertEqual(sorted(path.stat().st_size for path in working.iterdir()), [2, 8])
             self.assertEqual(staging.job(UID, job).completed, 1)
             return job, working
 
@@ -1240,6 +1242,25 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, '请确认'):
             await console.command('download-control', payload, owner=UID)
         self.assertTrue(web_files.is_dir())
+        foreign = web_files / 'host-note.txt'
+        foreign.write_bytes(b'keep')
+        for action in ('discard', 'restart'):
+            with self.assertRaisesRegex(ValueError, '已保留'):
+                staging.control(UID, web_job, action)
+            self.assertEqual(foreign.read_bytes(), b'keep')
+            self.assertEqual(sorted(path.stat().st_size for path in web_files.iterdir()), [2, 4, 8])
+            self.assertEqual(staging.job(UID, web_job).completed, 1)
+        foreign.unlink()
+        # A matching planned name and byte count are not a download checkpoint.
+        unregistered = web_files / staged_name('素材', '照片.jpg', 8)
+        unregistered.write_bytes(b'new data')
+        for action in ('discard', 'restart'):
+            with self.assertRaisesRegex(ValueError, '已保留'):
+                staging.control(UID, web_job, action)
+        with self.assertRaisesRegex(ValueError, '未登记的同名文件'):
+            await staging.download(web_job, plan)
+        self.assertEqual(unregistered.read_bytes(), b'new data')
+        unregistered.unlink()
         unexpected = root / f'relay-job-{web_job}'
         unexpected.mkdir()
         (unexpected / 'keep').write_bytes(b'external')
@@ -1255,6 +1276,41 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         with closing(staging.connect()) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM download_parts').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 0)
+
+    async def test_file_cleanup_preserves_replaced_files_including_during_recovery(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        self.client.get_messages.side_effect = lambda _, ids: [photo(7)] if isinstance(ids, list) else photo(7)
+
+        async def transfer(url, path, *, on_progress):
+            Path(path).write_bytes(b'original')
+
+        job = staging.enqueue_download(UID, link)
+        with patch.object(self.bot.tdl, 'download_media', side_effect=transfer):
+            await staging.download(job, staging.job(UID, job).plan)
+        record, = staging.files()[0]
+        path = staging.media_path(record)
+        updated = root / 'new'
+        updated.write_bytes(b'replaced')
+        updated.replace(path)
+        with self.assertRaisesRegex(OSError, '暂存文件已变化'):
+            staging.open_media(record)
+        with self.assertLogs('file_staging', 'WARNING'):
+            self.assertEqual(staging.clean([record['id']]), ([], 0, 1))
+        self.assertEqual(path.read_bytes(), b'replaced')
+        self.assertEqual(staging.get(record['id']), record)
+
+        # Legacy catalogs only have a size. An unfinished cleanup must recheck it too.
+        legacy = root / 'relay-99-1'
+        legacy.write_bytes(b'changed size')
+        with closing(staging.connect()) as db, db:
+            db.execute("INSERT INTO files VALUES('99-1',99,?)", (json.dumps({'size': 4}),))
+            db.execute("INSERT INTO file_cleanup VALUES('99-1')")
+        with self.assertLogs('file_staging', 'WARNING'):
+            self.assertEqual(FileStaging(self.bot, root, root)._finish_cleanups(), ([], 1))
+        self.assertEqual(legacy.read_bytes(), b'changed size')
+        self.assertIsNotNone(staging.get('99-1'))
 
     async def test_file_cleanup_keeps_file_until_intent_is_saved_and_recovers_after_unlink(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

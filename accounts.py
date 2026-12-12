@@ -21,6 +21,10 @@ from pyrogram.qrlogin import QRLogin
 runtime_lock = threading.Lock()
 
 
+class TDLAccountWait(Exception):
+    """Return a queued download to its scheduler during a shared account wait."""
+
+
 class TDLQueue:
     """Order TDL steps on the Bot loop and exclude a concurrent QR session commit."""
     def __init__(self):
@@ -29,18 +33,22 @@ class TDLQueue:
         self.blocked_until = 0
 
     @asynccontextmanager
-    async def slot(self, activity='其他 TDL 操作', *, listener=False):
+    async def slot(self, activity='其他 TDL 操作', *, listener=False, defer_on_limit=False):
         while True:
             # Keep listening and credential replacement available during a publisher wait.
             if not listener and self.blocked_until > time.time():
+                if defer_on_limit:
+                    raise TDLAccountWait
                 await asyncio.sleep(max(0, self.blocked_until - time.time()))
             async with self.waiters:
                 if not listener and self.blocked_until > time.time():
                     continue
                 while not runtime_lock.acquire(False):
                     await asyncio.sleep(0.05)
-                self.activity = activity
                 try:
+                    if not listener and self.blocked_until > time.time():
+                        continue
+                    self.activity = activity
                     yield
                 finally:
                     self.activity = None

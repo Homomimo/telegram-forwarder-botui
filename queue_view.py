@@ -168,12 +168,15 @@ def download_row(record, paused, *, detail=False):
     row = dict(type='download', id=record.id, label=kind, status=status, bucket=bucket,
                state=state, source=source, link=links[0] if links else None, progress=progress,
                completed=record.completed, count=total)
-    remaining = math.ceil(getattr(record, 'ready', 0) - time.time())
+    ready = getattr(record, 'ready', 0)
+    tdl_ready = getattr(record, 'tdl_ready', 0)
+    remaining = math.ceil(max(ready, tdl_ready) - time.time())
     if remaining > 0 and state in ('pending', 'paused', 'failed'):
         if state == 'pending' and not paused:
             row['status'] = '限流等待'
-        wait = f'Telegram 限流，剩余 {remaining} 秒'
-        row.update(retry_in=remaining, wait_reason='Telegram 限流',
+        reason = 'TDL 账号限流' if tdl_ready > ready else 'Telegram 限流'
+        wait = f'{reason}，剩余 {remaining} 秒'
+        row.update(retry_in=remaining, wait_reason=reason,
                    progress=f'{progress} · {wait}' if progress else wait)
     if detail:
         row.update(links=links, result=record.result, created_at=record.created_at, finished_at=record.finished_at)

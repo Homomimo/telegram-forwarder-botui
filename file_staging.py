@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import sqlite3
 import stat
 import time
@@ -19,6 +18,7 @@ from pyrogram.raw import types
 
 from telegram_client import FLOOD_WAIT
 
+from accounts import TDLAccountWait
 from channel_input import parse_reference
 from monitor_clone import expected_size, media_key
 
@@ -53,6 +53,7 @@ class FileJob(NamedTuple):
     plan: dict
     completed: int
     ready: float = 0
+    tdl_ready: float = 0
 
 
 def mounted_downloads():
@@ -116,6 +117,13 @@ def download_name(plan, item):
     title = item.get('title', plan.get('title'))
     channel_id = channel if plan.get('channels', 1) > 1 else None
     return staged_name(title, item['name'], item['mid'], channel_id=channel_id)
+
+
+def matches_file(status, item):
+    # Older catalogs and checkpoints only recorded the expected length.
+    return (stat.S_ISREG(status.st_mode) and status.st_size == item['size']
+            and ('inode' not in item or status.st_ino == item['inode'])
+            and ('mtime_ns' not in item or status.st_mtime_ns == item['mtime_ns']))
 
 
 def size_label(size):
@@ -273,8 +281,10 @@ class FileStaging:
                 link = plan.get('link')
                 if state == 'done':
                     completed = len(plan.get('items', ()))
+                tdl_ready = self.bot.tdl_queue.blocked_until if state in ('pending', 'paused') else 0
                 jobs.append(FileJob(job, kind, state, self.progress.get(job, result) if state == 'working' else result,
-                                    link if isinstance(link, str) else None, created, finished, plan, completed, ready))
+                                    link if isinstance(link, str) else None, created, finished, plan, completed, ready,
+                                    tdl_ready))
             return jobs
 
     @staticmethod
@@ -314,6 +324,7 @@ class FileStaging:
             with closing(self.connect()) as db, db:
                 db.execute('BEGIN IMMEDIATE')
                 working = self._work_directory(db, job)
+                checkpoints = self._download_checkpoints(db, job)
                 if db.execute('SELECT 1 FROM files WHERE job=?', (job,)).fetchone():
                     raise ValueError('这个任务已有暂存文件，请从暂存文件列表管理。')
                 if working.is_symlink() or destination.is_symlink():
@@ -321,11 +332,11 @@ class FileStaging:
                 if destination.exists():
                     # An interrupted catalog commit can leave the old work directory renamed.
                     # Use the checkpoints to distinguish that case from an unrelated host directory.
-                    if working.exists() or not self._matches_checkpoints(destination, self._download_checkpoints(db, job)):
+                    if working.exists() or not self._matches_checkpoints(destination, checkpoints):
                         raise ValueError('暂存目录与任务记录不匹配，请先核对暂存区。')
                     working = destination
                 if working.exists():
-                    shutil.rmtree(working)
+                    self._clear_work_directory(working, row.plan, checkpoints)
                 db.execute('DELETE FROM download_parts WHERE job=?', (job,))
                 db.execute('DELETE FROM jobs WHERE id=? AND owner=?', (job, owner))
             self.wake.set()
@@ -359,12 +370,8 @@ class FileStaging:
                     if working.exists() or not self._matches_checkpoints(destination, checkpoints):
                         raise ValueError('暂存目录与任务记录不匹配，请先核对暂存区。')
                     destination.rename(working)
-                # The last rename can precede its SQLite checkpoint. Remove only known job names.
-                names = {self.media_path(item).name for item in checkpoints.values()}
                 if working.exists():
-                    names.update(download_name(row.plan, item) for item in row.plan.get('items', ()))
-                    for name in names:
-                        (working / name).unlink(missing_ok=True)
+                    self._clear_work_directory(working, row.plan, checkpoints)
                 db.execute('DELETE FROM download_parts WHERE job=?', (job,))
             else:
                 plan = dict(row.plan, verify_items=True)
@@ -405,7 +412,7 @@ class FileStaging:
                      | getattr(os, 'O_NONBLOCK', 0))
         try:
             status = os.fstat(fd)
-            if not stat.S_ISREG(status.st_mode) or status.st_size != item['size']:
+            if not matches_file(status, item):
                 raise OSError('暂存文件已变化')
             return os.fdopen(fd, 'rb')
         except BaseException:
@@ -458,8 +465,16 @@ class FileStaging:
                 file_id = item['id']
                 try:
                     path = self.media_path(item)
-                    path.unlink(missing_ok=True)
-                except OSError:
+                    try:
+                        status = path.lstat()
+                    except FileNotFoundError:
+                        pass  # An earlier cleanup may have unlinked it before its database commit.
+                    else:
+                        if not matches_file(status, item):
+                            raise OSError('暂存文件已变化')
+                        path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning('暂存文件 %s 未清理，请核对暂存区：%s', file_id, exc)
                     failed += 1
                     db.execute('DELETE FROM file_cleanup WHERE id=?', (file_id,))
                     continue
@@ -606,6 +621,16 @@ class FileStaging:
         return dict(links=links, channels=len(channels), groups=len(albums),
                     items=list(items.values())), []
 
+    @staticmethod
+    def _checked_item(item, post, *, refresh=False):
+        if post is None or post.grouped_id != item['group']:
+            raise ValueError('原帖已不可用或相册归属已变化，请重新选择要下载的帖子。')
+        current = dict(media_info(post), expected=expected_size(post))
+        # Old plans lack the Telegram media key. Still check all recorded metadata.
+        if not refresh and any(item[key] != value for key, value in current.items() if key in item):
+            raise ValueError(f'原帖 #{item["mid"]} 的附件已变化，请核对原帖后选择「重新下载」。')
+        return dict(item, **current)
+
     async def _refresh_download_items(self, payload, part_ids, finished):
         # Keep the confirmed selection, including the order of a multi-link download.
         ids_by_channel = {}
@@ -627,14 +652,7 @@ class FileStaging:
                 continue
             channel = item.get('channel', payload.get('channel'))
             post = posts_by_channel[channel].get(item['mid'])
-            if post is None or post.grouped_id != item['group']:
-                raise ValueError('原帖已不可用或相册归属已变化，请重新选择要下载的帖子。')
-            current = dict(media_info(post), expected=expected_size(post))
-            # Old plans lack the Telegram media key. Still check all recorded metadata.
-            if not payload.get('refresh_items') and any(
-                    item[key] != value for key, value in current.items() if key in item):
-                raise ValueError(f'原帖 #{item["mid"]} 的附件已变化，请核对原帖后选择「重新下载」。')
-            items.append(dict(item, **current))
+            items.append(self._checked_item(item, post, refresh=payload.get('refresh_items')))
         return items
 
     def _work_directory(self, db, job):
@@ -657,14 +675,58 @@ class FileStaging:
 
     @staticmethod
     def _matches_checkpoints(directory, checkpoints):
-        expected = {item['storage_name']: item['size'] for item in checkpoints.values()}
+        expected = {item['storage_name']: item for item in checkpoints.values()}
         if not expected or len(expected) != len(checkpoints) or directory.is_symlink() or not directory.is_dir():
             return False
         entries = {path.name: path for path in directory.iterdir()}
         return entries.keys() == expected.keys() and all(
-            not path.is_symlink() and path.is_file() and path.stat().st_size == expected[name]
+            matches_file(path.lstat(), expected[name])
             for name, path in entries.items()
         )
+
+    @staticmethod
+    def _clear_work_directory(directory, plan, checkpoints):
+        # A planned name alone never proves ownership of a finished file.
+        expected = {item['storage_name']: item for item in checkpoints.values()}
+        partials = {}
+        for index, item in enumerate(plan.get('items', ()), 1):
+            part_id = index if plan.get('links') else item['mid']
+            name = f'.{part_id}.part'
+            checkpoint = checkpoints.get(part_id)
+            if checkpoint is None:
+                partials[name] = item['expected']
+            elif 'inode' in checkpoint and not (directory / checkpoint['storage_name']).exists():
+                expected[name] = checkpoint  # Interrupted between the commit and rename.
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError('下载目录不可用，请先核对暂存区。')
+        files = list(directory.iterdir())
+        for path in files:
+            status = path.lstat()
+            if path.name in partials:
+                limit = partials[path.name]
+                if stat.S_ISREG(status.st_mode) and (not limit or status.st_size <= limit):
+                    continue
+            elif path.name in expected and matches_file(status, expected[path.name]):
+                continue
+            raise ValueError('下载工作目录含有未知或已变化的文件，已保留，请先核对暂存区。')
+        for path in files:
+            path.unlink()
+        directory.rmdir()
+
+    @staticmethod
+    def _finish_download_part(working, part_id, checkpoint):
+        target = working / checkpoint['storage_name']
+        if target.exists() or target.is_symlink():
+            if not matches_file(target.lstat(), checkpoint):
+                raise ValueError('已下载的文件已变化，请先核对暂存区。')
+            return True
+        temporary = working / f'.{part_id}.part'
+        if 'inode' not in checkpoint or not (temporary.exists() or temporary.is_symlink()):
+            return False
+        if not matches_file(temporary.lstat(), checkpoint):
+            raise ValueError('下载临时文件已变化，请先核对暂存区。')
+        temporary.rename(target)
+        return True
 
     async def download(self, job, payload):
         if 'items' not in payload:
@@ -694,8 +756,7 @@ class FileStaging:
             saved = [finished[part_id] for part_id in part_ids]
         else:
             for part_id, checkpoint in list(finished.items()):
-                path = working / checkpoint['storage_name']
-                if path.is_file() and not path.is_symlink() and path.stat().st_size == checkpoint['size']:
+                if self._finish_download_part(working, part_id, checkpoint):
                     continue
                 await self._write_download(lambda db: db.execute(
                     'DELETE FROM download_parts WHERE job=? AND mid=?', (job, part_id)
@@ -714,9 +775,12 @@ class FileStaging:
                 if part_id in finished:
                     continue
                 record = await self._download_item(job, payload, item, working, index, part_id)
+                # Persist the verified file identity before giving it its final name.
                 await self._write_download(lambda db: db.execute(
                     'INSERT OR REPLACE INTO download_parts VALUES(?,?,?)', (job, part_id, json.dumps(record))
                 ))
+                if not self._finish_download_part(working, part_id, record):
+                    raise ValueError('下载临时文件已丢失，请核对暂存区后重试。')
                 finished[part_id] = record
             if not self._matches_checkpoints(working, finished):
                 raise ValueError('下载工作目录与任务记录不匹配，请先核对暂存区。')
@@ -739,8 +803,10 @@ class FileStaging:
         mid = item['mid']
         channel = item.get('channel', payload.get('channel'))
         name = download_name(payload, item)
+        target = working / name
+        if target.exists() or target.is_symlink():
+            raise ValueError('下载工作目录中有未登记的同名文件，已保留，请先核对暂存区。')
         temporary = working / f'.{part_id}.part'
-        temporary.unlink(missing_ok=True)
         source = f'https://t.me/c/{channel}/{mid}'
         total = item['expected']
         count = len(payload['items'])
@@ -760,18 +826,37 @@ class FileStaging:
             else:
                 self.progress[job] = f'{status}\n已下载 {size_label(downloaded)}'
 
-        try:
-            async with self.bot.tdl_queue.slot('文件下载'):
-                self.progress[job] = status + '\n正在下载…'
+        async def verify(expected):
+            _, _, posts = await self._read_source(channel, [mid])
+            post = next((post for post in posts if post and post.id == mid), None)
+            return self._checked_item(expected, post)
+
+        # TDL resolves a mutable message URL. Check after waiting for the shared slot
+        # and again before committing the file, even for a fresh or recovered pending job.
+        async with self.bot.tdl_queue.slot('文件下载', defer_on_limit=True):
+            current = await verify(item)
+            if self.bot.tdl_queue.blocked_until > time.time():
+                raise TDLAccountWait
+            if temporary.exists() or temporary.is_symlink():
+                info = temporary.lstat()
+                if not stat.S_ISREG(info.st_mode) or (total and info.st_size > total):
+                    raise ValueError('下载临时文件异常，请先核对暂存区。')
+                temporary.unlink()
+            self.progress[job] = status + '\n正在下载…'
+            try:
                 await self.bot.tdl.download_media(source, str(temporary), on_progress=on_progress)
-        except ValueError:
-            raise ValueError('TDL 无法下载媒体。请核对 TDL 登录、源频道访问权限和暂存空间。') from None
+            except ValueError:
+                raise ValueError('TDL 无法下载媒体。请核对 TDL 登录、源频道访问权限和暂存空间。') from None
         info = temporary.lstat()
         if not stat.S_ISREG(info.st_mode) or not info.st_size or (total and info.st_size != total):
             raise ValueError('下载文件不完整。')
-        temporary.replace(working / name)
-        return dict(id=f'{job}-{part_id}', name=name, storage_name=name, mime=item['mime'], size=info.st_size,
-                    link=source + ('?single' if item['group'] else ''))
+        record = dict(id=f'{job}-{part_id}', name=name, storage_name=name, mime=item['mime'], size=info.st_size,
+                      inode=info.st_ino, mtime_ns=info.st_mtime_ns, media_key=current['media_key'],
+                      link=source + ('?single' if item['group'] else ''))
+        await verify(current)
+        if not matches_file(temporary.lstat(), record):
+            raise ValueError('下载临时文件已变化，请先核对暂存区。')
+        return record
 
     @staticmethod
     def finish(db, job, state, result):
@@ -825,6 +910,8 @@ class FileStaging:
         with closing(self.connect(timeout=0)) as db, db:
             if self._queue_paused(db):
                 return None, None
+            if self.bot.tdl_queue.blocked_until > time.time():
+                return None, self.bot.tdl_queue.blocked_until
             row = db.execute("SELECT id,owner,payload,attempts FROM jobs WHERE kind='download' AND state='pending' "
                              'AND ready<=? ORDER BY id LIMIT 1', (time.time(),)).fetchone()
             if row:
@@ -871,6 +958,14 @@ class FileStaging:
                     "UPDATE jobs SET state=CASE WHEN state='pausing' THEN 'paused' ELSE 'pending' END, "
                     "result='' WHERE id=?", (job,)
                 ))
+            except TDLAccountWait:
+                # The preceding TDL operation received a wait while we were in line.
+                # Account waits have their own durable deadline and consume no job retries.
+                await self._write_download(lambda db: db.execute(
+                    "UPDATE jobs SET state=CASE WHEN state='pausing' THEN 'paused' ELSE 'pending' END WHERE id=?",
+                    (job,)
+                ))
+                continue
             except FLOOD_WAIT as exc:
                 completed = False
                 result = f'Telegram 限流，要求等待 {exc.seconds} 秒。'
