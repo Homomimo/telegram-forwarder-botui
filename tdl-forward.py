@@ -3387,9 +3387,8 @@ class TelegramBot:
         journal.seed_tdl_channel_cursors(AUTOMATIC_CURSOR)
         routes = self._configured_monitor_routes(
             self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs)
-        for source, (_, _, since) in routes.items():
-            if not self.strict_pairs:
-                since = max(self.legacy_resumed_at, self.legacy_source_since.get(source, 0))
+        for source in routes:
+            since = self.route_since(source)
             journal.begin_channel_bootstrap(AUTOMATIC_CURSOR, source, min(now, since or now))
 
     async def switch_listener(self, engine, previous):
@@ -3497,6 +3496,21 @@ class TelegramBot:
             await asyncio.sleep(MONITOR_ALERT_WINDOW)
             await self.notify_admins(self._log_admission_failures()[:3900])
 
+    def route_since(self, source):
+        if self.strict_pairs:
+            return self.channel_pairs[source][2]
+        return max(self.legacy_resumed_at, self.legacy_source_since.get(source, 0))
+
+    @staticmethod
+    def before_post_boundary(timestamp, since, cutoff, reason):
+        if cutoff is not None and timestamp < cutoff:
+            return True
+        if not since or timestamp > since:
+            return False
+        # The first listening second needs confirmation. Rebinding an existing
+        # route keeps the entire change second on the previous side of the cut.
+        return not (timestamp == since == cutoff and reason == 'bootstrap')
+
     async def enqueue_monitor_post(self, event, messages, *, edited: bool = False, album_member: bool = False) -> bool:
         if self._stopping:
             return False
@@ -3516,8 +3530,7 @@ class TelegramBot:
         epoch = self.task_queue.admission_epoch
         route_revision = self._monitor_route_revisions.get(source_id, 0)
         copy_allowed = not edited
-        since = (self.channel_pairs[source_id][2] if self.strict_pairs
-                 else max(self.legacy_resumed_at, self.legacy_source_since.get(source_id, 0)))
+        since = self.route_since(source_id)
         bootstrap_since = getattr(event, 'bootstrap_since', None)
         boundary_reason = getattr(event, 'boundary_reason', 'bootstrap')
         boundary_review = 'gap' if getattr(event, 'review_gap', False) and not edited else None
@@ -3528,11 +3541,7 @@ class TelegramBot:
                 if date is None:
                     continue
                 timestamp = date.timestamp()
-                at_boundary = bootstrap_since is not None and timestamp == bootstrap_since
-                route_excludes = since and timestamp <= since and not (
-                    at_boundary and timestamp == since and boundary_reason == 'bootstrap'
-                )
-                if route_excludes or (bootstrap_since is not None and timestamp < bootstrap_since):
+                if self.before_post_boundary(timestamp, since, bootstrap_since, boundary_reason):
                     if message.grouped_id is not None:
                         # A route change must never turn an observed album into a partial album.
                         copy_allowed = False
@@ -3544,7 +3553,7 @@ class TelegramBot:
                                                                  epoch=epoch, route_revision=route_revision)
                             accepted = admitted and accepted
                     del members[mid]
-                elif at_boundary and not edited and boundary_review is None:
+                elif timestamp == bootstrap_since and not edited and boundary_review is None:
                     boundary_review = boundary_reason
         if not members:
             return accepted
@@ -4038,6 +4047,27 @@ class TelegramBot:
                 queue.defer_until(task, time.time() + max(1, exc.seconds), reason='读取源相册时遇到 Telegram 限流')
                 return
             ids = [post.id for post in posts]
+            if set(ids) != observed and not queue.journal.boundary_approved(source, target, ids):
+                # A second read may reveal earlier members that never passed live admission.
+                # Apply the same boundary to the entire album before reserving any member.
+                _, stop_id, _ = queue.journal.channel_stop_boundary(source)
+                cutoff, reason = listener.post_boundary(source)
+                since = self.route_since(source) if self.automatic_target(source) == target else 0
+                if ids[0] <= stop_id:
+                    task.status = TaskStatus.COMPLETED
+                    return
+                if since or cutoff is not None:
+                    earliest = min(int(post.date.timestamp()) for post in posts)
+                    if self.before_post_boundary(earliest, since, cutoff, reason):
+                        task.status = TaskStatus.COMPLETED
+                        return
+                    if earliest == cutoff:
+                        task.source_date = earliest
+                        task.boundary_review = reason
+                        task.album_event_ids = ids
+                        task.status = TaskStatus.UNCONFIRMED
+                        queue.record_copy_result(task, ids)
+                        return
         else:
             ids = task.message_ids
         async with queue.tdl_step(task):

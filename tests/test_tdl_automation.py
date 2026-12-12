@@ -268,6 +268,69 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIn('TDL 转发账号未就绪', forward_task(self.bot, task.job_id)['progress'])
         self.assertEqual(self.bot.monitor_message_map().copy_state(SOURCE, 28, TARGET), app.TaskStatus.PENDING)
 
+    async def test_live_stop_filters_delayed_posts_and_holds_same_second_album(self):
+        user = self.use_kurigram()
+        queue = self.bot.task_queue
+        queue.journal.save_channel_pts(AUTOMATIC_CURSOR, SOURCE, 10, 20)
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, post_id=20, caught_up=True)
+        with patch('task_journal.time.time', return_value=110):
+            self.assertEqual(await queue.stop_tdl_tasks(), (False, 0))
+        peer = app.types.PeerChannel(channel_id=SOURCE)
+        for mid, date, group in ((21, 109, None), (22, 110, 7), (23, 110, 7), (24, 111, None)):
+            message = app.types.Message(id=mid, peer_id=peer, post=True, message='post', date=date, grouped_id=group)
+            update = app.types.UpdateNewChannelMessage(message=message, pts=mid - 10, pts_count=1)
+            aggregate = await user._receive_channel_update(SOURCE, update, {})
+            if group:
+                self.assertFalse(aggregate)
+        self.assertEqual(queue.journal.channel_pts(AUTOMATIC_CURSOR, SOURCE), 14)
+        self.assertEqual(queue.journal.channel_post_id(AUTOMATIC_CURSOR, SOURCE), 24)
+        rows = [(status, row['message_ids'], row.get('boundary_review'))
+                for _, status, row in queue.journal.restore()]
+        self.assertEqual(rows, [('review', [22, 23], 'stop'), ('pending', [24], None)])
+        self.assertIsNone(queue.next_ready())
+        self.bot.tdl._run_command.assert_not_awaited()
+
+    async def test_empty_bootstrap_preserves_activation_second_for_live_and_restarted_difference(self):
+        user = self.use_kurigram()
+        queue = self.bot.task_queue
+        self.bot.monitor_chat_ids = []
+        user._watch_peer = AsyncMock(return_value=app.types.InputPeerChannel(channel_id=SOURCE, access_hash=1))
+        peer = app.types.PeerChannel(channel_id=SOURCE)
+        missed = app.types.Message(id=22, peer_id=peer, post=True, message='missed', date=110)
+        user._client.invoke = AsyncMock(side_effect=[
+            SimpleNamespace(full_chat=SimpleNamespace(id=SOURCE, pts=10)),
+            app.types.updates.ChannelDifferenceEmpty(pts=10, final=True),
+            app.types.updates.ChannelDifference(pts=12, final=True, new_messages=[missed],
+                                                other_updates=[], chats=[], users=[]),
+        ])
+        with patch.object(app, 'time', SimpleNamespace(time=lambda: 110)):
+            self.bot.update_channels(sources=[SOURCE])
+        await asyncio.wait_for(user._channel_updates[AUTOMATIC_CURSOR, SOURCE].recovery, 3)
+        self.assertIsNone(queue.journal.channel_bootstrap_since(AUTOMATIC_CURSOR, SOURCE))
+        live = app.types.Message(id=21, peer_id=peer, post=True, message='live', date=110)
+        await user._receive_channel_update(SOURCE, app.types.UpdateNewChannelMessage(message=live, pts=11, pts_count=1), {})
+        queue.journal.close()
+        user._channel_updates.clear()
+        user.resume_channel_updates(since=120)
+        await asyncio.wait_for(user._channel_updates[AUTOMATIC_CURSOR, SOURCE].recovery, 3)
+        self.assertEqual(queue.journal.channel_pts(AUTOMATIC_CURSOR, SOURCE), 12)
+        self.assertEqual([(status, row['message_ids'], row.get('boundary_review'))
+                          for _, status, row in queue.journal.restore()],
+                         [('review', [21], 'bootstrap'), ('review', [22], 'bootstrap')])
+        self.assertTrue(queue.queue.empty())
+
+        # Rebinding an existing source is different from starting its first scan.
+        with patch.object(app, 'time', SimpleNamespace(time=lambda: 130)):
+            self.bot.update_channels(target=TARGET + 1)
+        for mid, date in ((23, 130), (24, 131)):
+            post = app.types.Message(id=mid, peer_id=peer, post=True, message='new route', date=date)
+            update = app.types.UpdateNewChannelMessage(message=post, pts=mid - 10, pts_count=1)
+            await user._receive_channel_update(SOURCE, update, {})
+        self.assertEqual([row['message_ids'] for _, _, row in queue.journal.restore()], [[21], [22], [24]])
+        self.assertEqual(queue.queue.get_nowait().target_chat_id, TARGET + 1)
+        queue.queue.task_done()
+
     async def test_kurigram_reads_album_without_tdl_listener(self):
         user = self.use_kurigram()
         event = self.event(21, 22, album=99)
@@ -509,6 +572,28 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         ((_, state, fields),) = journal.restore()
         self.assertEqual((state, fields['message_ids'], fields['boundary_review']), ('review', [57], 'gap'))
         self.assertTrue(self.bot.task_queue.queue.empty())
+
+    async def test_album_read_cannot_publish_unseen_members_across_a_stop(self):
+        queue = self.bot.task_queue
+        with patch('task_journal.time.time', return_value=110):
+            await queue.stop_tdl_tasks()
+        self.monitor._channel_updates['tdl:42', SOURCE] = _ChannelUpdates(10, caught_up=True)
+        self.bot.tdl._run_command = AsyncMock(side_effect=self.reply)
+        for first, date in ((11, 109), (21, 110)):
+            self.monitor._query = AsyncMock(return_value={'messages': [
+                {'id': first, 'date': date, 'group': first},
+                {'id': first + 1, 'date': 111, 'group': first},
+            ]})
+            task = self.task([first + 1], album=first)
+            await queue._process_task(task)
+            self.bot.tdl._run_command.assert_not_awaited()
+        rows = queue.journal.restore()
+        self.assertEqual([(status, row['message_ids'], row.get('boundary_review')) for _, status, row in rows],
+                         [('review', [21, 22], 'stop')])
+        await queue.confirm_boundary_copy(rows[0][0], 2)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.bot.tdl._run_command.assert_awaited_once()
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 21, TARGET), 721)
 
     async def test_single_observed_album_member_gets_a_recheck_and_source_read(self):
         self.monitor._channel_updates['tdl:42', SOURCE] = _ChannelUpdates(10, caught_up=True)
