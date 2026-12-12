@@ -573,7 +573,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(await asyncio.to_thread(log.flush))
         self.assertEqual([row['id'] for row in ForwardLog(str(path)).get_all()], [new])
 
-    async def test_web_review_actions_distinguish_placeholder_and_ordinary_review(self):
+    async def test_web_review_actions_distinguish_blocking_copy_and_ordinary_review(self):
         from console_http import Console
 
         bot = self.bot
@@ -582,8 +582,8 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         await self.enqueue(self.event(24))
         held = queue.queue.get_nowait()
         queue.queue.task_done()
-        markers = bot.review_placeholders
-        markers.change(markers.claim(held), 'ready', mid=701, role='bot', actor=100)
+        queue.journal.ordered = True
+        queue.journal.save(held, 'review')
         await queue.add_task(None, f'https://t.me/c/{SOURCE}/25', None, 61, target_chat_id=TARGET)
         ordinary = queue.queue.get_nowait()
         queue.queue.task_done()
@@ -595,8 +595,8 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertFalse(items[held.job_id]['can_resolve'])
         detail = await console.command('queue-task', {'type': 'forward', 'id': str(held.job_id)})
         self.assertFalse(detail['can_resolve'])
-        self.assertIn('Telegram Bot', detail['resolution_hint'])
-        with self.assertRaisesRegex(ValueError, '补齐占位帖'):
+        self.assertTrue(detail['can_skip'])
+        with self.assertRaises(ValueError):
             await console.command('resolve', {'id': str(held.job_id)})
         await console.command('resolve', {'id': str(ordinary.job_id)})
         self.assertIsNone(queue.journal.review(ordinary.job_id))

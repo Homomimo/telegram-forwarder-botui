@@ -13,7 +13,8 @@ HELD_EDIT_KEY = ("json_extract(payload,'$.source_chat_id'), json_extract(payload
 FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'grouped_id',
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
-          'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding', 'boundary_review',
+          'source_date', 'pause_reason', 'retry_safe', 'edit_ready_at', 'rejected_route', 'retry_ready_at',
+          'sync_wait_forwarding', 'boundary_review',
           'last_edit_at', 'manual_review_album', 'auto_tdl_attempt', 'retry_reason')
 
 
@@ -28,6 +29,8 @@ class TaskJournal:
     def __init__(self, map_path):
         self.path = Path(str(map_path) + '.queue.sqlite3')
         self.db = None
+        self.ordered = False
+        self._heads_version = -1
 
     def open(self):
         if self.db is None:
@@ -68,7 +71,16 @@ class TaskJournal:
                            'kind TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(bot,owner,mid))')
                 db.execute('CREATE TABLE IF NOT EXISTS admin_panel_replies(bot INTEGER, owner INTEGER, mid INTEGER, '
                            'PRIMARY KEY(bot,owner,mid))')
-                db.execute('CREATE TABLE IF NOT EXISTS review_holds(job INTEGER PRIMARY KEY)')
+                # Older versions held marker jobs outside the normal review lifecycle.
+                with db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='review_holds'").fetchone():
+                        db.execute("DELETE FROM jobs WHERE id IN (SELECT job FROM review_holds) "
+                                   "AND json_extract(payload,'$.mode')='monitor_copy'")
+                        db.execute('DROP TABLE review_holds')
+                    db.execute("DELETE FROM jobs WHERE state='wait_marker' OR "
+                               "json_extract(payload,'$.flood_marker') IN ('scheduled','automatic')")
+                    db.execute("UPDATE jobs SET payload=json_remove(payload,'$.flood_marker') "
+                               "WHERE json_type(payload,'$.flood_marker') IS NOT NULL")
                 db.execute('CREATE TABLE IF NOT EXISTS boundary_approvals('
                            'source INTEGER NOT NULL,target INTEGER NOT NULL,mid INTEGER NOT NULL,grouped_id INTEGER, '
                            'PRIMARY KEY(source,target,mid)) WITHOUT ROWID')
@@ -85,6 +97,40 @@ class TaskJournal:
                 raise
             self.db = db
         return self.db
+
+    def copy_heads(self):
+        """One earliest unfinished post per target, including timers, incomplete albums and reviews."""
+        db = self.open()
+        if db.total_changes != self._heads_version:
+            rows = db.execute("""
+                WITH posts AS (
+                    SELECT id, json_extract(payload,'$.source_chat_id') AS source,
+                           json_extract(payload,'$.target_chat_id') AS target,
+                           json_extract(payload,'$.message_ids[0]') AS mid,
+                           coalesce(nullif(json_extract(payload,'$.source_date'),0),
+                                    cast(json_extract(payload,'$.created_at') AS INTEGER),0) AS published
+                    FROM jobs WHERE json_extract(payload,'$.mode')='monitor_copy'
+                ), ranked AS (
+                    SELECT *, row_number() OVER (PARTITION BY target,source ORDER BY mid,id) AS position,
+                           count(*) OVER (PARTITION BY target) AS backlog FROM posts
+                )
+                SELECT target,id,backlog FROM ranked WHERE position=1 ORDER BY published,source,mid,id
+            """)
+            heads = {}
+            for target, job, backlog in rows:
+                heads.setdefault(target, (job, backlog - 1))
+            self._heads = heads
+            self._heads_version = db.total_changes
+        return self._heads
+
+    def pending_copy(self, source, target, mid):
+        return self.open().execute(
+            "SELECT 1 FROM jobs WHERE json_extract(payload,'$.mode')='monitor_copy' "
+            "AND json_extract(payload,'$.source_chat_id')=? AND json_extract(payload,'$.target_chat_id')=? "
+            "AND state IN ('pending','wait_peer','wait_album','wait_store','retry_rejected') "
+            "AND EXISTS (SELECT 1 FROM json_each(payload,'$.message_ids') WHERE value=?) LIMIT 1",
+            (source, target, mid),
+        ).fetchone() is not None
 
     def sync_pacing(self, target):
         # Channel IDs are positive. Row zero stores the global edit window.
@@ -260,7 +306,7 @@ class TaskJournal:
 
     def scheduled_album_delivery(self, task):
         return self.open().execute(
-            "SELECT 1 FROM jobs WHERE id!=? AND state IN ('retry_rejected','wait_marker') "
+            "SELECT 1 FROM jobs WHERE id!=? AND state='retry_rejected' "
             "AND json_extract(payload,'$.mode')='monitor_copy' AND json_extract(payload,'$.source_chat_id')=? "
             "AND json_extract(payload,'$.target_chat_id')=? AND json_extract(payload,'$.grouped_id')=? LIMIT 1",
             (task.job_id, task.source_chat_id, task.target_chat_id, task.grouped_id),
@@ -271,11 +317,9 @@ class TaskJournal:
             "SELECT id,payload FROM jobs WHERE state='review' "
             "AND json_type(payload,'$.manual_meta.tdl_attempt')='object' ORDER BY id")]
 
-    def save(self, task, state='pending', *, release_hold=False):
+    def save(self, task, state='pending'):
         with self.open() as db:
             jid = self._save(db, task, state)
-            if release_hold:
-                db.execute('DELETE FROM review_holds WHERE job=?', (jid,))
         task.job_id = jid
 
     def _save(self, db, task, state):
@@ -398,7 +442,6 @@ class TaskJournal:
             db.execute("UPDATE jobs SET state='review' WHERE state IN ('pending','wait_peer','wait_store') " + inactive +
                        "AND json_extract(payload,'$.mode')='monitor_edit' AND json_extract(payload,'$.verify_edit')=1",
                        protected)
-            db.execute("UPDATE jobs SET state='review' WHERE state='wait_marker'" + inactive, protected)
             db.execute("UPDATE jobs SET state='review' WHERE state='retry_rejected' " + inactive +
                        "AND json_type(payload,'$.rejected_route')='array'", protected)
             db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
@@ -423,15 +466,16 @@ class TaskJournal:
     def reviewed_copy_ids(self, task):
         return {mid for (mid,) in self.open().execute(
             "SELECT member.value FROM jobs, json_each(jobs.payload, '$.message_ids') AS member "
-            "WHERE state IN ('review','wait_marker') AND jobs.id != ? "
+            "WHERE state='review' AND jobs.id != ? "
             "AND json_extract(payload, '$.mode')='monitor_copy' "
             "AND json_extract(payload, '$.source_chat_id')=? AND json_extract(payload, '$.target_chat_id')=?",
             (task.job_id, task.source_chat_id, task.target_chat_id))}
 
     def resolve_reviews(self, ids=None, *, current_id=None, missing=None) -> int:
         """Acknowledge review rows only; never change delivery intents or mappings."""
-        delete = ("DELETE FROM jobs WHERE state='review' AND id IS NOT ? "
-                  "AND id NOT IN (SELECT job FROM review_holds)")
+        delete = "DELETE FROM jobs WHERE state='review' AND id IS NOT ? "
+        if self.ordered:
+            delete += "AND json_extract(payload,'$.mode')!='monitor_copy' "
         skipped = []
         with self.open() as db:
             if ids is None:
@@ -454,8 +498,8 @@ class TaskJournal:
         db = self.open()
         total = db.execute("SELECT count(*) FROM jobs WHERE state='review'").fetchone()[0]
         where, args = (" AND id < ?", (before,)) if before is not None else ("", ())
-        recent = [dict(json.loads(payload), job_id=jid, review_held=bool(held)) for jid, payload, held in db.execute(
-            "SELECT id,payload,EXISTS(SELECT 1 FROM review_holds WHERE job=jobs.id) FROM jobs WHERE state='review'"
+        recent = [dict(json.loads(payload), job_id=jid) for jid, payload in db.execute(
+            "SELECT id,payload FROM jobs WHERE state='review'"
             + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
             (*args, limit, offset))]
         return total, recent
@@ -474,25 +518,8 @@ class TaskJournal:
         ).fetchone()
         return row[0] if row else None
 
-    def hold_review(self, task, *, state='review'):
-        with self.open() as db:
-            jid = self._save(db, task, state)
-            db.execute('INSERT OR IGNORE INTO review_holds VALUES(?)', (jid,))
-        task.job_id = jid
-
-    def review_held(self, job_id):
-        return self.open().execute('SELECT 1 FROM review_holds WHERE job=?', (job_id,)).fetchone() is not None
-
-    def finish_held_review(self, job_id):
-        with self.open() as db:
-            db.execute("DELETE FROM jobs WHERE id=? AND state IN ('review','wait_marker')", (job_id,))
-            db.execute('DELETE FROM review_holds WHERE job=?', (job_id,))
-
-    def release_review_hold(self, job_id):
-        with self.open() as db:
-            db.execute('DELETE FROM review_holds WHERE job=?', (job_id,))
-
     def close(self):
         if self.db is not None:
             self.db.close()
             self.db = None
+            self._heads_version = -1

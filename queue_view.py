@@ -9,7 +9,7 @@ from forward_records import post_channel_url, post_url
 MODE_LABELS = {'clone': '手动转发', 'export_range': '批量转发',
                'monitor_copy': '自动复制', 'monitor_edit': '自动编辑'}
 QUEUE_FILTERS = {'all': '全部', 'forward': '转发', 'download': '下载', 'review': '待核对', 'held': '待映射编辑'}
-QUEUE_CLEANUP_LABELS = {'review': '普通待核对', 'placeholder': '占位帖待核对', 'held': '待映射编辑'}
+QUEUE_CLEANUP_LABELS = {'review': '普通待核对', 'held': '待映射编辑'}
 FORWARD_STATES = {'current_task': '执行中', 'tdl_steps': '等待 TDL', 'queued': '排队中', 'retry': '定时重试',
                   'albums': '收集相册', 'peer': '等待频道实体', 'store': '等待映射库'}
 DOWNLOAD_STATES = {'pending': '排队中', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
@@ -40,6 +40,8 @@ def forward_progress(category, task):
 
 def forward_row(category, task):
     state = '等待相册补齐' if category == 'peer' and task['waiting_for_album'] else FORWARD_STATES[category]
+    if task.get('blocked_by'):
+        state = '等待前序'
     active = category == 'current_task' or (category == 'tdl_steps' and task['tdl_running'])
     if category == 'tdl_steps' and active:
         state = 'TDL 执行中'
@@ -50,7 +52,7 @@ def forward_row(category, task):
                 range=task['range'], count=task['count'], progress=forward_progress(category, task))
 
 
-def review_row(bot, row, evidence=None, *, held):
+def review_row(bot, row, evidence=None):
     target = row['target_chat_id']
     members = (evidence or {}).get('members')
     target_posts = [url for _, mid in members or () if (url := post_url(target, mid, (evidence or {}).get('album')))]
@@ -58,7 +60,7 @@ def review_row(bot, row, evidence=None, *, held):
         url = post_url(target, evidence.get('target_message_id'), evidence.get('album'))
         if url:
             target_posts.append(url)
-    hint = '请到 Telegram Bot 的任务详情补齐占位帖，或绑定已有目标帖。' if held else ''
+    hint = row.get('pause_reason') or ''
     if row.get('boundary_review'):
         action = '启动监听' if row['boundary_review'] == 'bootstrap' else '停止任务'
         count = ' <相册实际项数>' if row.get('grouped_id') is not None else ''
@@ -66,14 +68,22 @@ def review_row(bot, row, evidence=None, *, held):
         hint = f'{reason}。核实原帖后，在 Telegram Bot 发送 /queue confirm {row["job_id"]}{count}。'
     job = row['job_id']
     active = any(task.job_id == job for task in bot.task_queue.active_tasks())
-    can_dismiss_placeholder = (held and not active and not row.get('boundary_review')
-                               and row.get('mode') == 'monitor_copy' and bot.review_placeholders.get(job) is not None)
+    ordered = bot.task_queue.journal.ordered and row.get('mode') == 'monitor_copy'
+    can_retry = False
+    progress = ''
+    if ordered:
+        head, backlog = bot.task_queue.journal.copy_heads()[target]
+        progress = f'目标频道暂停，后续 {backlog} 项' if head == job else f'等待前序任务 #{head} 完成'
+        if not hint:
+            hint = '核对后可在 Bot 绑定已有目标帖，或确认跳过本帖。'
+        if row.get('retry_safe') and not active:
+            can_retry = bot.delivery_review.can_retry(bot.review_copy_task(job))
     return dict(type='forward', id=row['job_id'], label=mode_label(row.get('mode')),
                 status='待核对', bucket='review', source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=row['link'],
                 target_posts=target_posts, confirmed=sum(mid > 0 for _, mid in members) if members else None,
-                count=len(members) if members else None, progress='',
-                can_resolve=not held and not active, can_dismiss_placeholder=can_dismiss_placeholder,
+                count=len(members) if members else None, progress=progress,
+                can_resolve=not ordered and not active, can_retry=can_retry, can_skip=ordered and not active,
                 resolution_hint=hint)
 
 
@@ -92,23 +102,19 @@ def forward_task(bot, job):
     queue = bot.task_queue
     review = queue.journal.review(job)
     if review:
-        held = queue.journal.review_held(job)
         if review.get('mode') == 'monitor_copy':
             task = bot.review_copy_task(job)
-            marker = bot.review_placeholders.get(job) or {}
-            confirmed = bot.review_placeholders.confirmed_members(task) | {
-                int(mid): dest for mid, dest in marker.get('confirmed', {}).items()
-            } | {int(mid): dest for mid, dest in marker.get('pairs', {}).items()}
-            members = [[mid, confirmed.get(mid, 0)] for mid in bot.review_placeholders.members(task)]
-            return review_row(bot, review, dict(members=members, album=task.grouped_id is not None), held=held)
+            confirmed = bot.delivery_review.confirmed_members(task)
+            members = [[mid, confirmed.get(mid, 0)] for mid in bot.delivery_review.members(task)]
+            return review_row(bot, review, dict(members=members, album=task.grouped_id is not None))
         if review.get('manual_review_album') is not None:
             return review_row(bot, review, dict(
                 members=list(queue.journal.manual_review_members(job).items()),
                 album=review['manual_review_album'],
-            ), held=held)
+            ))
         evidence = next((row for row in reversed(bot.forward_log.get_all())
                          if row.get('job_id') == job and row.get('to') == review['target_chat_id']), None)
-        return review_row(bot, review, evidence, held=held)
+        return review_row(bot, review, evidence)
     for key, edit in queue.held_edits(job_id=job):
         return held_edit_row(bot, key, edit)
     for category, entries in queue.task_groups().items():
@@ -180,7 +186,7 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
         return [download_row(record, paused) for record in staging.queue_jobs(owner, states, limit, offset)]
 
     def reviews(offset, limit):
-        return [review_row(bot, item, held=item['review_held'])
+        return [review_row(bot, item)
                 for item in queue.journal.reviews(limit=limit, offset=offset)[1]]
 
     def held_edits(offset, limit):

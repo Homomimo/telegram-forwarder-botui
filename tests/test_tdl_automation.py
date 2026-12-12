@@ -81,6 +81,143 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.bot.tdl._run_command = AsyncMock(side_effect=run)
         return user
 
+    async def test_ordered_worker_keeps_failed_head_until_explicit_retry(self):
+        user = self.use_kurigram()
+        queue = self.bot.task_queue
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        self.bot.report_monitor_status = AsyncMock()
+        calls = []
+        fail = True
+
+        async def publish(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            mid = int(command[command.index('--relay-members') + 1])
+            calls.append(mid)
+            if fail:
+                return 1, '', 'no intent'
+            return self.reply(command)
+
+        self.bot.tdl._run_command = AsyncMock(side_effect=publish)
+        later = self.task([105])
+        first = self.task([101])
+        first.retries = len(app.COPY_RETRY_DELAYS)
+        queue.queue.put_nowait(later)
+        queue.queue.put_nowait(first)
+        await queue.start()
+        async with asyncio.timeout(5):
+            while not queue.journal.review(first.job_id) or queue.active_tasks():
+                await asyncio.sleep(0.01)
+        self.assertEqual(calls, [101])
+        self.assertIn(f'等待前序任务 #{first.job_id}', forward_task(self.bot, later.job_id)['progress'])
+        self.assertEqual(queue.journal.resolve_reviews(), 0)
+        self.assertTrue(forward_task(self.bot, first.job_id)['can_retry'])
+        fail = False
+        self.bot.resolve_copy(first.job_id, 'retry', 61)
+        await asyncio.wait_for(queue.queue.join(), 5)
+        self.assertEqual(calls, [101, 101, 105])
+        self.assertEqual(queue.journal.restore(), [])
+
+    async def test_retry_and_album_survive_restart_without_blocking_other_targets(self):
+        self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        album = self.task([12, 13], album=5)
+        later = self.task([14])
+        other = self.task([25])
+        other.target_chat_id = TARGET + 1
+        queue.journal.save(other)
+        queue.defer_until(album, time.time() + 60, reason='等待源相册')
+        await queue.stop()
+        queue._restore()
+        ready = queue.next_ready()
+        self.assertEqual(ready.job_id, other.job_id)
+        queue.queue.task_done()
+        self.assertIsNone(queue.next_ready())
+        self.assertIn(f'#{album.job_id}', forward_task(self.bot, later.job_id)['progress'])
+
+    async def test_slow_mode_delays_only_its_target_and_counts_no_retry(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        task = self.task([18])
+
+        def slow(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            result = self.reply(command, rate=90, receipt=False)
+            rejected = Path(command[command.index('--relay-intent') + 1]).with_suffix('.rejected')
+            rejected.write_text(json.dumps({**json.loads(rejected.read_text()), 'slow': True}))
+            return result
+
+        self.bot.tdl._run_command = AsyncMock(side_effect=slow)
+        await self.bot.process_monitor_task(task)
+        self.assertGreater(task.ready_at, time.time() + 80)
+        self.assertEqual(task.retries, 0)
+        self.assertLess(queue.sync_write_at(TARGET + 1)[0], time.time())
+        self.assertEqual(self.bot.tdl_queue.blocked_until, 0)
+
+    async def test_gap_blocks_single_post_and_earlier_difference_wins(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        state = _ChannelUpdates(10, caught_up=True)
+        state.through = 13
+        state.ahead.add(13)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = state
+        later = self.task([103])
+        with patch.object(user, '_start_channel_recovery') as recover:
+            await self.bot.process_monitor_task(later)
+            recover.assert_called_once()
+        self.bot.tdl._run_command.assert_not_awaited()
+        self.assertIn('补拉', later.wait_reason)
+        earlier = self.task([101])
+        queue.queue.put_nowait(earlier)
+        self.assertEqual(queue.next_ready().job_id, earlier.job_id)
+        queue.queue.task_done()
+
+    async def test_mixed_sources_order_by_date_then_source_and_ignore_pending_edits(self):
+        self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        first = self.task([30])
+        first.source_date = 101
+        queue.journal.save(first)
+        other = self.task([80])
+        other.source_date = 100
+        other.source_chat_id = SOURCE + 1
+        queue.journal.save(other)
+        self.assertEqual(queue.journal.copy_heads()[TARGET], (other.job_id, 1))
+        other.source_date = 101
+        queue.journal.save(other)
+        self.assertEqual(queue.journal.copy_heads()[TARGET], (first.job_id, 1))
+        await self.enqueue(self.event(30), edited=True)
+        self.assertEqual(len(queue.journal.restore()), 2)
+
+    async def test_shared_flood_wait_and_uncertain_receipts_never_allow_blind_retry(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        task = self.task([11])
+
+        def limited(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            return self.reply(command, rate=180, receipt=False)
+
+        self.bot.tdl._run_command = AsyncMock(side_effect=limited)
+        await self.bot.process_monitor_task(task)
+        self.assertGreater(queue.journal.sync_pacing(0)[2], time.time() + 160)
+        self.assertEqual(task.retries, 0)
+        self.assertGreater(queue.sync_write_at(TARGET + 1)[0], time.time() + 160)
+        unknown = self.task([12])
+        queue.journal.save(unknown, 'review')
+        with self.assertRaises(ValueError):
+            self.bot.resolve_copy(unknown.job_id, 'retry', 61)
+
     async def test_kurigram_post_and_edit_use_the_tdl_publisher(self):
         user = self.use_kurigram()
         journal = self.bot.task_queue.journal

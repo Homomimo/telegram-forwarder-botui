@@ -119,7 +119,7 @@ class Console:
             ]
             total, reviews = queue.journal.reviews(limit=100)
             snapshot = queue.snapshot(limit=60)
-            targets = bot.placeholder_targets()
+            targets = bot.sync_targets()
             intervals = queue.journal.sync_intervals([0, *targets])
             return dict(
                 mode="live",
@@ -364,17 +364,15 @@ class Console:
             )
         elif op == "resolve":
             job = int(p["id"])
-            check(not queue.journal.review_held(job), "请到 Telegram Bot 的任务详情补齐占位帖，或绑定已有目标帖。")
             changed = queue.journal.resolve_reviews(
                 [job], current_id=getattr(queue.current_task, "job_id", None)
             )
             check(changed, "任务不是待核对状态")
-        elif op == "dismiss-placeholder-review":
-            check(p.get("confirmed") is True, "请确认将占位任务移出待核对队列。")
+        elif op == "resolve-copy":
+            check(owner is not None and p.get("confirmed") is True, "请在任务详情中确认操作。")
             identifier = str(p.get("id", ""))
             check(re.fullmatch(r"[1-9][0-9]{0,18}", identifier) and int(identifier) < 2**63, "无效的任务 ID")
-            await bot.review_placeholders.dismiss_review(bot.review_copy_task(int(identifier)))
-            return {"ok": True}
+            return {"notice": bot.resolve_copy(int(identifier), p.get("action"), owner)}
         else:
             raise ValueError("不支持此操作")
 
@@ -622,7 +620,7 @@ class Handler(BaseHTTPRequestHandler):
                       else self.server.console.dispatch(self.path[5:], p))
             self.reply(200, result if self.path in HISTORY_WRITE_ERRORS or self.path in (
                 "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control",
-                "/api/listener-engine", "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/dismiss-placeholder-review",
+                "/api/listener-engine", "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/resolve-copy",
                 "/api/queue-cleanup")
                        else {"id": result})
         except TimeoutError:

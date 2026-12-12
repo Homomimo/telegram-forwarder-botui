@@ -26,18 +26,26 @@ class TDLQueue:
     def __init__(self):
         self.waiters = asyncio.Lock()
         self.activity = None
+        self.blocked_until = 0
 
     @asynccontextmanager
-    async def slot(self, activity='其他 TDL 操作'):
-        async with self.waiters:
-            while not runtime_lock.acquire(False):
-                await asyncio.sleep(0.05)
-            self.activity = activity
-            try:
-                yield
-            finally:
-                self.activity = None
-                runtime_lock.release()
+    async def slot(self, activity='其他 TDL 操作', *, listener=False):
+        while True:
+            # Keep listening and credential replacement available during a publisher wait.
+            if not listener and self.blocked_until > time.time():
+                await asyncio.sleep(max(0, self.blocked_until - time.time()))
+            async with self.waiters:
+                if not listener and self.blocked_until > time.time():
+                    continue
+                while not runtime_lock.acquire(False):
+                    await asyncio.sleep(0.05)
+                self.activity = activity
+                try:
+                    yield
+                finally:
+                    self.activity = None
+                    runtime_lock.release()
+                return
 
 
 def tdl_home(data):
