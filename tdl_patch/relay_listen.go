@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/gotd/td/telegram"
@@ -54,7 +56,7 @@ type listenReply struct {
 
 // Resolve the publishing session without registering an update handler.
 func NewRelayIdentity() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:    "relay-identity",
 		Short:  "Report the signed-in relay publisher",
 		Hidden: true,
@@ -70,6 +72,180 @@ func NewRelayIdentity() *cobra.Command {
 			})
 		},
 	}
+	cmd.AddCommand(newRelayVerify())
+	return cmd
+}
+
+// Verify an administrator-specified destination using the actual publishing session.
+// Return only matched metadata, never message bodies, credentials or media references.
+func newRelayVerify() *cobra.Command {
+	var actor, source, target, group int64
+	var members []int
+	var anchor int
+	cmd := &cobra.Command{
+		Use: "verify", Short: "Verify existing relay posts without sending messages",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if actor <= 0 || source <= 0 || target <= 0 || source == target ||
+				len(members) == 0 || len(members) > 10 || (group == 0) != (len(members) == 1) {
+				return fmt.Errorf("invalid relay verification request")
+			}
+			return tRun(cmd.Context(), func(ctx context.Context, client *telegram.Client, kv storage.Storage) error {
+				manager := peers.Options{Storage: storage.NewPeers(kv)}.Build(client.API())
+				self, err := manager.Self(ctx)
+				if err != nil || self.ID() != actor {
+					return fmt.Errorf("cannot confirm original relay publisher")
+				}
+				sources, err := reviewPosts(ctx, manager, source, members)
+				if err != nil {
+					return err
+				}
+				targets, err := reviewPosts(ctx, manager, target, []int{anchor})
+				if err != nil {
+					return err
+				}
+				if len(sources) != len(members) || len(targets) != len(members) || sources[0].GroupedID != group {
+					return fmt.Errorf("relay album membership changed")
+				}
+				out := json.NewEncoder(cmd.OutOrStdout())
+				for i, src := range sources {
+					dst := targets[i]
+					if src.ID != members[i] || !matchesReviewPost(src, dst) {
+						return fmt.Errorf("relay content or publisher mismatch")
+					}
+					original, candidate := reviewMedia(src), reviewMedia(dst)
+					if original == "" || candidate == "" {
+						return fmt.Errorf("unsupported relay media")
+					}
+					// Python checks media identity against durable per-member receipts.
+					if err := out.Encode(map[string]any{
+						"actor": self.ID(), "from": source, "to": target, "group": src.GroupedID,
+						"source": src.ID, "target": dst.ID, "date": dst.Date,
+						"source_key": original, "target_key": candidate,
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().Int64Var(&actor, "actor", 0, "Original publisher")
+	cmd.Flags().Int64Var(&source, "from", 0, "Source channel")
+	cmd.Flags().Int64Var(&target, "to", 0, "Destination channel")
+	cmd.Flags().IntSliceVar(&members, "members", nil, "Exact source message IDs")
+	cmd.Flags().Int64Var(&group, "group", 0, "Original album group, zero for a single post")
+	cmd.Flags().IntVar(&anchor, "target", 0, "Existing destination message")
+	return cmd
+}
+
+func matchesReviewPost(src, dst *tg.Message) bool {
+	return dst.Out && src.Message == dst.Message && reflect.DeepEqual(src.Entities, dst.Entities)
+}
+
+func reviewMedia(msg *tg.Message) string {
+	var kind string
+	var id int64
+	var spoiler bool
+	switch media := msg.Media.(type) {
+	case nil, *tg.MessageMediaWebPage:
+		if msg.Message != "" && msg.GroupedID == 0 {
+			return "text"
+		}
+	case *tg.MessageMediaPhoto:
+		if photo, ok := media.Photo.(*tg.Photo); ok && media.TTLSeconds == 0 {
+			kind, id, spoiler = "photo", photo.ID, media.Spoiler
+		}
+	case *tg.MessageMediaDocument:
+		if doc, ok := media.Document.(*tg.Document); ok && media.TTLSeconds == 0 {
+			kind, id, spoiler = "document", doc.ID, media.Spoiler
+		}
+	}
+	if id == 0 {
+		return ""
+	}
+	flag := "False"
+	if spoiler {
+		flag = "True"
+	}
+	return fmt.Sprintf("%s:%d:%s", kind, id, flag)
+}
+
+// Use the same bounded album window as monitor_clone.read_members. An adjacent
+// channel post is never a member unless Telegram supplies the same grouped ID.
+func reviewPosts(ctx context.Context, manager *peers.Manager, channelID int64, ids []int) ([]*tg.Message, error) {
+	const maxID = 1<<31 - 1
+	if len(ids) == 0 || len(ids) > 10 {
+		return nil, fmt.Errorf("invalid relay member count")
+	}
+	first, last := ids[0], ids[len(ids)-1]
+	if !slices.IsSorted(ids) || first < 1 || last > maxID || last-first > 1000 {
+		return nil, fmt.Errorf("invalid relay message range")
+	}
+	isChannelPost := func(msg *tg.Message) bool {
+		peer, ok := msg.PeerID.(*tg.PeerChannel)
+		return ok && peer.ChannelID == channelID && msg.Post
+	}
+	channel, err := tutil.ResolveRelayChannel(ctx, manager, channelID)
+	if err != nil || !channel.IsBroadcast() || channel.ID() != channelID {
+		return nil, fmt.Errorf("cannot verify relay channel")
+	}
+	read := func(low, high int) ([]tg.MessageClass, error) {
+		request := &tg.ChannelsGetMessagesRequest{Channel: channel.Raw().AsInput()}
+		for id := low; id <= high; id++ {
+			request.ID = append(request.ID, &tg.InputMessageID{ID: id})
+		}
+		response, err := manager.API().ChannelsGetMessages(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		messages, ok := response.AsModified()
+		if !ok {
+			return nil, fmt.Errorf("missing relay channel posts")
+		}
+		return messages.GetMessages(), nil
+	}
+	raw, err := read(first, first)
+	if err != nil || len(raw) != 1 {
+		return nil, fmt.Errorf("missing relay post")
+	}
+	anchor, ok := raw[0].(*tg.Message)
+	if !ok || anchor.ID != first || !isChannelPost(anchor) {
+		return nil, fmt.Errorf("invalid relay post")
+	}
+	if anchor.GroupedID == 0 {
+		return []*tg.Message{anchor}, nil
+	}
+	low, high := max(1, first-100), min(maxID, last+100)
+	var posts []*tg.Message
+	for start := low; start <= high; start += 100 {
+		end := min(start+99, high)
+		batch, err := read(start, end)
+		if err != nil {
+			return nil, err
+		}
+		for _, raw := range batch {
+			msg, ok := raw.(*tg.Message)
+			if !ok || msg.GroupedID != anchor.GroupedID {
+				continue
+			}
+			if !isChannelPost(msg) || msg.ID < start || msg.ID > end ||
+				(msg.ID == low && low > 1) || (msg.ID == high && high < maxID) {
+				return nil, fmt.Errorf("uncertain relay album boundary")
+			}
+			posts = append(posts, msg)
+		}
+	}
+	slices.SortFunc(posts, func(a, b *tg.Message) int { return a.ID - b.ID })
+	if len(posts) < 2 || len(posts) > 10 || !slices.ContainsFunc(posts, func(post *tg.Message) bool { return post.ID == first }) {
+		return nil, fmt.Errorf("incomplete relay album")
+	}
+	for i := 1; i < len(posts); i++ {
+		if posts[i-1].ID == posts[i].ID {
+			return nil, fmt.Errorf("duplicate relay album member")
+		}
+	}
+	return posts, nil
 }
 
 func NewRelayListen() *cobra.Command {

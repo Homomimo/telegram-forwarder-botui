@@ -52,6 +52,7 @@ class FileJob(NamedTuple):
     finished_at: float | None
     plan: dict
     completed: int
+    ready: float = 0
 
 
 def mounted_downloads():
@@ -80,13 +81,13 @@ def media_info(post):
     except ValueError as exc:
         raise ValueError('该消息的媒体类型暂不支持下载。') from exc
     if key.startswith('photo:'):
-        return {'name': '照片.jpg', 'mime': 'image/jpeg'}
+        return {'name': '照片.jpg', 'mime': 'image/jpeg', 'media_key': key}
     if not key.startswith('document:'):
         raise ValueError('该消息没有可用的图片、视频或文件。')
     doc = post.media.document
     name = next((attr.file_name for attr in doc.attributes if isinstance(attr, types.DocumentAttributeFilename)), '')
     name = name.replace('\\', '/').rsplit('/', 1)[-1]
-    return {'name': name or '文件', 'mime': doc.mime_type}
+    return {'name': name or '文件', 'mime': doc.mime_type, 'media_key': key}
 
 
 def filename_part(value):
@@ -108,6 +109,13 @@ def staged_name(channel, filename, message_id, *, channel_id=None):
         stem, extension = name, ''
     budget = 240 - len((prefix + extension).encode('utf-8'))
     return (prefix + fit_filename(stem, budget) + extension).rstrip(' .')
+
+
+def download_name(plan, item):
+    channel = item.get('channel', plan.get('channel'))
+    title = item.get('title', plan.get('title'))
+    channel_id = channel if plan.get('channels', 1) > 1 else None
+    return staged_name(title, item['name'], item['mid'], channel_id=channel_id)
 
 
 def size_label(size):
@@ -193,7 +201,9 @@ class FileStaging:
                        "WHERE kind='publish' AND state='sending'")
             db.execute("UPDATE jobs SET state='failed', result='上传发布功能已移除，任务已取消。' "
                        "WHERE kind='publish' AND state IN ('pending','working')")
-            db.execute("UPDATE jobs SET state='pending' WHERE kind='download' AND state='working'")
+            db.execute("UPDATE jobs SET state='pending', payload=CASE WHEN json_valid(payload) "
+                       "THEN json_set(payload,'$.verify_items',1) ELSE payload END "
+                       "WHERE kind='download' AND state='working'")
             db.execute("UPDATE jobs SET state='paused' WHERE kind='download' AND state='pausing'")
 
     async def stop(self):
@@ -250,10 +260,10 @@ class FileStaging:
 
     def _jobs(self, clause, params):
         with closing(self.connect()) as db:
-            rows = db.execute('SELECT id,kind,state,result,created_at,finished_at,payload,'
+            rows = db.execute('SELECT id,kind,state,result,created_at,finished_at,payload,ready,'
                               '(SELECT count(*) FROM download_parts WHERE job=jobs.id) FROM jobs ' + clause, params)
             jobs = []
-            for job, kind, state, result, created, finished, payload, completed in rows:
+            for job, kind, state, result, created, finished, payload, ready, completed in rows:
                 try:
                     plan = json.loads(payload) if kind == 'download' else {}
                 except json.JSONDecodeError:
@@ -264,7 +274,7 @@ class FileStaging:
                 if state == 'done':
                     completed = len(plan.get('items', ()))
                 jobs.append(FileJob(job, kind, state, self.progress.get(job, result) if state == 'working' else result,
-                                    link if isinstance(link, str) else None, created, finished, plan, completed))
+                                    link if isinstance(link, str) else None, created, finished, plan, completed, ready))
             return jobs
 
     @staticmethod
@@ -278,6 +288,10 @@ class FileStaging:
 
     def set_queue_paused(self, paused):
         with closing(self.connect()) as db, db:
+            if not paused and self._queue_paused(db):
+                # Include jobs submitted while paused, even if they have no work directory yet.
+                db.execute("UPDATE jobs SET payload=json_set(payload,'$.verify_items',1) "
+                           "WHERE kind='download' AND state IN ('pending','working') AND json_valid(payload)")
             db.execute("INSERT OR REPLACE INTO file_settings VALUES('paused',?)", (int(paused),))
         if paused and self.active and not self.active.done() and not self.active.cancelling():
             self.active.cancel()
@@ -327,7 +341,8 @@ class FileStaging:
                 raise ValueError('任务当前不能暂停。')
             state = 'pausing' if row.state == 'working' else 'paused'
             with closing(self.connect()) as db, db:
-                db.execute("UPDATE jobs SET state=?,result='' WHERE id=?", (state, job))
+                db.execute("UPDATE jobs SET state=?,result=CASE WHEN ready>? THEN result ELSE '' END WHERE id=?",
+                           (state, time.time(), job))
             if state == 'pausing' and self.active_job == job and not self.active.done() and not self.active.cancelling():
                 self.active.cancel()
             return state
@@ -344,15 +359,18 @@ class FileStaging:
                     if working.exists() or not self._matches_checkpoints(destination, checkpoints):
                         raise ValueError('暂存目录与任务记录不匹配，请先核对暂存区。')
                     destination.rename(working)
-                # A replacement attachment can have a new name. Do not publish stale parts alongside it.
-                for item in checkpoints.values():
-                    name = self.media_path(item).name
-                    (working / name).unlink(missing_ok=True)
+                # The last rename can precede its SQLite checkpoint. Remove only known job names.
+                names = {self.media_path(item).name for item in checkpoints.values()}
+                if working.exists():
+                    names.update(download_name(row.plan, item) for item in row.plan.get('items', ()))
+                    for name in names:
+                        (working / name).unlink(missing_ok=True)
                 db.execute('DELETE FROM download_parts WHERE job=?', (job,))
-                db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(plan), job))
-            db.execute("UPDATE jobs SET state='pending',result=CASE WHEN ready>? THEN result ELSE '' END,"
+            else:
+                plan = dict(row.plan, verify_items=True)
+            db.execute("UPDATE jobs SET state='pending',payload=?,result=CASE WHEN ready>? THEN result ELSE '' END,"
                        "attempts=CASE WHEN ? THEN 0 ELSE attempts END,finished_at=NULL WHERE id=?",
-                       (time.time(), action == 'restart', job))
+                       (json.dumps(plan), time.time(), action == 'restart', job))
         self.wake.set()
         return job
 
@@ -588,10 +606,12 @@ class FileStaging:
         return dict(links=links, channels=len(channels), groups=len(albums),
                     items=list(items.values())), []
 
-    async def _refresh_download_items(self, payload):
+    async def _refresh_download_items(self, payload, part_ids, finished):
         # Keep the confirmed selection, including the order of a multi-link download.
         ids_by_channel = {}
-        for item in payload['items']:
+        for part_id, item in zip(part_ids, payload['items']):
+            if part_id in finished:
+                continue
             channel = item.get('channel', payload.get('channel'))
             ids_by_channel.setdefault(channel, []).append(item['mid'])
 
@@ -601,12 +621,20 @@ class FileStaging:
             posts_by_channel[channel] = {post.id: post for post in posts if post}
 
         items = []
-        for item in payload['items']:
+        for part_id, item in zip(part_ids, payload['items']):
+            if part_id in finished:
+                items.append(item)
+                continue
             channel = item.get('channel', payload.get('channel'))
             post = posts_by_channel[channel].get(item['mid'])
             if post is None or post.grouped_id != item['group']:
                 raise ValueError('原帖已不可用或相册归属已变化，请重新选择要下载的帖子。')
-            items.append(dict(item, **media_info(post), expected=expected_size(post)))
+            current = dict(media_info(post), expected=expected_size(post))
+            # Old plans lack the Telegram media key. Still check all recorded metadata.
+            if not payload.get('refresh_items') and any(
+                    item[key] != value for key, value in current.items() if key in item):
+                raise ValueError(f'原帖 #{item["mid"]} 的附件已变化，请核对原帖后选择「重新下载」。')
+            items.append(dict(item, **current))
         return items
 
     def _work_directory(self, db, job):
@@ -639,14 +667,10 @@ class FileStaging:
         )
 
     async def download(self, job, payload):
-        if 'items' not in payload or payload.get('refresh_items'):
-            if 'items' not in payload:
-                payload = await self.plan(link=payload['link'], single=not payload.get('album', True))
-                if payload['incomplete']:
-                    raise ValueError('无法确认相册的全部文件。你可以重试，或只下载当前这一项。')
-            else:
-                payload = dict(payload, items=await self._refresh_download_items(payload))
-                del payload['refresh_items']
+        if 'items' not in payload:
+            payload = await self.plan(link=payload['link'], single=not payload.get('album', True))
+            if payload['incomplete']:
+                raise ValueError('无法确认相册的全部文件。你可以重试，或只下载当前这一项。')
             await self._write_download(
                 lambda db: db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(payload), job))
             )
@@ -669,23 +693,34 @@ class FileStaging:
             # The rename succeeded before the catalog transaction. Register the files in place.
             saved = [finished[part_id] for part_id in part_ids]
         else:
+            for part_id, checkpoint in list(finished.items()):
+                path = working / checkpoint['storage_name']
+                if path.is_file() and not path.is_symlink() and path.stat().st_size == checkpoint['size']:
+                    continue
+                await self._write_download(lambda db: db.execute(
+                    'DELETE FROM download_parts WHERE job=? AND mid=?', (job, part_id)
+                ))
+                del finished[part_id]
+            if payload.get('refresh_items') or payload.get('verify_items') or working.exists():
+                items = await self._refresh_download_items(payload, part_ids, finished)
+                payload = dict(payload, items=items)
+                payload.pop('verify_items', None)
+                payload.pop('refresh_items', None)
+                await self._write_download(
+                    lambda db: db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(payload), job))
+                )
             working.mkdir(mode=0o700, exist_ok=True)
-            saved = []
             for index, (part_id, item) in enumerate(zip(part_ids, items)):
-                checkpoint = finished.get(part_id)
-                if checkpoint:
-                    path = working / checkpoint['storage_name']
-                    if path.is_file() and not path.is_symlink() and path.stat().st_size == checkpoint['size']:
-                        saved.append(checkpoint)
-                        continue
-                    await self._write_download(lambda db: db.execute(
-                        'DELETE FROM download_parts WHERE job=? AND mid=?', (job, part_id)
-                    ))
+                if part_id in finished:
+                    continue
                 record = await self._download_item(job, payload, item, working, index, part_id)
                 await self._write_download(lambda db: db.execute(
                     'INSERT OR REPLACE INTO download_parts VALUES(?,?,?)', (job, part_id, json.dumps(record))
                 ))
-                saved.append(record)
+                finished[part_id] = record
+            if not self._matches_checkpoints(working, finished):
+                raise ValueError('下载工作目录与任务记录不匹配，请先核对暂存区。')
+            saved = [finished[part_id] for part_id in part_ids]
             working.rename(destination)
 
         result = f'下载完成，已暂存 {len(saved)} 项。'
@@ -703,9 +738,7 @@ class FileStaging:
     async def _download_item(self, job, payload, item, working, index, part_id):
         mid = item['mid']
         channel = item.get('channel', payload.get('channel'))
-        title = item.get('title', payload.get('title'))
-        channel_id = channel if payload.get('channels', 1) > 1 else None
-        name = staged_name(title, item['name'], mid, channel_id=channel_id)
+        name = download_name(payload, item)
         temporary = working / f'.{part_id}.part'
         temporary.unlink(missing_ok=True)
         source = f'https://t.me/c/{channel}/{mid}'

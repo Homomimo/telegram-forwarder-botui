@@ -526,16 +526,90 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task.message_ids, [21, 22])
 
     async def test_review_with_complete_receipt_rebuilds_mapping_at_restart(self):
+        self.use_kurigram()
+        queue = self.bot.task_queue
+        await self.enqueue(self.event(26), edited=True)
+        await self.process()
+        self.assertEqual(queue.snapshot()['counts']['early_edits'], 1)
         task = self.task([26])
         reserved = {26: 123}
         command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, reserved)
-        queue = self.bot.task_queue
         queue.journal.save(task, 'review')
         self.bot.monitor_message_map().reserve(SOURCE, TARGET, task.message_ids, nonces=reserved)
         self.reply(command)
+        await queue.stop()
         queue._restore()
         self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 26, TARGET), 726)
         self.assertIsNone(queue.journal.review(task.job_id))
+        self.assertEqual(queue.snapshot()['counts']['early_edits'], 0)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        command = self.bot.tdl._run_command.await_args.args[0]
+        self.assertEqual(command[command.index('--relay-edit-target') + 1], '726')
+        self.assertEqual(queue.journal.restore(), [])
+
+    async def test_skip_discards_only_related_unmapped_edits(self):
+        self.use_kurigram()
+        queue = self.bot.task_queue
+        copy = self.task([31, 32], album=5)
+        queue.journal.save(copy, 'review')
+        for mid in (31, 32, 33):
+            await self.enqueue(self.event(mid), edited=True)
+            await self.process()
+        self.assertEqual(queue.snapshot()['counts']['early_edits'], 3)
+        self.bot.resolve_copy(copy.job_id, 'skip', 61)
+        self.assertEqual(queue.snapshot()['counts']['early_edits'], 1)
+        self.assertEqual([key for key, _ in queue.held_edits()], [(SOURCE, 33, TARGET)])
+        self.assertIsNone(queue.journal.review(copy.job_id))
+
+    async def test_exhausted_edit_preflight_can_retry_only_the_original_mapping(self):
+        self.use_kurigram()
+        queue = self.bot.task_queue
+        maps = self.bot.monitor_message_map()
+        maps.remember(SOURCE, TARGET, {35: 835}, 'tdl:42')
+        self.bot.report_monitor_status = AsyncMock()
+        run = self.bot.tdl._run_command
+        run.side_effect = [(0, '{"actor":42}', ''), (1, '', 'no intent')]
+        await self.enqueue(self.event(35), edited=True)
+        queue.queue._queue[0].retries = 2
+        edit = await self.process()
+        self.assertTrue(queue.journal.review(edit.job_id)['retry_safe'])
+        self.assertEqual(queue.journal.copy_heads(), {})
+        await queue.stop()
+        queue._restore()
+        self.assertTrue(queue.queue.empty())
+        with patch.object(maps, 'get', return_value=999):
+            with self.assertRaises(ValueError):
+                self.bot.retry_edit(edit.job_id)
+        self.bot.retry_edit(edit.job_id)
+        with self.assertRaises(ValueError):
+            self.bot.retry_edit(edit.job_id)
+        run.side_effect = lambda cmd: (0, '{"actor":42}', '') if cmd[-1] == 'relay-identity' else self.reply(cmd)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        command = run.await_args.args[0]
+        self.assertEqual(command[command.index('--relay-edit-target') + 1], '835')
+        self.assertEqual(queue.journal.restore(), [])
+
+    async def test_new_edit_supersedes_unsent_failure_but_keeps_unknown_result(self):
+        self.use_kurigram()
+        queue = self.bot.task_queue
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {36: 836}, 'tdl:42')
+        self.bot.report_monitor_status = AsyncMock()
+        run = self.bot.tdl._run_command
+        run.side_effect = [(0, '{"actor":42}', ''), (1, '', 'no intent')]
+        await self.enqueue(self.event(36), edited=True)
+        queue.queue._queue[0].retries = 2
+        failed = await self.process()
+        await self.enqueue(self.event(36), edited=True)
+        self.assertIsNone(queue.journal.review(failed.job_id))
+        run.side_effect = lambda cmd: ((0, '{"actor":42}', '') if cmd[-1] == 'relay-identity'
+                                       else self.reply(cmd, receipt=False))
+        unknown = await self.process()
+        self.assertFalse(queue.journal.review(unknown.job_id)['retry_safe'])
+        with self.assertRaises(ValueError):
+            self.bot.retry_edit(unknown.job_id)
+        await self.enqueue(self.event(36), edited=True)
+        self.assertIsNotNone(queue.journal.review(unknown.job_id))
+        self.assertEqual(queue.journal.resolve_reviews([unknown.job_id]), 1)
 
     async def test_older_edit_receipt_cannot_complete_a_newer_edit_after_restart(self):
         queue = self.bot.task_queue

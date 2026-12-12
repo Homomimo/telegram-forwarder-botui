@@ -55,3 +55,77 @@ func TestRelayListenReadsDifferenceForTheSelectedChannel(t *testing.T) {
 		t.Fatalf("difference page = %+v, error = %v", page, err)
 	}
 }
+
+func TestReviewPostsReadsOnlyCompleteBroadcastAlbums(t *testing.T) {
+	post := func(id int) *tg.Message {
+		return &tg.Message{ID: id, Post: true, PeerID: &tg.PeerChannel{ChannelID: 11}, GroupedID: 7}
+	}
+	posts := []*tg.Message{post(201), post(203), post(202)}
+	posts[2].GroupedID = 8
+	client := tg.NewClient(telegram.InvokeFunc(func(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+		switch req := input.(type) {
+		case *tg.ChannelsGetChannelsRequest:
+			output.(*tg.MessagesChatsBox).Chats = &tg.MessagesChats{Chats: []tg.ChatClass{
+				&tg.Channel{ID: 11, Broadcast: true},
+			}}
+		case *tg.ChannelsGetMessagesRequest:
+			if req.Channel.(*tg.InputChannel).ChannelID != 11 || len(req.ID) > 100 {
+				return fmt.Errorf("invalid channel or page size")
+			}
+			result := &tg.MessagesChannelMessages{}
+			for _, id := range req.ID {
+				for _, msg := range posts {
+					if msg.ID == id.(*tg.InputMessageID).ID {
+						result.Messages = append(result.Messages, msg)
+					}
+				}
+			}
+			output.(*tg.MessagesMessagesBox).Messages = result
+		default:
+			t.Fatalf("unexpected RPC during read-only verification: %T", req)
+		}
+		return nil
+	}))
+	manager := peers.Options{}.Build(client)
+	read := func() ([]*tg.Message, error) {
+		return reviewPosts(t.Context(), manager, 11, []int{203})
+	}
+	if got, err := read(); err != nil || !slices.Equal(got, posts[:2]) {
+		t.Fatalf("album = %v, error = %v", got, err)
+	}
+	posts[0].PeerID = &tg.PeerUser{UserID: 11}
+	if _, err := read(); err == nil {
+		t.Fatal("accepted a different peer in the album")
+	}
+	posts[0] = post(103)
+	if _, err := read(); err == nil {
+		t.Fatal("accepted an album touching the search boundary")
+	}
+	posts = posts[1:]
+	if _, err := read(); err == nil {
+		t.Fatal("accepted an album with only one visible member")
+	}
+}
+
+func TestReviewPostRequiresPublisherAndMatchingTextEntities(t *testing.T) {
+	src := &tg.Message{Message: "caption", Entities: []tg.MessageEntityClass{&tg.MessageEntityBold{Length: 3}},
+		Media: &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: 42}, Spoiler: true}}
+	dst := *src
+	if matchesReviewPost(src, &dst) {
+		t.Fatal("accepted another publisher's post")
+	}
+	dst.Out = true
+	if !matchesReviewPost(src, &dst) || reviewMedia(&dst) != "photo:42:True" {
+		t.Fatal("did not preserve verified content and media identity")
+	}
+	dst.Entities = nil
+	if matchesReviewPost(src, &dst) {
+		t.Fatal("accepted a different entity list")
+	}
+	dst.Entities = src.Entities
+	dst.Message = "changed"
+	dst.Media = &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: 42}, TTLSeconds: 10}
+	if matchesReviewPost(src, &dst) || reviewMedia(&dst) != "" {
+		t.Fatal("accepted changed text or expiring media")
+	}
+}

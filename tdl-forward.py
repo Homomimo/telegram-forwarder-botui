@@ -253,6 +253,7 @@ class ForwardTask:
     source_date: int = 0
     pause_reason: str = ''
     retry_safe: bool = False
+    retry_edit_binding: Optional[list[int]] = None  # Original destination message and TDL account IDs.
     boundary_review: Optional[str] = None  # A startup or stop second without an exact post boundary.
     retry_reason: str = ''  # Fixed retry deadline only. Never include raw RPC errors.
     wait_reason: str = ''  # Recomputed when pacing or edit deadlines change.
@@ -382,11 +383,18 @@ class TaskQueue:
                 scope = (source, numeric_channel(str(history['to'])))
                 receipts = legacy_copies[job].setdefault(scope, {})
                 receipts.update((mid, dest) for mid, dest in history.get('members') or () if dest > 0)
+        # A later copy receipt can restore the mapping an older held edit needs.
+        # Keep job order within both groups so deduplication still sees older jobs first.
+        rows.sort(key=lambda row: row[1] == 'early')
         for jid, state, fields in rows:
             # Older jobs only recorded the combined deadline. Keep it as a safe floor.
             if fields.get('retry_ready_at') is None:
                 fields['retry_ready_at'] = fields.get('ready_at', 0)
             task = ForwardTask(event=None, job_id=jid, **fields)
+            if task.mode == 'monitor_copy' and self.bot.monitor_message_map().dismissed_copy(
+                    task.source_chat_id, task.target_chat_id, task.message_ids, task.grouped_id):
+                self.journal.discard([jid])
+                continue
             if state == 'review' and task.boundary_review:
                 continue
             if evidence := manual_evidence.get((jid, task.target_chat_id)):
@@ -395,10 +403,6 @@ class TaskQueue:
                 scope = (task.source_chat_id, numeric_channel(str(task.target_chat_id)))
                 if receipts := legacy_copies[jid].get(scope):
                     self.save_copy_receipts(task, receipts, state=state)
-            if task.mode == 'monitor_copy' and self.bot.monitor_message_map().dismissed_copy(
-                    task.source_chat_id, task.target_chat_id, task.message_ids, task.grouped_id):
-                self.journal.discard([jid])
-                continue
             if state == 'wait_store':
                 task.store_retries = 0
             if state in ('sending', 'review', 'retry_rejected'):
@@ -2025,6 +2029,7 @@ class ForwardLog:
         self._counter_durable = False
         self._state_lock, self._disk_lock = threading.Lock(), threading.Lock()
         self._version = self._saved = 0
+        self._daily_success = None
         # Recovery can load a visible replacement from a process that exited before syncing it.
         self._sync_pending = bool(self.logs)
         self._scheduled = self.write_failed = False
@@ -2201,7 +2206,31 @@ class ForwardLog:
             return list(self.logs) if include_expired else self._retained()
 
     def get_recent(self, count: int = 10) -> list[dict]:
-        return self.get_all()[-count:] if count > 0 else []
+        if count <= 0:
+            return []
+        with self._state_lock:
+            return self._recent(count, time.time())
+
+    def _recent(self, count, now):
+        if FORWARD_LOG_MAX_DAYS <= 0:
+            return self.logs[-count:]
+        cutoff = now - FORWARD_LOG_MAX_DAYS * 86400
+        rows = (row for row in reversed(self.logs) if row['timestamp'] > cutoff)
+        return list(islice(rows, count))[::-1]
+
+    def dashboard_history(self, start):
+        with self._state_lock:
+            now = time.time()
+            cutoff = now - FORWARD_LOG_MAX_DAYS * 86400 if FORWARD_LOG_MAX_DAYS > 0 else float('-inf')
+            # A requested interval spanning the retention boundary can change without a write.
+            key = (self._version, start)
+            if start > cutoff and self._daily_success and self._daily_success[0] == key:
+                total = self._daily_success[1]
+            else:
+                total = sum(1 for row in self.logs if row.get('success')
+                            and row['timestamp'] >= start and row['timestamp'] > cutoff)
+                self._daily_success = (key, total) if start > cutoff else None
+            return self._recent(100, now), total
 
     def clear(self, *, deadline=None) -> bool:
         with self._disk_lock:
@@ -2217,6 +2246,7 @@ class ForwardLog:
                 # Keep additions accepted during the clear. A later writer takes a fresh snapshot.
                 # With the disk lock held, reconciliation can replace rows but only new IDs append.
                 self.logs = self.logs[old_count:]
+                self._daily_success = None
                 self._saved = boundary if self.logs else self._version
                 self._sync_pending = self.write_failed = not durable
             return True
@@ -2969,6 +2999,33 @@ class TelegramBot:
             raise ValueError('找不到这个待核对的自动转发任务。')
         return ForwardTask(event=None, **record)
 
+    def retry_edit(self, job):
+        queue = self.task_queue
+        if self._stopping:
+            raise ValueError('服务正在停止，请稍后重试。')
+        queue._restore()
+        record = queue.journal.review(job)
+        if not record or record['mode'] != 'monitor_edit' or not record.get('retry_safe'):
+            raise ValueError('找不到可安全重试的编辑任务，请刷新队列。')
+        task = ForwardTask(event=None, **record)
+        if task.auto_tdl_attempt or task.verify_edit or not task.retry_edit_binding:
+            raise ValueError('上次编辑结果不明，请先核对目标帖。')
+        if task.edit_key in queue._edits:
+            raise ValueError('该原帖已有编辑任务，请等待处理。')
+        maps = self.monitor_message_map()
+        mapped, actor = task.retry_edit_binding
+        sender = maps.sender_role(*task.edit_key) or ''
+        if maps.get(*task.edit_key) != mapped or sender.partition(':')[2] != str(actor):
+            raise ValueError('目标帖映射或原发送账号已变化，未重试编辑。')
+        task.retries = task.store_retries = 0
+        task.pause_reason = task.retry_reason = ''
+        task.retry_safe = False
+        queue.refresh_deadline(task)
+        queue.journal.save(task)
+        queue._edits[task.edit_key] = task
+        queue.queue.put_nowait(task)
+        return f'编辑任务 #{job} 已重新排队，仅同步已有目标帖。'
+
     def resolve_copy(self, job, action, owner):
         queue = self.task_queue
         task = self.review_copy_task(job)
@@ -2988,14 +3045,16 @@ class TelegramBot:
             return f'任务 #{job} 已按原顺序重新排队。'
         if action != 'skip':
             raise ValueError('无效的任务操作。')
+        members = self.delivery_review.members(task)
+        unmapped = [mid for mid in members if maps.get(task.source_chat_id, mid, task.target_chat_id) is None]
         with maps.db:
             maps.db.executemany(
                 'INSERT OR IGNORE INTO skipped_posts VALUES(?,?,?,?,?,?,?)',
                 [(task.source_chat_id, task.target_chat_id, mid, task.grouped_id,
                   owner, int(time.time()), task.pause_reason or task.boundary_review or '管理员确认跳过')
-                 for mid in self.delivery_review.members(task)],
+                 for mid in members],
             )
-        queue.journal.discard([job])
+        queue._early_edit_count -= queue.journal.discard_skipped_copy(task, unmapped)
         queue.queue.available.set()
         logger.info('管理员 %s 确认跳过自动任务 #%s 来源=%s 目标=%s', owner, job, task.link, task.target_chat_id)
         return f'已跳过任务 #{job}，后续帖子按顺序继续。'
@@ -4088,6 +4147,11 @@ class TelegramBot:
                         return
                     if not sender_role or sender_role.partition(':')[2] != str(actor):
                         raise CopyOutcomeUnknown('历史目标帖由其他账号发布，需使用原账号核对编辑')
+                    if task.retry_edit_binding:
+                        maps = self.monitor_message_map()
+                        if ([mapped, actor] != task.retry_edit_binding or maps.get(*task.edit_key) != mapped
+                                or maps.sender_role(*task.edit_key) != sender_role):
+                            raise CopyOutcomeUnknown('重试前目标帖映射或发送账号已变化，未编辑目标帖')
                     with queue.sync_edit(task):
                         command = relay_delivery.prepare_automatic_clone(
                             self, task, actor, dict.fromkeys(task.message_ids, 0), edit_target=mapped,
@@ -4109,11 +4173,19 @@ class TelegramBot:
             raise CopyOutcomeUnknown('TDL 原地编辑未获确认，不另发新帖') from exc
         if pairs is None:
             self._publisher_session = None
+            actor = task.auto_tdl_attempt['actor']
             task.auto_tdl_attempt = None
             task.send_started = False
             if task.retries < 2:
                 queue.retry_later(task, 2 ** (task.retries + 1), reason='TDL 编辑前检查未通过')
                 return
+            # Only a missing durable send intent proves that this edit was never dispatched.
+            if not task.verify_edit and not task.followup:
+                task.retry_safe = True
+                task.retry_edit_binding = [mapped, actor]
+                task.pause_reason = 'TDL 编辑前检查失败，未编辑目标帖。修复后可重试编辑。'
+                queue.journal.save(task, 'review')
+                task.delivery_recorded = True
             raise ValueError('TDL 发布前检查失败，未编辑目标帖')
         logger.info("已同步 TDL 频道编辑：任务=%s %s → %s/%s",
                     task.job_id, task.link, task.target_chat_id, mapped)
@@ -4137,6 +4209,8 @@ class TelegramBot:
                     mapped, album_member = m.mapped_post(*task.edit_key)
                     sender_role = m.sender_role(*task.edit_key) if mapped is not None else None
                     cloned_keys = m.cloned_media_keys(*task.edit_key) if mapped is not None else (None, None)
+                    if mapped is None and task.retry_edit_binding:
+                        raise CopyOutcomeUnknown('重试前目标帖映射已移除，未编辑目标帖')
                     if mapped is None and task.verify_edit:
                         raise ValueError('无法确认上次编辑是否生效，也找不到对应的目标帖')
                     if mapped is None and m.can_await_mapping(*task.edit_key):

@@ -7,6 +7,7 @@ import json
 from pyrogram import errors
 
 from monitor_clone import media_key, source_posts
+from relay_delivery import verify_automatic_copy
 from telegram_client import FLOOD_WAIT
 
 COPY_WAIT = (*FLOOD_WAIT, errors.SlowmodeWait)
@@ -67,7 +68,11 @@ class DeliveryReview:
 
     async def finish(self, task, pairs, role, source_keys, target_keys):
         self.require_idle(task)
-        if self.bot.review_copy_task(task.job_id).message_ids != task.message_ids:
+        current = self.bot.review_copy_task(task.job_id)
+        if (current.message_ids != task.message_ids or current.source_chat_id != task.source_chat_id
+                or current.target_chat_id != task.target_chat_id or current.grouped_id != task.grouped_id
+                or current.auto_tdl_attempt != task.auto_tdl_attempt or self.members(current) != self.members(task)
+                or dict(current.copy_receipts or ()) != dict(task.copy_receipts or ())):
             raise ValueError('任务已变化，请重新核对。')
         maps = self.bot.monitor_message_map()
         if len(set(pairs.values())) != len(pairs):
@@ -96,10 +101,51 @@ class DeliveryReview:
         queue.journal.discard([task.job_id])
         queue.queue.available.set()
 
+    def check_evidence(self, task, pairs, dates):
+        proven = self.confirmed_members(task)
+        for mid, confirmed in [*(task.copy_receipts or ()), *proven.items()]:
+            if pairs.get(mid) != confirmed:
+                raise ValueError('目标帖与已取得的成员回执不一致。')
+        cutoff = self.db.execute('SELECT migrated_at FROM monitor_legacy_target_cutoffs WHERE target=?',
+                                 (task.target_chat_id,)).fetchone()
+        if cutoff:
+            for mid, date in dates.items():
+                if mid not in proven and (date is None or date <= cutoff[0]):
+                    raise ValueError('这个频道有旧版本清理过的映射，无法确认该目标帖当时是否已被占用。'
+                                     '绑定升级前的帖子需要本任务的送达回执。')
+        return proven
+
+    async def bind_tdl(self, task, members, target_mid):
+        rows = await verify_automatic_copy(self.bot, task, members, target_mid)
+        pairs = {row['source']: row['target'] for row in rows}
+        proven = self.check_evidence(task, pairs, {row['source']: row['date'] for row in rows})
+        role = f"tdl:{task.auto_tdl_attempt['actor']}"
+        maps = self.bot.monitor_message_map()
+        pending = {mid: nonce for mid, nonce in task.auto_tdl_attempt['reserved']
+                   if maps.get(task.source_chat_id, mid, task.target_chat_id) is None}
+        if not maps.owns_rejected_copy(task.source_chat_id, task.target_chat_id, pending):
+            raise ValueError('TDL 原投递记录已变化，未修改映射。')
+        source_keys, target_keys = {}, {}
+        for row in rows:
+            mid = row['source']
+            if maps.sender_role(task.source_chat_id, mid, task.target_chat_id) not in (None, role):
+                raise ValueError('目标帖与原映射的发布账号不一致。')
+            original, candidate = row['source_key'], row['target_key']
+            if original != candidate:
+                # Matching captions alone do not establish re-uploaded media identity.
+                if (mid not in proven or original.partition(':')[0] != candidate.partition(':')[0]
+                        or original.rpartition(':')[2] != candidate.rpartition(':')[2]):
+                    raise ValueError('无法核对 TDL 媒体内容，媒体标识变化时需要匹配的成员回执。')
+                source_keys[mid], target_keys[mid] = original, candidate
+        await self.finish(task, pairs, role, source_keys, target_keys)
+        return '已绑定已有目标帖并保存正式映射。'
+
     async def bind(self, task, target_mid):
         async with self.target_lock(task):
             self.require_idle(task)
             members = self.members(task)
+            if task.auto_tdl_attempt is not None:
+                return await self.bind_tdl(task, members, target_mid)
             clients = [self.bot.client]
             if self.bot.is_user_monitor_active():
                 clients.append(self.bot.user_client)
@@ -117,18 +163,9 @@ class DeliveryReview:
                         or not all(getattr(post, 'out', False) for post in targets)):
                     continue
                 pairs = {a.id: b.id for a, b in zip(sources, targets)}
-                proven = self.confirmed_members(task)
-                for mid, confirmed in proven.items():
-                    if pairs.get(mid) != confirmed:
-                        raise ValueError('目标帖与已取得的成员回执不一致。')
-                cutoff = self.db.execute('SELECT migrated_at FROM monitor_legacy_target_cutoffs WHERE target=?',
-                                         (task.target_chat_id,)).fetchone()
-                if cutoff:
-                    for original, candidate in zip(sources, targets):
-                        date = getattr(candidate, 'date', None)
-                        if original.id not in proven and (date is None or date.timestamp() <= cutoff[0]):
-                            raise ValueError('这个频道有旧版本清理过的映射，无法确认该目标帖当时是否已被占用。'
-                                             '绑定升级前的帖子需要本任务的送达回执。')
+                dates = {a.id: b.date.timestamp() if getattr(b, 'date', None) else None
+                         for a, b in zip(sources, targets)}
+                proven = self.check_evidence(task, pairs, dates)
                 source_keys, target_keys = {}, {}
                 for original, candidate in zip(sources, targets):
                     source_key, target_key = media_key(original), media_key(candidate)

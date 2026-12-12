@@ -117,6 +117,53 @@ class DeliveryReviewTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 12, TARGET), (600, True))
         self.assertEqual(self.bot.monitor_message_map().mapped_post(SOURCE, 13, TARGET), (601, True))
 
+    async def test_missing_tdl_receipt_binds_only_verified_album_from_original_publisher(self):
+        maps = self.bot.monitor_message_map()
+        ids = [12, 13]
+        reserved = maps.reserve(SOURCE, TARGET, ids, whole_album=True)
+        task = app.ForwardTask(
+            None, f'https://t.me/c/{SOURCE}/12', None, SOURCE, TARGET,
+            mode='monitor_copy', source_chat_id=SOURCE, message_ids=ids, grouped_id=7, album_event_ids=ids,
+            auto_tdl_attempt=dict(actor=42, reserved=list(reserved.items()), edit_target=None),
+        )
+        self.bot.task_queue.journal.save(task, 'review')
+        review = self.bot.review_copy_task(task.job_id)
+        self.bot.tdl._run_command = run = AsyncMock()
+        self.bot.user_client = NS(get_messages=AsyncMock())
+        self.bot.is_user_monitor_active = lambda: True
+        rows = [
+            {'actor': 42, 'from': SOURCE, 'to': TARGET, 'group': 7, 'source': mid, 'target': mid + 600,
+             'date': int(self.now), 'source_key': f'photo:{mid}:False', 'target_key': f'photo:{mid}:False'}
+            for mid in ids
+        ]
+        first, second = rows
+        for code, result in (
+            (1, rows), (0, [first]), (0, [first, second, second]),
+            (0, [first, dict(second, actor=77)]), (0, [first, dict(second, to=TARGET+1)]),
+            (0, [first, dict(second, source=14)]), (0, [first, dict(second, target=612)]),
+            (0, [first, dict(second, target=614)]), (0, [first, dict(second, group=8)]),
+            (0, [first, dict(second, target_key='photo:999:False')]),
+        ):
+            with self.subTest(code=code, result=result):
+                run.return_value = code, '\n'.join(map(json.dumps, result)), ''
+                with self.assertRaises(ValueError):
+                    await self.service.bind(review, 613)
+                self.assertIsNone(maps.get(SOURCE, 12, TARGET))
+                self.assertIsNone(maps.get(SOURCE, 13, TARGET))
+                self.assertIsNotNone(self.bot.task_queue.journal.review(task.job_id))
+        run.return_value = 0, '\n'.join(map(json.dumps, rows)), ''
+        await self.service.bind(review, 613)
+        command = run.await_args.args[0]
+        self.assertEqual(command[3:5], ['relay-identity', 'verify'])
+        self.assertEqual(command[command.index('--actor') + 1], '42')
+        self.assertEqual(command[command.index('--target') + 1], '613')
+        self.client.get_messages.assert_not_awaited()
+        self.bot.user_client.get_messages.assert_not_awaited()
+        for mid in ids:
+            self.assertEqual(maps.mapped_post(SOURCE, mid, TARGET), (mid + 600, True))
+            self.assertEqual(maps.sender_role(SOURCE, mid, TARGET), 'tdl:42')
+        self.assertIsNone(self.bot.task_queue.journal.review(task.job_id))
+
     async def test_bind_rejects_different_media_without_a_matching_receipt(self):
         task = await self.fail_forward(photo(12, media_id=1001))
         review = self.bot.review_copy_task(task.job_id)

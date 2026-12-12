@@ -7,12 +7,14 @@ import logging
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import sys
 import threading
 from time import monotonic
 
 import accounts
 import update_bridge
+from clone_receipts import sweep_receipts
 from console_http import Console, Handler
 from file_staging import FileStaging, mounted_downloads
 from tdl_monitor import TDLMonitor
@@ -60,6 +62,25 @@ def lock_instance(data):
         lock.close()
         raise SystemExit("同一数据目录已有实例在运行") from None
     return lock
+
+
+async def maintain_receipts(bot):
+    delay = 60
+    while True:
+        await asyncio.sleep(delay)
+        if not bot.task_queue.running:
+            continue
+        delay = 3600
+        try:
+            eligible, removed = await asyncio.to_thread(
+                sweep_receipts, bot.console_data, bot.task_queue.journal.path, limit=200
+            )
+            if eligible:
+                logger.info("TDL 回执目录可清理 %s 个，本轮已清理 %s 个", eligible, removed)
+            if removed == 200:
+                delay = 60
+        except (OSError, sqlite3.Error):
+            logger.exception("TDL 回执清理失败，一小时后重试")
 
 
 async def refresh_account(bot, path):
@@ -278,6 +299,7 @@ async def serve(data):
         asyncio.create_task(stop.wait()),
         asyncio.create_task(vps_https.maintain_certificate(server, data, ip, expires_at)),
         asyncio.create_task(refresh_account(bot, data / "accounts" / "kurigram.json")),
+        asyncio.create_task(maintain_receipts(bot)),
         asyncio.create_task(bot.start()),
     ]
     if update_bridge.enabled(bot.admin_panel.update_root):
