@@ -250,6 +250,8 @@ class ForwardTask:
     auto_tdl_attempt: Optional[dict] = None
     flood_marker: Optional[str] = None  # 'scheduled' auto-fill, 'automatic' failure marker, or 'skipped'.
     boundary_review: Optional[str] = None  # A startup or stop second without an exact post boundary.
+    retry_reason: str = ''  # Fixed retry deadline only. Never include raw RPC errors.
+    wait_reason: str = ''  # Recomputed when pacing or edit deadlines change.
 
     @property
     def edit_key(self):
@@ -398,7 +400,9 @@ class TaskQueue:
                     self.journal.finish_held_review(jid)
                 elif state == 'wait_marker':
                     if (marker['phase'] in ('ready', 'link_pending') or marker.get('auto_tdl_attempt')) and task.flood_marker == 'scheduled':
-                        task.retry_ready_at = max(task.retry_ready_at, marker.get('retry_at', 0))
+                        if marker.get('retry_at', 0) > task.retry_ready_at:
+                            task.retry_ready_at = marker['retry_at']
+                            task.retry_reason = '等待补齐占位帖'
                         ready.append(task)
                     elif marker['phase'] == 'new' and task.flood_marker == 'automatic':
                         ready.append(task)
@@ -443,6 +447,7 @@ class TaskQueue:
                                                              forwarding=exc.forwarding)
                                 task.auto_tdl_attempt = None
                                 task.retry_ready_at = max(task.retry_ready_at or 0, exc.ready_at)
+                                task.retry_reason = 'Telegram 限流'
                                 task.ready_at = max(task.ready_at, task.retry_ready_at)
                                 self.journal.save(task)
                                 ready.append(task)
@@ -506,7 +511,9 @@ class TaskQueue:
                         existing.auto_tdl_attempt = task.auto_tdl_attempt
                     existing.edit_ready_at = max(existing.edit_ready_at, task.edit_ready_at)
                     existing.last_edit_at = max(existing.last_edit_at, task.last_edit_at)
-                    existing.retry_ready_at = max(existing.retry_ready_at, task.retry_ready_at)
+                    if task.retry_ready_at > existing.retry_ready_at:
+                        existing.retry_ready_at = task.retry_ready_at
+                        existing.retry_reason = task.retry_reason
                     if task.sync_wait_forwarding is not None:
                         existing.sync_wait_forwarding = task.sync_wait_forwarding
                     self.refresh_deadline(existing)
@@ -564,14 +571,22 @@ class TaskQueue:
         task.send_started = True
 
     def sync_write_at(self, target, *, forwarding=False):
+        ready_at, last_write, _ = self._sync_write_window(target, forwarding=forwarding)
+        return ready_at, last_write
+
+    def _sync_write_window(self, target, *, forwarding):
         now = time.time()
         seconds, last_write, server_until, forward_until, rejected_at, forward_rejected_at = self.journal.sync_pacing(target)
-        ready_at = max(max(last_write, rejected_at) + seconds, server_until)
         if forwarding:
-            ready_at = max(ready_at, forward_rejected_at + seconds, forward_until)
-        if target in self._sync_writes:
-            ready_at = max(ready_at, now + 1)
-        return ready_at, last_write
+            rejected_at = max(rejected_at, forward_rejected_at)
+            server_until = max(server_until, forward_until)
+        ready_at = max(last_write, rejected_at) + seconds
+        reason = f'目标频道发送间隔 {seconds} 秒'
+        if server_until >= ready_at:
+            ready_at, reason = server_until, 'Telegram 限流'
+        if target in self._sync_writes and now + 1 > ready_at:
+            ready_at, reason = now + 1, '目标频道正在处理另一条同步任务'
+        return ready_at, last_write, reason
 
     def check_sync_write(self, target, *, forwarding=False):
         ready_at, last_write = self.sync_write_at(target, forwarding=forwarding)
@@ -667,12 +682,13 @@ class TaskQueue:
                 logger.debug("无法读取状态提示：%s", type(exc).__name__)
         return None
 
-    def retry_later(self, task: ForwardTask, delay: float, *, store=False) -> None:
+    def retry_later(self, task: ForwardTask, delay: float, *, store=False, reason='') -> None:
         if store:
             task.store_retries += 1
+            reason = '映射数据库忙'
         else:
             task.retries += 1
-        self.defer_until(task, time.time() + delay)
+        self.defer_until(task, time.time() + delay, reason=reason)
 
     def refresh_deadline(self, task):
         if task.retry_ready_at is None:
@@ -681,9 +697,13 @@ class TaskQueue:
             window = self.journal.sync_pacing(0)[0]
             task.edit_ready_at = task.last_edit_at + window if window else 0
         task.ready_at = max(task.retry_ready_at, task.edit_ready_at)
+        task.wait_reason = task.retry_reason
+        if task.edit_ready_at > task.retry_ready_at:
+            task.wait_reason = '等待合并同一原帖的连续编辑'
         if task.sync_wait_forwarding is not None:
-            write_at, _ = self.sync_write_at(task.target_chat_id, forwarding=task.sync_wait_forwarding)
-            task.ready_at = max(task.ready_at, write_at)
+            write_at, _, reason = self._sync_write_window(task.target_chat_id, forwarding=task.sync_wait_forwarding)
+            if write_at > task.ready_at:
+                task.ready_at, task.wait_reason = write_at, reason
 
     def set_sync_interval(self, target, seconds, *, previous=None):
         self.journal.set_sync_interval(target, seconds, previous=previous)
@@ -706,8 +726,11 @@ class TaskQueue:
                 if task.followup and task.followup.last_edit_at:
                     self.refresh_deadline(task.followup)
 
-    def defer_until(self, task: ForwardTask, ready_at: float = 0, *, forwarding=None, reschedule=True) -> None:
+    def defer_until(self, task: ForwardTask, ready_at: float = 0, *, forwarding=None, reschedule=True,
+                    reason='') -> None:
         fixed = task.retry_ready_at if task.retry_ready_at is not None else task.ready_at
+        if ready_at > fixed or (ready_at == fixed and reason):
+            task.retry_reason = reason
         task.retry_ready_at = max(fixed, ready_at)
         if forwarding is not None:
             task.sync_wait_forwarding = forwarding
@@ -767,7 +790,7 @@ class TaskQueue:
 
     def defer_album(self, task, exc):
         if task.retries < 2:
-            self.retry_later(task, 2 ** (task.retries + 1))
+            self.retry_later(task, 2 ** (task.retries + 1), reason='尚未确认源相册的完整成员')
         else:
             recheck_members = self.bot.tdl_monitor is not None or len(self.observed_album_ids(task)) >= 2
             self.journal.save(task, 'wait_album')
@@ -1222,6 +1245,7 @@ class TaskQueue:
                     merged.last_edit_at = updated.last_edit_at
                     merged.auto_tdl_attempt = updated.auto_tdl_attempt
                     merged.retry_ready_at = updated.retry_ready_at
+                    merged.wait_reason = updated.wait_reason
                     merged.edit_ready_at, merged.ready_at = updated.edit_ready_at, updated.ready_at
                 if observer:
                     merged.event, merged.observer = event, observer
@@ -1284,7 +1308,7 @@ class TaskQueue:
             self.current_task = None
             self._native.release()
         try:
-            async with self.bot.tdl_queue.slot():
+            async with self.bot.tdl_queue.slot(f'转发任务 #{task.job_id}'):
                 if scheduled:
                     self._tdl_running.add(task.job_id)
                 yield
@@ -1501,7 +1525,7 @@ class TaskQueue:
                     await manual_forward.publish(self.bot, route, ids, group, mark,
                                                  tdl_step=partial(self.tdl_step, task))
                 else:
-                    async with self.bot.tdl_queue.slot():
+                    async with self.bot.tdl_queue.slot(f'转发任务 #{task.job_id}'):
                         mark(dict.fromkeys(ids or (), UNKNOWN))
                         task.send_started = True
                         if is_range:
@@ -1634,13 +1658,15 @@ class TaskQueue:
             'tdl_steps': entries(self._tdl_steps.values()),
             'queued': entries(self.queue._queue),
             'retry': ((task, timer.when()) for timer, task in timers),
-            'albums': entries(task for task, _ in self._albums.values()),
+            'albums': ((task, timer.when()) for task, timer in self._albums.values()),
             'peer': entries(self._peer_wait.values()),
             'store': entries(self._store_wait.values()),
         }
 
     def describe_task(self, category, task, ready_at=None):
         now, monotonic_now = time.time(), time.monotonic()
+        if category == 'peer' and task.job_id in self._album_rechecks:
+            ready_at = self._album_rechecks[task.job_id].when()
         ids = task.message_ids or ()
         bounds = (ids[0], ids[-1]) if task.mode == 'export_range' and ids else None
         count = task.message_count
@@ -1661,8 +1687,31 @@ class TaskQueue:
         if category == 'current_task':
             info.update(followup=task.followup is not None,
                         elapsed=max(0, int(monotonic_now - task.started_at)) if task.started_at else 0)
-        if category == 'tdl_steps':
+        if category == 'retry':
+            info['wait_reason'] = task.wait_reason
+        elif category == 'tdl_steps':
             info['tdl_running'] = task.job_id in self._tdl_running
+            if not info['tdl_running']:
+                activity = self.bot.tdl_queue.activity
+                if activity:
+                    info['wait_reason'] = f'{activity} 正在使用 TDL'
+                elif accounts.runtime_lock.locked():
+                    info['wait_reason'] = '账号会话正在更新'
+                else:
+                    info['wait_reason'] = '等待 TDL 空闲'
+        elif category == 'queued':
+            if not self._resume.is_set():
+                info['wait_reason'] = '队列正在停止'
+            elif self.current_task:
+                info['wait_reason'] = f'正在处理转发任务 #{self.current_task.job_id}'
+            else:
+                info['wait_reason'] = '等待队列按顺序处理'
+        elif category == 'peer' and task.waiting_for_album:
+            info['wait_reason'] = '尚未确认源相册的完整成员'
+        elif category == 'peer':
+            info['wait_reason'] = '频道信息尚未就绪，等待频道更新'
+        elif category == 'store':
+            info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
         return info
 
     def snapshot(self, limit: int = 10) -> dict:
@@ -3532,6 +3581,7 @@ class TelegramBot:
 
     async def defer_flooded_copy(self, task, exc, rejected: Optional[RejectedCopy] = None, *, client=None, target=None) -> bool:
         deadline = time.time() + max(1, exc.seconds)
+        rate_reason = 'Telegram 限流'
         queue = self.task_queue
         if rejected is not None:
             account = getattr(rejected.client, 'account_id', None)
@@ -3540,6 +3590,7 @@ class TelegramBot:
                 task.rejected_route = (role, account, list(zip(rejected.request.id, rejected.request.random_id)))
         if isinstance(exc, errors.SlowmodeWait):
             # The target explicitly rejected posting in this chat.
+            rate_reason = '目标频道慢速模式'
             task.flood_marker = 'skipped'
         elif task.flood_marker is None:
             reserved = None
@@ -3553,7 +3604,8 @@ class TelegramBot:
                 task.rejected_route = None
                 if record['phase'] == 'ready':
                     task.retries = 0
-                    queue.defer_until(task, deadline, forwarding=task.grouped_id is not None)
+                    queue.defer_until(task, deadline, forwarding=task.grouped_id is not None,
+                                      reason='Telegram 限流，等待补齐占位帖')
                     logger.info('限流占位 #%s 已发布，等待自动补齐：%s', task.job_id, task.link)
                 else:
                     task.status = TaskStatus.UNCONFIRMED
@@ -3567,7 +3619,7 @@ class TelegramBot:
             return False
         task.rejected_copy = rejected
         task.retries += 1
-        queue.defer_until(task, deadline, forwarding=True)
+        queue.defer_until(task, deadline, forwarding=True, reason=rate_reason)
         delay = max(0, math.ceil(task.ready_at - time.time()))
         logger.warning("频道复制限流，%s 秒后重试（%s/2）：%s", delay, task.retries, task.link)
         return True
@@ -3799,23 +3851,26 @@ class TelegramBot:
         except Exception as exc:
             record = service.get(task.job_id)
             if (isinstance(exc, AlbumNotReady) and record and record['album'] and record['phase'] == 'ready'):
-                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True)
+                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True,
+                                            reason='等待核对占位帖的源相册')
                 return
             if (record and record['phase'] == 'ready'
                     and isinstance(exc, (TimeoutError, asyncio.TimeoutError, OSError, *SERVER_ERRORS))):
                 # The marker switches phase before publishing. A failure while still ready can be retried.
-                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=record['album'])
+                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=record['album'],
+                                            reason='补齐占位帖时读取失败')
                 return
             if isinstance(exc, SyncWriteDeferred) and record and record['phase'] in ('ready', 'link_pending'):
                 fixed = exc.ready_at if exc.forwarding is None else 0
-                self.task_queue.defer_until(task, max(fixed, record.get('retry_at', 0)), forwarding=exc.forwarding)
+                self.task_queue.defer_until(task, max(fixed, record.get('retry_at', 0)), forwarding=exc.forwarding,
+                                            reason='等待补齐占位帖')
                 return
             if (isinstance(exc, COPY_WAIT) and record and record['phase'] in ('ready', 'link_pending')
                     and task.retries < 2):
                 forwarding = record['album'] and record['phase'] == 'ready'
                 task.retries += 1
                 deadline = max(time.time() + max(1, exc.seconds), record.get('retry_at', 0))
-                self.task_queue.defer_until(task, deadline, forwarding=forwarding)
+                self.task_queue.defer_until(task, deadline, forwarding=forwarding, reason='补齐占位帖时遇到 Telegram 限流')
                 logger.info('占位补齐限流，%s 秒后重试：任务=%s', exc.seconds, task.job_id)
                 return
             task.status = TaskStatus.UNCONFIRMED
@@ -3838,17 +3893,17 @@ class TelegramBot:
         whole_album = task.grouped_id is not None
         actor = self.tdl_monitor.account_id
         if actor is None:
-            queue.defer_until(task, time.time() + 5, forwarding=True)
+            queue.defer_until(task, time.time() + 5, forwarding=True, reason='TDL 监听账号尚未连接')
             return
         if active := queue.active_copy(task):
             if set(task.album_event_ids or task.message_ids).issubset(active.album_event_ids or active.message_ids):
                 task.status = TaskStatus.COMPLETED
             else:
-                queue.defer_until(task, time.time() + 1)
+                queue.defer_until(task, time.time() + 1, reason='同一源帖已有转发任务在处理')
             return
         if whole_album:
             if not self.tdl_monitor.album_caught_up(source):
-                queue.defer_until(task, time.time() + 1)
+                queue.defer_until(task, time.time() + 1, reason='TDL 正在补拉源频道更新，等待确认完整相册')
                 return
             client, peer = await self.monitor_album_reader(task)
             try:
@@ -3857,7 +3912,7 @@ class TelegramBot:
                 queue.defer_album(task, exc)
                 return
             except FLOOD_WAIT as exc:
-                queue.defer_until(task, time.time() + max(1, exc.seconds))
+                queue.defer_until(task, time.time() + max(1, exc.seconds), reason='读取源相册时遇到 Telegram 限流')
                 return
             ids = [post.id for post in posts]
         else:
@@ -3865,7 +3920,7 @@ class TelegramBot:
         async with queue.tdl_step(task):
             async with self._monitor_db_lock:
                 if whole_album and not self.tdl_monitor.album_caught_up(source):
-                    queue.defer_until(task, time.time() + 1)
+                    queue.defer_until(task, time.time() + 1, reason='TDL 正在补拉源频道更新，等待确认完整相册')
                     return
                 queue.check_sync_write(target, forwarding=True)
                 if queue.journal.boundary_review_for(source, target, ids, task.grouped_id):
@@ -3908,16 +3963,18 @@ class TelegramBot:
         try:
             pairs = relay_delivery.recover_automatic_clone(self, task)
         except relay_delivery.TDLRateLimited as exc:
+            rate_reason = 'Telegram 限流' if exc.forwarding else '目标频道慢速模式'
             async with self._monitor_db_lock:
                 self.monitor_message_map().release_rejected(source, target, reserved)
                 queue.journal.save_sync_wait(target, exc.ready_at, exc.at, forwarding=exc.forwarding)
                 task.auto_tdl_attempt = None
                 task.send_started = False
-                queue.defer_until(task, exc.ready_at, forwarding=exc.forwarding, reschedule=False)
+                queue.defer_until(task, exc.ready_at, forwarding=exc.forwarding, reschedule=False,
+                                  reason=rate_reason)
             seconds = max(1, math.ceil(exc.ready_at - time.time()))
             rejection = errors.FloodWait(seconds) if exc.forwarding else errors.SlowmodeWait(seconds)
             if not await self.defer_flooded_copy(task, rejection):
-                queue.defer_until(task, exc.ready_at, forwarding=exc.forwarding)
+                queue.defer_until(task, exc.ready_at, forwarding=exc.forwarding, reason=rate_reason)
             return
         except (OSError, relay_delivery.Uncertain) as exc:
             raise CopyOutcomeUnknown(str(exc)) from exc
@@ -3929,7 +3986,7 @@ class TelegramBot:
                 if whole_album and task.retries < 2:
                     queue.defer_album(task, AlbumNotReady('TDL 发布前未能确认整组'))
                 elif task.retries < 2:
-                    queue.retry_later(task, 2 ** (task.retries + 1))
+                    queue.retry_later(task, 2 ** (task.retries + 1), reason='TDL 发布前检查未通过')
                 else:
                     raise ValueError('TDL 发布前检查失败，源帖未发送')
             return
@@ -3964,7 +4021,7 @@ class TelegramBot:
             queue.journal.save_sync_wait(task.target_chat_id, exc.ready_at, exc.at, forwarding=False)
             task.auto_tdl_attempt = None
             task.send_started = False
-            queue.defer_until(task, exc.ready_at, forwarding=False)
+            queue.defer_until(task, exc.ready_at, forwarding=False, reason='Telegram 限流')
             return
         except (OSError, relay_delivery.Uncertain) as exc:
             raise CopyOutcomeUnknown('TDL 原地编辑未获确认，不另发新帖') from exc
@@ -3972,7 +4029,7 @@ class TelegramBot:
             task.auto_tdl_attempt = None
             task.send_started = False
             if task.retries < 2:
-                queue.retry_later(task, 2 ** (task.retries + 1))
+                queue.retry_later(task, 2 ** (task.retries + 1), reason='TDL 编辑前检查未通过')
                 return
             raise ValueError('TDL 发布前检查失败，未编辑目标帖')
         logger.info("已同步 TDL 频道编辑：任务=%s %s → %s/%s",
@@ -4023,7 +4080,8 @@ class TelegramBot:
                     if self.tdl_monitor is not None:
                         actor = self.tdl_monitor.account_id
                         if actor is None:
-                            self.task_queue.defer_until(task, time.time() + 5, forwarding=False)
+                            self.task_queue.defer_until(task, time.time() + 5, forwarding=False,
+                                                        reason='TDL 监听账号尚未连接')
                             return
                         if not sender_role or sender_role.partition(':')[2] != str(actor):
                             raise CopyOutcomeUnknown('历史目标帖由其他账号发布，需使用原账号核对编辑')
@@ -4072,10 +4130,11 @@ class TelegramBot:
                     except COPY_WAIT as exc:
                         if task.retries >= 2:
                             raise CopyOutcomeUnknown('原转发账号仍被限流，请核对队列。') from exc
-                        self.task_queue.retry_later(task, max(1, exc.seconds))
+                        self.task_queue.retry_later(task, max(1, exc.seconds), reason='Telegram 限流')
                         return
                     except (TimeoutError, asyncio.TimeoutError, OSError, *SERVER_ERRORS):
-                        self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True)
+                        self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True,
+                                                    reason='暂时无法重新读取转发频道')
                         return
                 whole_album = task.grouped_id is not None
                 if rejected is None:
@@ -4085,7 +4144,7 @@ class TelegramBot:
                         if members.issubset(active_copy.album_event_ids or active_copy.message_ids):
                             task.status = TaskStatus.COMPLETED  # The active job owns these deliveries.
                         else:
-                            self.task_queue.defer_until(task, time.time() + 1)
+                            self.task_queue.defer_until(task, time.time() + 1, reason='同一源帖已有转发任务在处理')
                         return
                     async with self._monitor_db_lock:
                         if self.task_queue.journal.boundary_review_for(source_id, target_id, message_ids, task.grouped_id):
@@ -4109,7 +4168,7 @@ class TelegramBot:
                             role = 'bot' if client is self.client else 'user'
                             ready_at = self._album_read_ready_at.get(role, 0)
                             if ready_at > time.time():
-                                self.task_queue.defer_until(task, ready_at)
+                                self.task_queue.defer_until(task, ready_at, reason='读取源相册时遇到 Telegram 限流')
                                 return
                             try:
                                 observed, posts = await self.task_queue.read_album_snapshot(
@@ -4125,7 +4184,8 @@ class TelegramBot:
                         return
                     except FLOOD_WAIT as exc:
                         if whole_album and task.retries >= 2:
-                            self.task_queue.defer_until(task, time.time() + max(1, exc.seconds))
+                            self.task_queue.defer_until(task, time.time() + max(1, exc.seconds),
+                                                        reason='读取源相册时遇到 Telegram 限流')
                             return
                         await self.defer_copy_preparation(task, exc, '自动复制读取频道或源帖时',
                                                           client=client, target=target_peer)
@@ -4140,7 +4200,7 @@ class TelegramBot:
                         if task.retries >= 2:
                             raise
                         delay = 2 ** (task.retries + 1)
-                        self.task_queue.retry_later(task, delay)
+                        self.task_queue.retry_later(task, delay, reason='暂时无法读取频道或源帖')
                         logger.warning("发送前解析频道失败（%s），%s 秒后重试：%s", type(exc).__name__, delay, task.link)
                         return
                     async with self._monitor_db_lock:
@@ -4185,10 +4245,12 @@ class TelegramBot:
                                 task, client, request.from_peer, confirm_extra=True,
                             )
                         except FLOOD_WAIT as exc:
-                            self.task_queue.defer_until(task, time.time() + max(1, exc.seconds), forwarding=True)
+                            self.task_queue.defer_until(task, time.time() + max(1, exc.seconds), forwarding=True,
+                                                        reason='读取源相册时遇到 Telegram 限流')
                             return
                         except (AlbumNotReady, ConnectionError, TimeoutError, socket.gaierror, *SERVER_ERRORS):
-                            self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True)
+                            self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True,
+                                                        reason='尚未确认源相册的完整成员')
                             return
                         async with self._monitor_db_lock:
                             self.task_queue.check_sync_write(target_id, forwarding=True)
@@ -4196,10 +4258,12 @@ class TelegramBot:
                             try:
                                 self.task_queue.require_album_boundary_confirmation(task, ids)
                             except AlbumNotReady:
-                                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True)
+                                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_RECHECK, forwarding=True,
+                                                            reason='等待确认源相册边界')
                                 return
                             if self.task_queue.observed_album_ids(task) != observed:
-                                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_WAIT, forwarding=True)
+                                self.task_queue.defer_until(task, time.time() + MONITOR_ALBUM_WAIT, forwarding=True,
+                                                            reason='源相册有新成员，等待重新核对')
                                 return
                             if ids != list(request.id):
                                 mappings = self.monitor_message_map()
@@ -4242,7 +4306,7 @@ class TelegramBot:
                         # the other account. Never do this for a restricted post or an uncertain send.
                         task.refused_role = 'bot' if client is self.client else 'user'
                         task.send_started = False
-                        self.task_queue.retry_later(task, 0)
+                        self.task_queue.retry_later(task, 0, reason='当前账号无发送权限，准备切换账号')
                         return
                     raise
                 except DEFINITELY_REJECTED:
@@ -4282,7 +4346,7 @@ class TelegramBot:
         except MonitorPeerMissing as exc:
             # No send RPC was made. Preserve admission and its original target through a cold cache.
             if task.retries < 2:
-                self.task_queue.retry_later(task, 2 ** (task.retries + 1))
+                self.task_queue.retry_later(task, 2 ** (task.retries + 1), reason='频道信息尚未就绪')
             else:
                 task.status = TaskStatus.PENDING
                 self.task_queue.journal.save(task, 'wait_peer')
@@ -4318,10 +4382,12 @@ class TelegramBot:
                 delay = None
                 if isinstance(exc, COPY_WAIT):
                     delay = max(1, exc.seconds)
+                    reason = 'Telegram 限流'
                 elif isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError,
                                       *SERVER_ERRORS,
                                       errors.FileReferenceExpired, errors.FileReferenceInvalid)):
                     delay = 2 ** (task.retries + 1)
+                    reason = '编辑请求暂时失败，等待重新读取源帖'
                 if delay is not None:
                     if task.send_started:
                         # Only an existing mapped post can be edited. For ambiguous responses,
@@ -4330,7 +4396,7 @@ class TelegramBot:
                             errors.FileReferenceExpired, errors.FileReferenceInvalid))
                         task.send_started = False
                     task.retries += 1
-                    self.task_queue.defer_until(task, time.time() + delay, forwarding=False)
+                    self.task_queue.defer_until(task, time.time() + delay, forwarding=False, reason=reason)
                     logger.warning("频道编辑 %s 秒后重试（%s/2）：任务=%s %s", delay, task.retries, task.job_id, task.link)
                     return
             task.error_msg = str(exc)

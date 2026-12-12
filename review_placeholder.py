@@ -175,6 +175,8 @@ class ReviewPlaceholders:
             return None, 0
         task.flood_marker = 'scheduled'
         fixed = task.retry_ready_at if task.retry_ready_at is not None else task.ready_at
+        if deadline >= fixed:
+            task.retry_reason = 'Telegram 限流，等待补齐占位帖'
         task.retry_ready_at = max(fixed, deadline)
         task.ready_at = max(task.ready_at, deadline)
         try:
@@ -234,7 +236,8 @@ class ReviewPlaceholders:
             if task.retries < 2:
                 task.status = type(task.status).PENDING
                 task.retries += 1
-                self.bot.task_queue.defer_until(task, time.time() + max(1, exc.seconds), forwarding=False)
+                self.bot.task_queue.defer_until(task, time.time() + max(1, exc.seconds), forwarding=False,
+                                                reason='创建占位帖时遇到 Telegram 限流')
                 return self.get(task.job_id)
             logger.warning('自动占位帖 #%s 仍受 Telegram 限流，转待核对', task.job_id)
         except Exception:

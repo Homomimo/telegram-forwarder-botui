@@ -107,7 +107,7 @@ class TDLMonitor(RelayClient):
                     session = Path(home) / ".tdl" / "data" / "default"
                     session.parent.mkdir(mode=0o700, parents=True)
                     # TDL steps and the WebUI's atomic session replacement share this lock.
-                    async with self.bot.tdl_queue.slot():
+                    async with self.bot.tdl_queue.slot('监听会话初始化'):
                         shutil.copyfile(self.session, session)
                         source = self.session.stat()
                     await self._serve(home, source)

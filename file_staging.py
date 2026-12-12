@@ -728,7 +728,7 @@ class FileStaging:
                 self.progress[job] = f'{status}\n已下载 {size_label(downloaded)}'
 
         try:
-            async with self.bot.tdl_queue.slot():
+            async with self.bot.tdl_queue.slot('文件下载'):
                 self.progress[job] = status + '\n正在下载…'
                 await self.bot.tdl.download_media(source, str(temporary), on_progress=on_progress)
         except ValueError:

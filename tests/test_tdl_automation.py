@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import accounts
 import relay_delivery
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
+from queue_view import forward_task, render_queue_status, unified_queue
 from tdl_monitor import TDLMonitor
 from telegram_client import _ChannelUpdates
 
@@ -110,6 +111,9 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                 await started.wait()
                 while second.job_id not in queue._tdl_steps:
                     await asyncio.sleep(0.01)
+                progress = forward_task(self.bot, second.job_id)['progress']
+                self.assertEqual(progress, f'转发任务 #{first.job_id} 正在使用 TDL')
+                self.assertIn(progress, render_queue_status(queue.snapshot(), ''))
                 self.assertEqual(await queue.stop_tdl_tasks(), (False, 1))
                 self.assertEqual(queue._tdl_running, {first.job_id})
         finally:
@@ -128,6 +132,19 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.send_started)
         self.assertGreater(task.ready_at, time.time() + 100)
         self.assertEqual(self.bot.monitor_message_map().copy_state(SOURCE, 24, TARGET), app.TaskStatus.PENDING)
+        self.assertIn('Telegram 限流', forward_task(self.bot, task.job_id)['progress'])
+
+    async def test_listener_wait_visible_in_list_detail_and_after_restart(self):
+        queue = self.bot.task_queue
+        self.monitor._actor = None
+        task = self.task([25])
+        await self.bot.process_monitor_task(task)
+        await queue.stop()
+        queue._restore()
+        row, = unified_queue(self.bot, 61)['items']
+        self.assertEqual(row, forward_task(self.bot, task.job_id))
+        self.assertRegex(row['progress'], r'TDL 监听账号尚未连接 · \d+ 秒后重试')
+        self.assertIn('TDL 监听账号尚未连接', render_queue_status(queue.snapshot(), ''))
 
     async def test_uncertain_receipt_does_not_publish_again(self):
         self.bot.tdl._run_command = AsyncMock(side_effect=lambda c: self.reply(c, receipt=False))
@@ -188,6 +205,7 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             await self.bot.process_monitor_task(first)
             self.bot.tdl._run_command.assert_not_awaited()
             self.assertEqual(first.status, app.TaskStatus.PENDING)
+            self.assertIn('补拉源频道更新', forward_task(self.bot, first.job_id)['progress'])
             self.assertEqual(journal.channel_pts('tdl:42', SOURCE), 11)
         finally:
             next_page.set()
