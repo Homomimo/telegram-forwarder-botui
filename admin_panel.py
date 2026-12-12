@@ -1250,7 +1250,8 @@ class AdminPanel:
             review = self.journal.review(job)
             if task['count'] is not None:
                 lines.append(f'已确认送达 {task["confirmed"]}/{task["count"]} 条。')
-            lines.append('请到目标频道核对投递结果。')
+            if not task.get('can_retry_edit'):
+                lines.append('请到目标频道核对投递结果。')
             if task['target_url']:
                 controls.append(Button.url('打开目标频道', task['target_url']))
             if task['target_posts']:
@@ -1259,6 +1260,8 @@ class AdminPanel:
                 lines.append(task['resolution_hint'])
             if task['progress']:
                 lines.append(task['progress'])
+            if task.get('can_retry_edit'):
+                controls.append(('重试编辑…', f'repair:edit:{job}'))
             if review and review['mode'] == 'monitor_copy':
                 if task.get('can_retry'):
                     controls.append(('重试原帖…', f'repair:retry:{job}'))
@@ -1274,6 +1277,11 @@ class AdminPanel:
         await self._screen(s, '\n'.join(lines), [*rows, back], replace=replace_panel)
 
     async def _review_action(self, s, verb, job):
+        if verb == 'edit':
+            await self._confirm(s, ('review-repair', verb, str(job)),
+                                f'重试编辑任务 #{job}，重新读取原帖最新内容并更新已有目标帖。',
+                                ok_label='确认重试编辑', cancel_action=s.queue_return)
+            return
         try:
             task = self.bot.review_copy_task(job)
         except ValueError as exc:
@@ -1431,7 +1439,7 @@ class AdminPanel:
             lines.append(f'进度：{task["progress"]}')
         if record.state == 'paused' and record.completed < task['count']:
             lines.append(f'恢复后将从第 {record.completed + 1} 项继续。')
-        if record.result and record.result not in (task['progress'], notice):
+        if record.result and record.result not in (task['progress'], notice) and not task.get('retry_in'):
             lines.append(record.result)
         return '\n'.join(lines)
 
@@ -1791,6 +1799,8 @@ class AdminPanel:
                 if verb == 'bind':
                     task = self.bot.review_copy_task(int(job))
                     notice = await self.bot.delivery_review.bind(task, int(args[0]))
+                elif verb == 'edit':
+                    notice = self.bot.retry_edit(int(job))
                 else:
                     notice = self.bot.resolve_copy(int(job), verb, s.owner)
             except ValueError as exc:

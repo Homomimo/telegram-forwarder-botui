@@ -97,14 +97,12 @@ class Console:
             channel_ids = {*bot.monitor_chat_ids, bot.target_chat_id, *bot.channel_pairs}
             channel_ids.update(pair[0] for pair in bot.channel_pairs.values())
             since = p.get("day_start")
+            compact = p.get("compact") == "1"
             today = None
             if since is not None:
                 check(isinstance(since, str) and re.fullmatch(r"[0-9]{1,11}", since), "无效的统计起点")
                 # Midnight in the viewer's timezone. Keep the response limited to 100 records.
-                start = int(since)
-                history = bot.forward_log.get_all()
-                today = sum(1 for row in history if row.get("success") and row["timestamp"] >= start)
-                history = history[-100:]
+                history, today = bot.forward_log.dashboard_history(int(since))
             else:
                 history = bot.forward_log.get_recent(100)
             recent = [
@@ -136,11 +134,11 @@ class Console:
                 }
                 for row in reversed(history)
             ]
-            total, reviews = queue.journal.reviews(limit=100)
-            snapshot = queue.snapshot(limit=60)
+            total, reviews = queue.journal.reviews(limit=0 if compact else 100)
+            snapshot = queue.snapshot(limit=0 if compact else 60)
             targets = bot.sync_targets()
             intervals = queue.journal.sync_intervals([0, *targets])
-            return dict(
+            state = dict(
                 mode="live",
                 version=VERSION,
                 config={
@@ -156,17 +154,9 @@ class Console:
                         name := bot.channel_names.get(bot.normalize_source_chat_id(cid))
                     )
                 },
-                queue=snapshot,
                 today_forwarded=today,
                 tasks=unified_queue(bot, owner, selected=selected, status=status, route=route,
                                     page=int(page), page_size=int(size), snapshot=snapshot, review_total=total),
-                reviews=[
-                    dict(id=r["job_id"], link=r["link"],
-                         source_label=bot.source_channel_label(r["link"], r.get("source_chat_id")),
-                         target_label=bot.channel_label(r["target_chat_id"]))
-                    for r in reviews
-                ],
-                review_total=total,
                 history=recent,
                 sources=bot.monitor_chat_ids,
                 pairing=bot.pairing_state(),
@@ -174,6 +164,14 @@ class Console:
                 listener_engine=bot.listener_engine,
                 listener_status=bot.automatic_listener_status(),
             )
+            if not compact:
+                state.update(queue=snapshot, review_total=total, reviews=[
+                    dict(id=r["job_id"], link=r["link"],
+                         source_label=bot.source_channel_label(r["link"], r.get("source_chat_id")),
+                         target_label=bot.channel_label(r["target_chat_id"]))
+                    for r in reviews
+                ])
+            return state
         if op in ('download-history', 'clear-download-history'):
             check(owner is not None, '请重新登录工作台')
             staging = getattr(bot, 'file_staging', None)
@@ -388,10 +386,12 @@ class Console:
                 [job], current_id=getattr(queue.current_task, "job_id", None)
             )
             check(changed, "任务不是待核对状态")
-        elif op == "resolve-copy":
+        elif op in ("resolve-copy", "retry-edit"):
             check(owner is not None and p.get("confirmed") is True, "请在任务详情中确认操作。")
             identifier = str(p.get("id", ""))
             check(re.fullmatch(r"[1-9][0-9]{0,18}", identifier) and int(identifier) < 2**63, "无效的任务 ID")
+            if op == "retry-edit":
+                return {"notice": bot.retry_edit(int(identifier))}
             return {"notice": bot.resolve_copy(int(identifier), p.get("action"), owner)}
         else:
             raise ValueError("不支持此操作")
@@ -532,7 +532,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             params = {key: values[0] if len(values) == 1 else ""
                       for key, values in parse_qs(url.query, keep_blank_values=True).items()
-                      if key in ("queue_filter", "queue_page", "queue_status", "queue_size", "day_start",
+                      if key in ("queue_filter", "queue_page", "queue_status", "queue_size", "day_start", "compact",
                                  "queue_route")}
             try:
                 return self.reply(200, self.server.console.dispatch("state", params, owner=identity[0]))
@@ -614,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(401, {"error": "登录链接已失效，请回 Bot 获取新链接。"})
                 return self.reply(200, {"csrf": csrf}, cookie=self.make_cookie(token))
             owner = None
-            if self.path == "/api/download-control" or self.path in HISTORY_WRITE_ERRORS:
+            if self.path in ("/api/download-control", "/api/resolve-copy", "/api/retry-edit") or self.path in HISTORY_WRITE_ERRORS:
                 identity = self.identity()
                 owner, csrf = identity if identity else (None, None)
             else:
@@ -643,7 +643,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, result if self.path in HISTORY_WRITE_ERRORS or self.path in (
                 "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control",
                 "/api/listener-engine", "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/resolve-copy",
-                "/api/queue-cleanup")
+                "/api/queue-cleanup", "/api/retry-edit")
                        else {"id": result})
         except TimeoutError:
             self.reply(503, {"error": "请求超时，请刷新核对操作结果。"})

@@ -150,6 +150,42 @@ test("skipping an automatic post requires a second click and sends its job ID", 
   await select("#form").onsubmit({ preventDefault() {} });
   assert.deepEqual(calls, [{ id: "24", action: "skip", confirmed: true }]);
 });
+
+test("polling uses the current download state even when the item is outside the queue page", async () => {
+  const item = { id: 77, type: "download", state: "working", status: "执行中", label: "原帖下载" };
+  const { select, context } = loadWorkbench(async (url) => {
+    if (url.startsWith("/api/queue-task?")) return { ok: true, json: async () => item };
+    return new Promise(() => {});
+  });
+  context.URLSearchParams = URLSearchParams;
+  await vm.runInContext('queueDetail("download:77")', context);
+  assert.match(select("#mt").textContent, /执行中/);
+  Object.assign(item, { state: "done", status: "已完成" });
+  await vm.runInContext("queueDetail(liveDetail.key, false, true)", context);
+  assert.match(select("#mt").textContent, /已完成/);
+  vm.runInContext('handlers.queueDownload("restart:77")', context);
+  assert.match(select("#fields").innerHTML, /创建新的下载任务，已暂存的文件会保留/);
+});
+
+test("a late pause response cannot replace a newer form", async () => {
+  let finish;
+  const { select, context, modal } = loadWorkbench((url) => {
+    if (url === "/api/download-control") return new Promise((resolve) => { finish = resolve; });
+    if (url.startsWith("/api/queue-task?")) return Promise.resolve({ ok: true, json: async () => ({
+      id: 8, type: "download", status: "执行中", state: "working", label: "原帖下载",
+    }) });
+    return new Promise(() => {});
+  });
+  context.URLSearchParams = URLSearchParams;
+  await vm.runInContext('queueDetail("download:8")', context);
+  const pending = vm.runInContext('handlers.queueDownload("pause:8")', context);
+  modal("新建转发", "new source", "确认", () => {});
+  finish({ ok: true, json: async () => ({ state: "paused" }) });
+  await pending;
+  assert.equal(select("#mt").textContent, "新建转发");
+  assert.equal(select("#fields").innerHTML, "new source");
+});
+
 test("automatic sync settings list each target interval and the global wait", () => {
   const { select, context } = loadWorkbench();
   vm.runInContext(`

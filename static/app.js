@@ -136,8 +136,10 @@ function channelLabel(id) {
   return name ? `${name}（${display}）` : display;
 }
 let modalRevision = 0;
+let liveDetail = null;
 function modal(title, html, ok, fn, back = "关闭") {
   if (!$("#dlg").open) retireLogin();
+  liveDetail = null;
   modalRevision++;
   $("#dlg").className = "";
   $("#mt").textContent = title;
@@ -241,11 +243,12 @@ let queueStatus = "all";
 let queueRoute = "";
 let updatedAt = 0;
 
-function countdown(deadline) {
+function countdown(deadline, limitOnly = false) {
   const seconds = Math.ceil((deadline - Date.now()) / 1000);
-  if (seconds <= 0) return "等待重试结果";
+  if (seconds <= 0) return limitOnly ? "限流已到期" : "等待重试结果";
   const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
-  return `${minutes}:${String(seconds % 60).padStart(2, "0")} 后重试`;
+  const remaining = `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
+  return limitOnly ? "剩余 " + remaining : remaining + " 后重试";
 }
 
 function taskProgress(item, at) {
@@ -254,7 +257,9 @@ function taskProgress(item, at) {
   }
   if (item.retry_in != null) {
     const deadline = at + item.retry_in * 1000;
-    return `<span class="orange">${esc(item.wait_reason || "等待重试")} <time data-deadline="${deadline}">${countdown(deadline)}</time></span>`;
+    const download = item.type === "download";
+    const completed = download && item.count ? `已完成 ${item.completed}/${item.count} 项 · ` : "";
+    return `${completed}<span class="orange">${esc(item.wait_reason || "等待重试")} <time data-deadline="${deadline}" data-limit-only="${download}">${countdown(deadline, download)}</time></span>`;
   }
   if (item.type === "download" && item.count > 0 && item.bucket === "active") {
     const percent = Math.min(100, Math.round((100 * item.completed) / item.count));
@@ -264,7 +269,7 @@ function taskProgress(item, at) {
 }
 setInterval(() => {
   for (const el of document.querySelectorAll("time[data-deadline]")) {
-    el.textContent = countdown(Number(el.dataset.deadline));
+    el.textContent = countdown(Number(el.dataset.deadline), el.dataset.limitOnly === "true");
   }
 }, 1000);
 
@@ -276,7 +281,7 @@ function taskRow(item) {
   const shades = ["#8864dc", "#4279df", "#15988e", "#445576", "#cd7939", "#b95594"];
   const color = shades[Array.from(source).reduce((sum, c) => sum + c.codePointAt(0), 0) % shades.length];
   const state = item.blocked_by && item.bucket === "waiting" ? "gray" : queueState[item.bucket] || "gray";
-  const rateLimited = item.retry_in != null && /限流|慢速模式/.test(item.wait_reason);
+  const rateLimited = item.type === "forward" && item.retry_in != null && /限流|慢速模式/.test(item.wait_reason);
   const open = item.id == null ? "" : `data-act="queueDetail" data-id="${esc(key)}"`;
   return `<div class="task" ${open}>
    <div><span class="id">${item.id == null ? "—" : "#" + esc(item.id)}</span><small>${esc(item.label)}</small></div>
@@ -527,7 +532,10 @@ function telegramTaskLink(value) {
 
 const downloadTimestamp = (value) => value ? new Date(value * 1000).toLocaleString() : "未记录";
 
-async function queueDetail(key, inHistory = false) {
+async function queueDetail(key, inHistory = false, background = false) {
+  if (background && (!liveDetail || liveDetail.busy || !$("#dlg").open)) return;
+  if (background) liveDetail.busy = true;
+  else liveDetail = null;
   const [type, id] = key.split(":");
   const epoch = authEpoch, request = ++queueDetailRequest;
   const origin = page, revision = modalRevision;
@@ -541,6 +549,10 @@ async function queueDetail(key, inHistory = false) {
     if (response.status === 401) return loginScreen("会话已过期，请重新登录");
     const item = await response.json();
     if (!isCurrent()) return;
+    if (background && response.status === 400) {
+      modal("任务详情", `<p>${esc(item.error || "任务已离开队列。")}</p>`, null, null);
+      return;
+    }
     if (!response.ok) throw Error(item.error || "任务详情暂不可用");
     let content = pair("类型", item.label) + pair("来源", item.source || "—");
     if (type === "forward") {
@@ -553,11 +565,12 @@ async function queueDetail(key, inHistory = false) {
       } else if (item.bucket === "review") {
         if (item.confirmed != null) content += pair("已确认送达", `${item.confirmed}/${item.count} 条`);
         if (item.target_url) content += pair("核对位置", "打开目标频道", telegramTaskLink(item.target_url));
-        content += "<p>请到目标频道核对投递结果。</p>";
+        if (!item.can_retry_edit) content += "<p>请到目标频道核对投递结果。</p>";
         content += (item.target_posts || []).map((url) => pair("已确认目标帖", url, telegramTaskLink(url))).join("");
         if (item.resolution_hint) content += `<p>${esc(item.resolution_hint)}</p>`;
         const controls = [];
         if (item.can_retry) controls.push(btn("resolveCopy", "重试原帖…", "", "retry:" + id));
+        if (item.can_retry_edit) controls.push(btn("retryEdit", "重试编辑…", "", id));
         if (item.can_skip) controls.push(btn("resolveCopy", "跳过此帖…", "", "skip:" + id));
         if (controls.length) content += `<div class="actions">${controls.join("")}</div>`;
       } else if (item.status === "等待相册补齐") {
@@ -567,7 +580,7 @@ async function queueDetail(key, inHistory = false) {
       if (inHistory || item.created_at) content += pair("提交时间", downloadTimestamp(item.created_at));
       if (inHistory || item.finished_at) content += pair(inHistory ? "完成时间" : "结束时间", downloadTimestamp(item.finished_at));
       content += (item.links || []).map((url) => pair("原帖链接", url, telegramTaskLink(url))).join("");
-      if (item.result && item.result !== item.progress) content += `<p>${esc(item.result)}</p>`;
+      if (item.result && !item.retry_in && item.result !== item.progress) content += `<p>${esc(item.result)}</p>`;
       const controls = [];
       if (inHistory) {
         if (item.state === "done") controls.push(btn("clearDownloadRecord", "清理这条记录…", "", id));
@@ -582,10 +595,23 @@ async function queueDetail(key, inHistory = false) {
     if (item.progress || item.blocked_by) {
       content = `<div class="note reason">${taskProgress(item, Date.now())}</div>` + content;
     }
-    modal(queueName(item) + " · " + item.status, content, null, null);
-    $("#dlg").className = "drawer";
+    const title = queueName(item) + " · " + item.status;
+    if (background) {
+      $("#mt").textContent = title;
+      $("#error").textContent = "";
+      if (liveDetail.content !== content) {
+        const top = $("#fields").scrollTop;
+        $("#fields").innerHTML = content;
+        $("#fields").scrollTop = top;
+      }
+    } else {
+      modal(title, content, null, null);
+      $("#dlg").className = "drawer";
+    }
+    if (!inHistory) liveDetail = { key, content, state: item.state, busy: false };
   } catch (error) {
     if (!isCurrent()) return;
+    if (background && liveDetail) liveDetail.busy = false;
     const message = error.message || "任务详情暂不可用";
     if ($("#dlg").open) $("#error").textContent = message;
     else notify(message);
@@ -1063,6 +1089,7 @@ async function refresh(force = false) {
   const epoch = authEpoch, request = ++stateRequest;
   const query = new URLSearchParams({ queue_filter: queueFilter, queue_page: queuePage });
   query.set("queue_status", queueStatus);
+  query.set("compact", "1");
   if (queueRoute) query.set("queue_route", queueRoute);
   if (page === "home") {
     query.set("queue_size", "6");
@@ -1087,6 +1114,7 @@ async function refresh(force = false) {
       drawSidebar();
       paintIcons();
     } else draw();
+    if (liveDetail) queueDetail(liveDetail.key, false, true);
   } catch {
     if (epoch === authEpoch && request === stateRequest) $("#engine").textContent = "连接中断，正在重试";
   } finally {
@@ -1207,6 +1235,12 @@ function editSyncPacing(target) {
   seconds.oninput = () => { $("#error").textContent = ""; };
 }
 const handlers = {
+  retryEdit: (id) => {
+    modal(`重试编辑任务 #${id}`, "<p>重新读取原帖最新内容并更新已有目标帖。</p>", "确认重试编辑", async () => {
+      const result = await act("retry-edit", { id, confirmed: true });
+      notify(result.notice);
+    }, "取消");
+  },
   resolveCopy: (value) => {
     const [action, id] = value.split(":");
     const skip = action === "skip";
@@ -1257,15 +1291,28 @@ const handlers = {
         });
     }
     if (action === "restart") {
-      const finished = s.tasks.items.find((item) => item.type === "download" && String(item.id) === id)?.state === "done";
+      const finished = liveDetail?.state === "done";
       return modal(
         "重新下载 #" + id,
         finished ? "<p>将创建新的下载任务，已暂存的文件会保留。</p>" : "<p>将清除这个未完成任务的进度，从第 1 项开始下载。</p>",
         "确认重新下载", () => act("download-control", { action, id, confirmed: true }),
       );
     }
-    act("download-control", { action, id }).then(() => queueDetail("download:" + id))
-      .catch((error) => notify(error.message));
+    const revision = modalRevision;
+    const epoch = authEpoch;
+    const origin = page;
+    const request = ++queueDetailRequest;
+    const ownsDrawer = () => request === queueDetailRequest && revision === modalRevision && epoch === authEpoch &&
+      page === origin && $("#dlg").open;
+    // An in-flight poll belongs to the state before this action.
+    if (liveDetail) liveDetail.busy = true;
+    return act("download-control", { action, id }).then(() => {
+      if (ownsDrawer()) return queueDetail("download:" + id);
+    }).catch((error) => {
+      if (!ownsDrawer()) return;
+      if (liveDetail) liveDetail.busy = false;
+      $("#error").textContent = error.message;
+    });
   },
   stagedLayout: setStagedLayout,
   stagedPage: loadStaged,
@@ -1553,6 +1600,7 @@ function retireLogin() {
 }
 $("#dlg").addEventListener("close", () => {
   if ($("#dlg").open) return;
+  liveDetail = null;
   modalRevision++;
   retireLogin();
   $("#fields").replaceChildren();

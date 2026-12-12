@@ -1,6 +1,8 @@
 # Bundled TDL extension
 
-These changes to TDL are licensed under AGPL-3.0, as is upstream TDL. This is a modified version, identified as `0.20.4-relay5`.
+These changes to TDL are licensed under AGPL-3.0, as is upstream TDL. This is a modified version, identified as `0.20.4-relay6`.
+
+The read-only `relay-identity verify` command checks the publisher and compares the requested source and target messages when an administrator binds a post after losing a send receipt. It does not publish or edit messages.
 
 Upstream is pinned to commit `9d7d49eef2bcb04da720c26e33598c49c68b9ddd` (v0.20.4). The corresponding GitHub source archive is bundled as `upstream/tdl-0.20.4.tar.gz`, avoiding source-download rate limits during builds. `build.py` verifies its SHA-256 (`072039b13548f6b6e7cc38cc11ddfaeddd310d5797f6af3c44714cb460489b62`) and requires every patch context to match exactly. Dependency versions and checksums remain in upstream `go.mod` / `go.sum`.
 

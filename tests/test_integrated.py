@@ -2,9 +2,11 @@
 import asyncio
 
 import json
+import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timezone
@@ -18,7 +20,7 @@ from itertools import count
 from pyrogram.raw import types
 
 import bot_fixture as fixtures
-from clone_receipts import Delivered, prepare_clone
+from clone_receipts import Delivered, prepare_clone, sweep_receipts
 from launch import prepare_data
 from relay_delivery import album_batches
 from telegram_client import RelayMessage
@@ -459,6 +461,27 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             self.assertEqual((status, payload['tasks']['page'], payload['tasks']['total']), (200, 1, 1))
             status, _ = await asyncio.to_thread(request, '/api/state?queue_page=1&queue_page=2')
             self.assertEqual(status, 400)
+            with patch.object(bot, 'resolve_copy', return_value='已处理') as resolve, patch.object(queue, 'running', True):
+                for action in ('retry', 'skip'):
+                    operation = {'action': action, 'id': '24', 'confirmed': True}
+                    status, _ = await asyncio.to_thread(request, '/api/resolve-copy', operation, session=False)
+                    self.assertEqual(status, 401)
+                    status, _ = await asyncio.to_thread(request, '/api/resolve-copy', operation, csrf_ok=False)
+                    self.assertEqual(status, 403)
+                    status, _ = await asyncio.to_thread(request, '/api/resolve-copy', dict(operation, confirmed=False))
+                    self.assertEqual(status, 400)
+                    resolve.assert_not_called()
+                    status, result = await asyncio.to_thread(request, '/api/resolve-copy', operation)
+                    self.assertEqual((status, result), (200, {'notice': '已处理'}))
+                    resolve.assert_called_once_with(24, action, 61)
+                    resolve.reset_mock()
+                with patch.object(bot, 'retry_edit', return_value='已安排') as retry:
+                    status, _ = await asyncio.to_thread(request, '/api/retry-edit', {'id': '25'})
+                    self.assertEqual(status, 400)
+                    retry.assert_not_called()
+                    status, result = await asyncio.to_thread(request, '/api/retry-edit', {'id': '25', 'confirmed': True})
+                    self.assertEqual((status, result), (200, {'notice': '已安排'}))
+                    retry.assert_called_once_with(25)
             status, _ = await asyncio.to_thread(request, '/api/download-history', session=False)
             self.assertEqual(status, 401)
             status, records = await asyncio.to_thread(request, '/api/download-history')
@@ -1092,6 +1115,33 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertNotIn("CPU:", messages)
         self.assertNotIn("Memory:", messages)
 
+    async def test_receipt_cleanup_protects_live_jobs_recent_files_and_unknown_data(self):
+        data = self.bot.console_data
+        journal = self.bot.task_queue.journal
+        root = data / 'receipts'
+        root.mkdir()
+        old = time.time() - 90000
+        attempts = []
+        with journal.open() as db:
+            for state in ('completed', 'completed', 'sending', 'review', 'pending', 'completed', 'completed'):
+                job = db.execute("INSERT INTO jobs(state,payload) VALUES(?, '{}')", (state,)).lastrowid
+                attempt = Path(tempfile.mkdtemp(prefix=f'{job}-', dir=root))
+                attempts.append(attempt)
+                for name in ('intent', 'result.jsonl'):
+                    (attempt / name).touch()
+                    os.utime(attempt / name, (old, old))
+                os.utime(attempt, (old, old))
+            db.execute("DELETE FROM jobs WHERE state='completed'")
+        (attempts[5] / 'result.jsonl').touch()
+        (attempts[6] / 'keep.txt').touch()
+        os.utime(attempts[6], (old, old))
+        with self.assertRaises(sqlite3.OperationalError):
+            sweep_receipts(data, data / 'missing.db', limit=2)
+        self.assertEqual(sweep_receipts(data, journal.path), (2, 0))
+        self.assertEqual(sweep_receipts(data, journal.path, limit=1), (1, 1))
+        self.assertEqual(sweep_receipts(data, journal.path, limit=200), (1, 1))
+        self.assertEqual(set(root.iterdir()), set(attempts[2:]))
+
     async def test_manual_tdl_nonzero_exit_uses_only_the_complete_matching_receipt(self):
         bot = self.bot
         queue = bot.task_queue
@@ -1324,12 +1374,26 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
                     detail = await console.command('queue-task', dict(type=selected, id=job), owner=61)
                     self.assertEqual(detail['id'], job)
             await console.command('download-control', dict(action='pause', id=last_download), owner=61)
+            bot.forward_log = ForwardLog(bot.console_data / 'history.json')
             filters = dict(queue_filter='download', queue_size='6', queue_status='paused', day_start='0')
             state = await console.command('state', filters, owner=61)
             view = state['tasks']
             self.assertEqual((view['total'], view['pages'], view['items'][0]['id']), (1, 1, last_download))
             self.assertEqual((view['tab_counts']['waiting'], view['tab_counts']['all']), (100, 101))
             self.assertEqual(state['today_forwarded'], 0)
+            self.assertTrue({'queue', 'reviews', 'review_total'} <= state.keys())
+            filters.update(compact='1', day_start=str(int(time.time()) - 1))
+            for expected in (0, 1):
+                compact = await console.command('state', filters, owner=61)
+                self.assertTrue({'queue', 'reviews', 'review_total'}.isdisjoint(compact))
+                self.assertEqual(compact['tasks'], view)
+                self.assertEqual(compact['today_forwarded'], expected)
+                if not expected:
+                    bot.forward_log.add(f'https://t.me/c/{SOURCE}/1', TARGET, True)
+            self.assertEqual(bot.forward_log.dashboard_history(int(time.time()) + 86400)[1], 0)
+            self.assertEqual(bot.forward_log.dashboard_history(int(filters['day_start']))[1], 1)
+            self.assertTrue(bot.forward_log.clear())
+            self.assertEqual(bot.forward_log.dashboard_history(int(filters['day_start']))[1], 0)
             filters.update(queue_status='waiting', queue_page='17')
             view = (await console.command('state', filters, owner=61))['tasks']
             self.assertEqual((view['total'], view['pages'], len(view['items'])), (100, 17, 4))
@@ -1505,6 +1569,98 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
                 bot.user_client = None
+
+    async def test_resuming_a_download_rechecks_only_unfinished_media_even_at_the_same_size(self):
+        from file_staging import FileStaging
+
+        root = self.bot.console_data
+        staging = FileStaging(self.bot, root, root)
+        first, second = (f'https://t.me/c/{channel}/7' for channel in (SOURCE, SOURCE + 1))
+
+        async def source(link):
+            peer = SimpleNamespace(channel_id=SOURCE if link == first else SOURCE + 1)
+            return self.bot.client, peer, photo(7, media_id=10)
+
+        async def download(url, path, *, on_progress):
+            if url == second:
+                raise ValueError('interrupted')
+            Path(path).write_bytes(b'original')
+
+        staging.source = source
+        plan, errors = await staging.plan_links([first, second])
+        self.assertFalse(errors)
+        job = staging.enqueue_download(61, None, plan=plan)
+        self.bot.tdl.download_media = AsyncMock(side_effect=download)
+        with self.assertRaisesRegex(ValueError, 'TDL 无法下载'):
+            await staging.download(job, plan)
+        self.assertEqual(staging.job(61, job).completed, 1)
+        staging.control(61, job, 'pause')
+        staging.control(61, job, 'resume')
+        staging._read_source = AsyncMock(return_value=(None, None, [photo(7, media_id=11)]))
+        with self.assertRaisesRegex(ValueError, '附件已变化'):
+            await staging.download(job, staging.job(61, job).plan)
+        staging._read_source.assert_awaited_once_with(SOURCE + 1, [7])
+        self.assertEqual(self.bot.tdl.download_media.await_count, 2)
+        self.assertEqual(staging.job(61, job).completed, 1)
+        self.assertEqual(staging.files()[2], 0)
+
+    async def test_restarting_after_an_interrupted_checkpoint_does_not_publish_old_files(self):
+        from file_staging import FileStaging
+
+        root = self.bot.console_data
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        item = dict(mid=7, group=None, name='old.pdf', mime='application/pdf', expected=8)
+        plan = dict(link=link, channel=SOURCE, title='资料', items=[item])
+        job = staging.enqueue_download(61, link, plan=plan)
+
+        async def download(url, path, *, on_progress):
+            Path(path).write_bytes(b'12345678')
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=download)
+        # Simulate shutdown after the file rename but before download_parts is committed.
+        with closing(staging.connect()) as db, db:
+            staging.finish(db, job, 'working', '')
+            working = staging._work_directory(db, job)
+        working.mkdir()
+        await staging._download_item(job, plan, item, working, 0, 7)
+        staging._recover_jobs()
+        staging._read_source = AsyncMock(return_value=(None, None, [photo(7)]))
+        with self.assertRaisesRegex(ValueError, '附件已变化'):
+            await staging.download(job, staging.job(61, job).plan)
+        staging.control(61, job, 'pause')
+        staging.control(61, job, 'restart')
+        await staging.download(job, staging.job(61, job).plan)
+        record, = staging.files()[0]
+        self.assertEqual(record['mime'], 'image/jpeg')
+        staging.clean([record['id']])
+        self.assertFalse((root / f'relay-job-{job}').exists())
+
+    async def test_download_rate_limit_stays_visible_after_pause_and_resume(self):
+        from time import time
+        from file_staging import FileStaging
+        from queue_view import download_row
+
+        root = self.bot.console_data
+        staging = FileStaging(self.bot, root, root)
+        job = staging.enqueue_download(61, f'https://t.me/c/{SOURCE}/7')
+        deadline = time() + 900
+        with closing(staging.connect()) as db, db:
+            db.execute("UPDATE jobs SET ready=?, result='Telegram 限流' WHERE id=?", (deadline, job))
+        staging.control(61, job, 'pause')
+        paused = download_row(staging.job(61, job), False)
+        self.assertEqual(paused['status'], '已暂停')
+        self.assertIn('剩余', paused['progress'])
+        staging.control(61, job, 'resume')
+        record = staging.job(61, job)
+        self.assertEqual((record.ready, record.result), (deadline, 'Telegram 限流'))
+        self.assertEqual(staging._claim_download(), (None, deadline))
+        waiting = download_row(record, False, detail=True)
+        self.assertEqual((waiting['status'], waiting['wait_reason']), ('限流等待', 'Telegram 限流'))
+        self.assertGreater(waiting['retry_in'], 0)
+        global_pause = download_row(record, True)
+        self.assertIn('全局暂停', global_pause['status'])
+        self.assertIn('剩余', global_pause['progress'])
 
     async def test_bot_and_webui_start_while_download_database_is_readonly(self):
         from console_http import Console

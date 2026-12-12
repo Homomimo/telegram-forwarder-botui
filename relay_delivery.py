@@ -1,5 +1,6 @@
 """Album-aware publication used by both front ends in the integrated deployment."""
 
+import asyncio
 import logging
 import json
 from pathlib import Path
@@ -138,6 +139,61 @@ def prepare_automatic_clone(bot, task, actor, reserved, *, edit_target=None):
         "reserved": list(reserved.items()), "edit_target": edit_target,
     }
     return [*command, "--disable-progress-ps"]
+
+
+async def verify_automatic_copy(bot, task, members, target_mid):
+    """Read both posts with the original TDL account. This command cannot publish."""
+    attempt = task.auto_tdl_attempt
+    if not isinstance(attempt, dict):
+        raise ValueError('缺少 TDL 原发布账号记录。')
+    actor = attempt.get('actor')
+    source, target = task.source_chat_id, task.target_chat_id
+    group = task.grouped_id or 0
+    try:
+        reserved = dict(attempt['reserved'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError('TDL 投递成员记录不完整。') from exc
+    if (task.mode != 'monitor_copy' or attempt.get('edit_target') is not None
+            or any(type(n) is not int or n <= 0 for n in (actor, source, target)) or source == target
+            or not 1 <= len(members) <= 10 or list(reserved) != members or len(attempt['reserved']) != len(members)
+            or any(type(mid) is not int or not 0 < mid < 2**31 for mid in [*reserved, target_mid])
+            or any(type(nonce) is not int or not 0 < nonce < 2**63 for nonce in reserved.values())
+            or type(group) is not int or bool(group) != (len(members) > 1)):
+        raise ValueError('TDL 原发布账号、频道或投递成员记录不匹配。')
+
+    command = [
+        bot.tdl.tdl_path, '--reconnect-timeout', '0', 'relay-identity', 'verify',
+        '--actor', str(actor), '--from', str(source), '--to', str(target),
+        '--members', ','.join(map(str, members)), '--group', str(group), '--target', str(target_mid),
+    ]
+    try:
+        async with asyncio.timeout(30):
+            async with bot.tdl_queue.slot('核对 TDL 原发布账号和目标帖'):
+                code, output, _ = await bot.tdl._run_command(command)
+    except Exception as exc:
+        raise ValueError('TDL 核对未完成，请检查原发布账号和连接后重试。') from exc
+    if code:
+        raise ValueError('无法核对 TDL 原发布账号、内容或完整相册。请检查登录账号和目标帖链接。')
+    try:
+        rows = [json.loads(line) for line in output.splitlines()]
+        previous = 0
+        for mid, row in zip(members, rows, strict=True):
+            if (not isinstance(row, dict)
+                    or any(type(row.get(k)) is not int for k in ('actor', 'from', 'to', 'group', 'source', 'target', 'date'))
+                    or (row['actor'], row['from'], row['to'], row['group'], row['source']) != (actor, source, target, group, mid)
+                    or not previous < row['target'] < 2**31 or row['date'] <= 0):
+                raise ValueError
+            for key in (row['source_key'], row['target_key']):
+                if key == 'text' and not group:
+                    continue
+                if not re.fullmatch(r'(photo|document):-?[1-9][0-9]*:(True|False)', key):
+                    raise ValueError
+            previous = row['target']
+        if not any(row['target'] == target_mid for row in rows):
+            raise ValueError
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ValueError('TDL 核对结果不完整或与原任务不匹配。') from exc
+    return rows
 
 
 class TDLRateLimited(Exception):

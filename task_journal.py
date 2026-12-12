@@ -15,7 +15,7 @@ FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'g
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
           'source_date', 'pause_reason', 'retry_safe', 'edit_ready_at', 'rejected_route', 'retry_ready_at',
           'sync_wait_forwarding', 'boundary_review',
-          'last_edit_at', 'manual_review_album', 'auto_tdl_attempt', 'retry_reason')
+          'last_edit_at', 'manual_review_album', 'auto_tdl_attempt', 'retry_reason', 'retry_edit_binding')
 
 
 class SyncWriteDeferred(Exception):
@@ -325,6 +325,11 @@ class TaskJournal:
     def _save(self, db, task, state):
         payload = json.dumps({key: getattr(task, key) for key in FIELDS}, separators=(',', ':'))
         if task.job_id is None:
+            if task.mode == 'monitor_edit' and state == 'pending':
+                # A new edit reads the latest source and supersedes only proven, unsent failures.
+                db.execute("DELETE FROM jobs WHERE state='review' AND json_extract(payload,'$.mode')='monitor_edit' "
+                           f"AND json_extract(payload,'$.retry_safe')=1 AND ({HELD_EDIT_KEY})=(?,?,?)",
+                           task.edit_key)
             return db.execute('INSERT INTO jobs(state,payload) VALUES(?,?)', (state, payload)).lastrowid
         elif not db.execute('UPDATE jobs SET state=?,payload=? WHERE id=?', (state, payload, task.job_id)).rowcount:
             raise RuntimeError('任务的持久化记录不存在')
@@ -390,6 +395,14 @@ class TaskJournal:
 
     def discard_held_edit(self, job_id):
         return bool(self.discard_held_edits([job_id]))
+
+    def discard_skipped_copy(self, task, unmapped):
+        with self.open() as db:
+            db.execute("DELETE FROM jobs WHERE id=? AND state='review'", (task.job_id,))
+            return db.executemany(
+                f"DELETE FROM jobs WHERE state='early' AND ({HELD_EDIT_KEY})=(?,?,?)",
+                ((task.source_chat_id, mid, task.target_chat_id) for mid in unmapped),
+            ).rowcount
 
     def discard_held_edits(self, job_ids):
         with self.open() as db:

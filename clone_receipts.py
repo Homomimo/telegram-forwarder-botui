@@ -1,10 +1,59 @@
 """Strict receipts from the bundled TDL extension. Never infer target IDs from history."""
 import json
+import logging
+import os
+import re
 import secrets
+import sqlite3
 import tempfile
+import time
+from contextlib import closing
 from pathlib import Path
 
 import accounts
+
+
+def sweep_receipts(data, journal_path, *, limit=0):
+    """Count eligible attempts, or remove at most limit. Protect every attempt of a live job."""
+    root = Path(data) / 'receipts'
+    if root.is_symlink() or not root.is_dir():
+        return 0, 0
+    cutoff = time.time() - 86400
+    # IDs are AUTOINCREMENT. New admissions cannot own an attempt below this snapshot.
+    uri = Path(journal_path).resolve().as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute('BEGIN')
+        last_id = db.execute("SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name='jobs'").fetchone()[0]
+        live = {row[0] for row in db.execute('SELECT id FROM jobs')}
+    eligible = removed = 0
+    with os.scandir(root) as entries:
+        for entry in entries:
+            match = re.fullmatch(r'([1-9][0-9]{0,18})-[a-z0-9_]{8}', entry.name)
+            if not match:
+                continue
+            job = int(match[1])
+            if job > last_id or job in live:
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False) or entry.stat(follow_symlinks=False).st_mtime > cutoff:
+                    continue
+                attempt = Path(entry.path)
+                files = list(attempt.iterdir())
+                if any(file.name not in ('intent', 'intent.rejected', 'result.jsonl')
+                       or file.is_symlink() or not file.is_file() or file.stat().st_mtime > cutoff
+                       for file in files):
+                    continue
+                eligible += 1
+                if removed < limit:
+                    for file in files:
+                        file.unlink()
+                    attempt.rmdir()
+                    removed += 1
+                    if removed == limit:
+                        break
+            except OSError:
+                logging.getLogger(__name__).warning('跳过无法检查或清理的回执目录 %s', entry.name, exc_info=True)
+    return eligible, removed
 
 
 class Uncertain(Exception):
