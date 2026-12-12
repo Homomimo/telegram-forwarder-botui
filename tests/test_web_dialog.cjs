@@ -73,34 +73,34 @@ test("queue cleanup previews selected counts before sending confirmation", async
     const body = JSON.parse(options.body);
     calls.push(body);
     return { ok: true, json: async () => body.confirmed ? { total: 5 } : {
-      counts: { placeholder: 2, held: 3 }, total: 5, snapshot: "preview-snapshot",
+      counts: { review: 2, held: 3 }, total: 5, snapshot: "preview-snapshot",
     } };
   });
   let selected = [];
   context.FormData = class { *[Symbol.iterator]() { yield* selected; } };
   vm.runInContext('notify = () => {}; handlers.queueCleanup();', context);
   assert.equal(select("#mt").textContent, "清理任务队列");
-  assert.match(select("#fields").innerHTML, /普通待核对.*占位帖待核对.*待映射编辑/);
+  assert.match(select("#fields").innerHTML, /普通待核对.*待映射编辑/);
   await select("#form").onsubmit({ preventDefault() {} });
   assert.equal(calls.length, 0);
   assert.match(select("#error").textContent, /请选择至少一种/);
-  selected = [["placeholder", "1"], ["held", "1"]];
+  selected = [["review", "1"], ["held", "1"]];
   await select("#form").onsubmit({ preventDefault() {} });
-  assert.deepEqual(calls, [{ categories: ["placeholder", "held"] }]);
+  assert.deepEqual(calls, [{ categories: ["review", "held"] }]);
   const copy = select("#fields").innerHTML;
   assert.match(copy, /共清理 5 项/);
-  assert.match(copy, /占位帖待核对<\/span><span>2 项/);
+  assert.match(copy, /普通待核对<\/span><span>2 项/);
   assert.match(copy, /待映射编辑<\/span><span>3 项/);
   assert.match(copy, /放弃这次等待同步/);
   assert.equal(select("#submit").textContent, "确认清理");
   await select("#form").onsubmit({ preventDefault() {} });
-  assert.deepEqual(calls[1], { categories: ["placeholder", "held"], snapshot: "preview-snapshot", confirmed: true });
+  assert.deepEqual(calls[1], { categories: ["review", "held"], snapshot: "preview-snapshot", confirmed: true });
 });
 
 test("held reviews point to the Bot and the queue has one cleanup entry", async () => {
   const item = {
     id: 24, type: "forward", label: "自动复制", status: "待核对", bucket: "review",
-    can_resolve: false, resolution_hint: "请到 Telegram Bot 的任务详情补齐占位帖，或绑定已有目标帖。",
+    can_resolve: false, resolution_hint: "请到 Telegram Bot 的任务详情绑定已有目标帖。",
   };
   const { select, context } = loadWorkbench((url) => url.startsWith("/api/queue-task?")
     ? Promise.resolve({ ok: true, json: async () => item })
@@ -115,7 +115,7 @@ test("held reviews point to the Bot and the queue has one cleanup entry", async 
   assert.match(select("#page").innerHTML, /data-act="queueCleanup"[^>]*>清理任务队列<\/button>/);
   await vm.runInContext('page = "jobs"; queueDetail("forward:24");', context);
   assert.doesNotMatch(select("#fields").innerHTML, /data-act="resolve"/);
-  assert.match(select("#fields").innerHTML, /Telegram Bot.*补齐占位帖/);
+  assert.match(select("#fields").innerHTML, /Telegram Bot.*绑定已有目标帖/);
   item.can_resolve = true;
   item.resolution_hint = "";
   assert.doesNotMatch(list(), /data-act="resolve"/);
@@ -137,36 +137,19 @@ test("mapping retention explains the starting date and validates the number", ()
   assert.deepEqual(messages, ["请输入 0 到 36500 之间的整数。", ""]);
 });
 
-test("a pending mapping links to the placeholder and opens the review task", async () => {
-  const requests = [];
-  const { select, context } = loadWorkbench(async (url) => {
-    if (!url.startsWith("/api/queue-task?")) return new Promise(() => {});
-    requests.push(url);
-    return { ok: true, json: async () => ({
-      id: 24, type: "forward", label: "自动复制", status: "待核对", bucket: "review",
-      resolution_hint: "在 Telegram Bot 补齐占位帖。",
-    }) };
+test("skipping an automatic post requires a second click and sends its job ID", async () => {
+  const calls = [];
+  const { select, context } = loadWorkbench(async (url, options) => {
+    if (url !== "/api/resolve-copy") return new Promise(() => {});
+    calls.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ notice: "ok" }) };
   });
-  context.URLSearchParams = URLSearchParams;
-  vm.runInContext(`
-    page = "mappings";
-    s = {};
-    mappings = {
-      page: 1, pages: 1, total: 1, confirmed_total: 0, retention_days: 7,
-      rows: [{ source_message: 42, source_label: "来源", source_url: "https://t.me/c/1234567890/42",
-               target_message: 581, target_label: "目标", target_url: "https://t.me/c/1098765432/581",
-               placeholder_job: 24 }],
-    };
-    draw();
-  `, context);
-  assert.match(select("#page").innerHTML, /https:\/\/t\.me\/c\/1098765432\/581/);
-  assert.match(select("#page").innerHTML, /data-act="queueDetail" data-id="forward:24"[^>]*>占位帖待补齐/);
-  assert.doesNotMatch(select("#page").innerHTML, /data-act="clearMappings"/);
-  await vm.runInContext('handlers.queueDetail("forward:24");', context);
-  assert.deepEqual(requests, ["/api/queue-task?type=forward&id=24"]);
-  assert.match(select("#fields").innerHTML, /在 Telegram Bot 补齐占位帖/);
+  vm.runInContext('notify = () => {}; refresh = async () => {}; handlers.resolveCopy("skip:24");', context);
+  assert.equal(select("#submit").textContent, "确认跳过");
+  assert.equal(calls.length, 0);
+  await select("#form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls, [{ id: "24", action: "skip", confirmed: true }]);
 });
-
 test("automatic sync settings list each target interval and the global wait", () => {
   const { select, context } = loadWorkbench();
   vm.runInContext(`

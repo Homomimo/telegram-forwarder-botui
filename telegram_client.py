@@ -227,6 +227,7 @@ class _ChannelUpdates:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     recovery: asyncio.Task | None = None
     caught_up: bool = False
+    checked_at: int = 0
 
 
 @dataclass
@@ -289,6 +290,22 @@ class RelayClient:
     def album_caught_up(self, channel):
         state = self._channel_updates.get((self.channel_listener, channel))
         return self.is_connected() and state is not None and state.caught_up
+
+    def order_ready(self, channel, published):
+        """Require continuous PTS and, for merged feeds, a scan past the post's publication second."""
+        state = self._channel_updates.get((self.channel_listener, channel))
+        if state is None:
+            self.resume_channel_updates()
+            return False
+        if state.lock.locked() or not self._watches_channel(channel):
+            return False
+        if state.caught_up and not state.ahead and state.through <= (state.pts or 0):
+            if not published or state.checked_at > published:
+                return True
+            if int(datetime.now(timezone.utc).timestamp()) <= published:
+                return False
+        self._start_channel_recovery(self.channel_listener, channel, state)
+        return False
 
     def resume_channel_updates(self, *, since=None):
         if self._closing or self._update_journal is None or self.account_id is None:
@@ -615,6 +632,7 @@ class RelayClient:
         delay = 1
         while self._watches_channel(channel):
             cursor = state.pts
+            checked_at = int(datetime.now(timezone.utc).timestamp())
             try:
                 if not state.cursor_loaded:
                     async with state.lock:
@@ -716,6 +734,7 @@ class RelayClient:
                         state.initial_pts = None
                     if caught_up:
                         state.caught_up = True
+                        state.checked_at = checked_at
                         logger.info('已补拉频道差异：监听=%s 来源=%s pts=%s→%s 新帖组=%s 编辑=%s',
                                     self._listener_role, channel, cursor, state.pts, group_count, len(candidates))
                         state.recovery = None

@@ -21,7 +21,6 @@ from file_staging import MAX_DOWNLOAD_LINKS, MAX_DOWNLOAD_RANGE, PAGE_SIZE as FI
 from forward_records import PAGE_SIZE, history_list, history_detail
 from forward_records import post_url
 from queue_view import QUEUE_CLEANUP_LABELS, QUEUE_FILTERS, QUEUE_ICONS, download_row, forward_task, queue_excerpt, unified_queue
-from task_journal import SyncWriteDeferred
 import update_bridge
 from versions import STABLE_TAG, VERSION, fetch_image_digest, fetch_latest_image_version
 from web_sessions import LINK_TTL, SESSIONS
@@ -191,7 +190,7 @@ class AdminPanel:
         return self.home + hint + guide_hint, [first_row, *HOME[1:]]
 
     async def open(self, uid, send, *, guide=False, history=None, mappings=None, queue=False, review=None,
-                   placeholders=False, sync_pacing=False, fresh_home=False):
+                   sync_pacing=False, fresh_home=False):
         if not self.allowed(uid):
             return
         async with self._lock(uid):
@@ -201,9 +200,6 @@ class AdminPanel:
             if review is not None:
                 session.queue_return = 'queue:review:1'
                 await self._forward_job(session, review)
-                return
-            if placeholders:
-                await self._placeholder_settings(session)
                 return
             if sync_pacing:
                 session.mid = self.journal.reusable_panel(self.bot_id, uid)
@@ -252,12 +248,11 @@ class AdminPanel:
         page, pages = result['page'], result['pages']
         days = result['retention_days']
         retention = f'保留 {days} 天' if days else '永久保留'
-        lines = ['自动复制的源帖映射', '占位帖发出后显示为待补齐。可打开任务，确认后手动补齐。',
+        lines = ['自动复制的源帖映射',
                  f'当前{retention}', f"第 {page}/{pages} 页 · 共 {result['total']} 条"]
         for row in result['rows']:
             links = []
-            target_label = '占位帖' if row['placeholder_job'] else '目标帖'
-            for side, label in (('source', '源帖'), ('target', target_label)):
+            for side, label in (('source', '源帖'), ('target', '目标帖')):
                 message = row[f'{side}_message']
                 channel = escape(row[f'{side}_label'])
                 url = row[f'{side}_url']
@@ -272,8 +267,6 @@ class AdminPanel:
         if page < pages:
             navigation.append(('下一页', f'mappings:{page + 1}'))
         buttons = [navigation] if navigation else []
-        pending_jobs = dict.fromkeys(row['placeholder_job'] for row in result['rows'] if row['placeholder_job'])
-        buttons.extend([(f'待补齐任务 #{job}', f'mapping-marker:{page}:{job}')] for job in pending_jobs)
         if result['confirmed_total']:
             buttons.append([('🗑 清理全部映射…', 'ask:mapclear')])
         buttons.append([('设置映射保留天数…', f'mapretention:{page}')])
@@ -512,13 +505,6 @@ class AdminPanel:
             await self._system_view(s)
         elif action.startswith('update:'):
             await self._confirm_update(s, action.partition(':')[2])
-        elif action == 'placeholder-settings':
-            await self._placeholder_settings(s)
-        elif action.startswith('placeholder-toggle:'):
-            target = int(action.partition(':')[2])
-            enabled = not self.bot.review_placeholders.enabled(target)
-            await self._confirm(s, ('placeholder-config', str(target), str(int(enabled))),
-                                f'{"启用" if enabled else "关闭"} {self.bot.channel_label(target)} 的转发占位。')
         elif action == 'queue' or action.startswith('queue:'):
             _, selected, page = ('queue:all:1' if action == 'queue' else action).split(':')
             await self._queue_panel(s, selected, int(page))
@@ -543,10 +529,6 @@ class AdminPanel:
         elif action.startswith('mappings:'):
             text, rows = await self.mappings_view(int(action.partition(':')[2]))
             await self._screen(s, text, rows, parse_mode='html')
-        elif action.startswith('mapping-marker:'):
-            _, page, job = action.split(':')
-            s.queue_return = f'mappings:{page}'
-            await self._forward_job(s, int(job))
         elif action.startswith('mapretention:'):
             await self._mapping_retention_input(s, int(action.split(':')[1]))
         elif action == 'channels':
@@ -619,7 +601,7 @@ class AdminPanel:
 
     async def _sync_pacing_settings(self, s, page=0, *, notice='', send=None):
         s.in_channels = True
-        targets = self.bot.placeholder_targets()
+        targets = self.bot.sync_targets()
         page_size = 24
         pages = max(1, (len(targets) + page_size - 1) // page_size)
         page = min(page, pages - 1)
@@ -631,7 +613,8 @@ class AdminPanel:
         lines = ['自动同步设置']
         listener_rows = []
         if self.bot.listener_engine:
-            lines.extend(('', f'监听状态：{self.bot.automatic_listener_status()}', '发布与编辑：TDL Clone'))
+            lines.extend(('', f'监听状态：{self.bot.automatic_listener_status()}', '发布与编辑：TDL Clone',
+                          '同一目标频道按原帖顺序发布，队首异常时暂停后续新帖。'))
             if self.bot.listener_engine == 'kurigram':
                 listener_rows.append([('切换到 TDL 监听…', 'listener:tdl')])
             else:
@@ -658,7 +641,7 @@ class AdminPanel:
         ], send=send)
 
     async def _sync_pacing_targets(self, s, page, *, notice=''):
-        targets = self.bot.placeholder_targets()
+        targets = self.bot.sync_targets()
         page_size = 8
         page = min(page, max(0, (len(targets) - 1) // page_size))
         text = f'频道发送间隔\n\n{SYNC_SEND_HINT}'
@@ -679,7 +662,7 @@ class AdminPanel:
         await self._screen(s, text, [*rows, *([nav] if nav else []), SYNC_SETTINGS_BACK])
 
     async def _sync_pacing_input(self, s, target, page, *, notice=''):
-        if target and target not in self.bot.placeholder_targets():
+        if target and target not in self.bot.sync_targets():
             s.stage, s.expires = '', 0
             await self._sync_pacing_targets(s, page, notice='请选择已配置的目标频道。')
             return
@@ -736,20 +719,7 @@ class AdminPanel:
                     rows.append([(f'⬆️ 更新到 {latest}', f'update:{latest}')])
         elif self._update_available(latest):
             text += '\n\n宿主机更新服务未配置。'
-        await self._screen(s, text, [*rows, [('转发占位设置', 'placeholder-settings')],
-                                    [('🔄 重启机器人…', 'ask:restart')], BACK])
-
-    async def _placeholder_settings(self, s):
-        service = self.bot.review_placeholders
-        rows = []
-        for target in self.bot.placeholder_targets():
-            state = '已启用' if service.enabled(target) else '未启用'
-            rows.append([(f'{self.bot.channel_label(target, name_limit=28)} · {state}', f'placeholder-toggle:{target}')])
-        text = '转发占位设置\n\n为目标频道启用后，已确认未送达的自动转发可创建静默占位帖。'
-        if not rows:
-            text += '\n暂无已配置的目标频道。'
-        await self._screen(s, text, [*rows, [('⬅️ 返回系统管理', 'system')], BACK])
-
+        await self._screen(s, text, [*rows, [('🔄 重启机器人…', 'ask:restart')], BACK])
     @staticmethod
     def _update_available(version):
         return (len(version) <= 128 and STABLE_TAG.fullmatch(version) and STABLE_TAG.fullmatch(VERSION)
@@ -1242,8 +1212,6 @@ class AdminPanel:
             if not total:
                 await self._screen(s, detail + '\n\n当前所选范围没有可清理的记录。', [[('返回选择', back)]])
                 return
-            if 'placeholder' in categories:
-                detail += '\n\n清理占位帖待核对会结束对应任务的补齐。'
             if 'held' in categories:
                 detail += '\n\n清理待映射编辑会放弃这次等待同步。'
             await self._confirm(s, ('queue-cleanup', selected, page, snapshot, *categories),
@@ -1280,8 +1248,6 @@ class AdminPanel:
             ))
         elif task['bucket'] == 'review':
             review = self.journal.review(job)
-            marker = (self.bot.review_placeholders.get(job)
-                      if review and review['mode'] == 'monitor_copy' else None)
             if task['count'] is not None:
                 lines.append(f'已确认送达 {task["confirmed"]}/{task["count"]} 条。')
             lines.append('请到目标频道核对投递结果。')
@@ -1289,28 +1255,17 @@ class AdminPanel:
                 controls.append(Button.url('打开目标频道', task['target_url']))
             if task['target_posts']:
                 controls.append(Button.url('打开已确认目标帖', task['target_posts'][0]))
-            if review and review.get('boundary_review'):
+            if task['resolution_hint']:
                 lines.append(task['resolution_hint'])
-            elif review and review['mode'] == 'monitor_copy':
-                if marker and marker['mid']:
-                    lines.append(f'占位帖：消息 #{marker["mid"]}')
-                    controls.append(Button.url('打开占位帖', post_url(marker['target'], marker['mid'])))
-                if marker and marker['phase'] in ('ready', 'editing', 'link_pending'):
-                    label = {'ready': '补齐占位帖…', 'editing': '核对原地编辑…',
-                             'link_pending': '更新占位帖链接…'}[marker['phase']]
-                    controls.append((label, f'repair:apply:{job}'))
-                    if marker['phase'] == 'ready':
-                        controls.append(('绑定已有目标帖…', f'repair:bind:{job}'))
-                    elif marker['phase'] == 'link_pending':
-                        lines.append('正式映射已保存，只需更新占位帖链接。')
-                elif marker and marker['phase'] == 'creating':
-                    lines.append('占位帖发送结果待核对。请在目标频道核实是否已发出。')
-                    controls.append(('绑定已有占位帖…', f'repair:bind:{job}'))
-                elif not marker or marker['phase'] in ('new', 'publishing', 'binding'):
+            if task['progress']:
+                lines.append(task['progress'])
+            if review and review['mode'] == 'monitor_copy':
+                if task.get('can_retry'):
+                    controls.append(('重试原帖…', f'repair:retry:{job}'))
+                if not review.get('boundary_review'):
                     controls.append(('绑定已有目标帖…', f'repair:bind:{job}'))
-                    if (not marker or marker['phase'] == 'new') and not task['confirmed'] and (
-                            self.bot.review_placeholders.enabled(review['target_chat_id'])):
-                        controls.append(('确认缺失…' if not marker else '重试创建占位帖…', f'repair:missing:{job}'))
+                if task.get('can_skip'):
+                    controls.append(('跳过此帖…', f'repair:skip:{job}'))
         elif task['progress']:
             lines.append(task['progress'])
         if task['status'] == '等待相册补齐':
@@ -1324,31 +1279,22 @@ class AdminPanel:
         except ValueError as exc:
             await self._result(s, f'❌ {exc}')
             return
-        if task.boundary_review:
+        if task.boundary_review and verb != 'skip':
             await self._result(s, '请先核实原帖的发布时间，再按任务详情中的命令确认。')
             return
         if verb == 'bind':
             s.review_job = job
             await self._prompt(s, 'review-bind')
             return
-        marker = self.bot.review_placeholders.get(job)
         label = self.bot.channel_label(task.target_chat_id)
-        if verb == 'missing':
-            detail = (f'请先核对「{label}」，确认任务 #{job} 的全部原内容均未送达。'
-                      '\n确认后会发送一条静默占位帖。')
-            ok = '确认创建占位帖'
-        elif marker and marker['phase'] == 'ready' and marker['album']:
-            detail = (f'相册共 {len(marker["members"])} 项。确认后将整组发布到「{label}」，'
-                      f'并在占位帖 #{marker["mid"]} 写回相册链接。')
-            ok = '确认发布整组'
-        elif marker and marker['phase'] == 'ready':
-            detail = f'将原地补齐「{label}」的消息 #{marker["mid"]}。完成后保留原消息 ID。'
-            ok = '确认补齐'
-        elif marker and marker['phase'] in ('editing', 'link_pending'):
-            detail = f'将核对「{label}」中占位帖 #{marker["mid"]} 的状态并保存结果。'
-            ok = '确认核对'
+        if verb == 'skip':
+            detail = f'将永久跳过任务 #{job} 的原帖或整组相册，允许「{label}」后续帖子继续发布。不会删除频道消息。'
+            ok = '确认跳过'
+        elif verb == 'retry':
+            detail = f'请核实目标频道「{label}」未收到原帖。任务 #{job} 将按原顺序重试。'
+            ok = '确认重试'
         else:
-            await self._result(s, '占位状态已变化，请从任务队列重新打开。')
+            await self._result(s, '此操作已失效，请重新打开任务。')
             return
         await self._confirm(s, ('review-repair', verb, str(job)), detail,
                             ok_label=ok, cancel_action=s.queue_return)
@@ -1705,7 +1651,7 @@ class AdminPanel:
                 await result(f'❌ {exc}')
                 return
             await self._confirm(s, ('review-repair', 'bind', str(task.job_id), str(ref.post)),
-                                f'将核对目标消息 #{ref.post} 和源内容，再保存映射或占位记录。',
+                                f'将核对目标消息 #{ref.post} 和源内容，再保存正式映射。',
                                 event=event, ok_label='确认绑定', cancel_action=s.queue_return)
             return
         if stage == 'file-download':
@@ -1839,38 +1785,18 @@ class AdminPanel:
                 notice = '监听设置保存失败，请检查数据卷。'
             await self._sync_pacing_settings(s, notice=notice)
             return
-        if cmd[0] == 'placeholder-config':
-            target, enabled = map(int, cmd[1:])
-            if target not in self.bot.placeholder_targets():
-                await result('目标频道配置已改变，请重新选择。')
-            else:
-                self.bot.review_placeholders.set_enabled(target, bool(enabled))
-                await self._placeholder_settings(s)
-            return
         if cmd[0] == 'review-repair':
             verb, job, *args = cmd[1:]
-            service = self.bot.review_placeholders
             try:
-                task = self.bot.review_copy_task(int(job))
-                if verb == 'missing':
-                    await service.confirm_missing(task)
-                    await self._forward_job(s, task.job_id)
-                    return
                 if verb == 'bind':
-                    notice = await service.bind(task, int(args[0]))
-                    if self.journal.review(task.job_id):
-                        await self._forward_job(s, task.job_id)
-                        return
+                    task = self.bot.review_copy_task(int(job))
+                    notice = await self.bot.delivery_review.bind(task, int(args[0]))
                 else:
-                    url = await service.repair(task)
-                    notice = f'转发任务 #{job} 已补齐，正式映射已保存。\n目标帖：{url}'
-            except SyncWriteDeferred as exc:
-                seconds = max(1, math.ceil(exc.ready_at - time.time()))
-                await result(f'⏳ 这条转发还需要等待 {seconds} 秒，请到时再试。')
+                    notice = self.bot.resolve_copy(int(job), verb, s.owner)
             except ValueError as exc:
                 await result(f'⚠️ {exc}')
             except (errors.RPCError, OSError, TimeoutError, sqlite3.Error):
-                logger.warning('占位任务 #%s 的操作未完成', job, exc_info=True)
+                logger.warning('转发任务 #%s 的操作未完成', job, exc_info=True)
                 await result('⚠️ 暂未确认操作结果，请回到待核对任务查看。')
             else:
                 await result(f'✅ {notice}')

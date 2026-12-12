@@ -409,7 +409,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
                                                 album_member=True)
         await self.click('🔗 源帖映射')
         self.assertTrue(self.page.raw_text.startswith('自动复制的源帖映射\n'))
-        self.assertIn('占位帖发出后显示为待补齐。', self.page.raw_text)
+        self.assertNotIn('占位帖', self.page.raw_text)
         self.assertIn('第 1/2 页 · 共 11 条', self.page.raw_text)
         self.assertIn('来源 &lt;频道&gt;', self.page.raw_text)
         self.assertIn(f'href="https://t.me/c/{TARGET}/111?single"', self.page.raw_text)
@@ -600,7 +600,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         guide = self.page.raw_text
         self.assertEqual(guide, app.HELP_MESSAGE_ADMIN)
         for cmd in ('/showto', '/forwardto', '/channelname', '/monitor', '/resync',
-                    '/export_range', '/queue', '/tdlstop', '/flog', '/mappings', '/placeholder', '/restart'):
+                    '/export_range', '/queue', '/tdlstop', '/flog', '/mappings', '/restart'):
             self.assertNotIn(cmd, home)
             self.assertIn(cmd, guide)
         await self.click('⬅️ 返回面板')
@@ -610,7 +610,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('⚙️ 系统管理')
         markup = reply_markup(self.page.buttons)
         self.assertFalse(any(isinstance(b.type, types.InlineButtonTypeUrl) for row in markup.rows for b in row.buttons))
-        self.assertEqual(set(self.session.choices.values()), {'ask:restart', 'placeholder-settings', 'home'})
+        self.assertEqual(set(self.session.choices.values()), {'ask:restart', 'home'})
         await self.click('⬅️ 返回面板')
         self.assertEqual(self.page.buttons[0][0].text, label)
         self.assertEqual(self.page.buttons[0][1].text, '📖 使用向导')
@@ -1739,7 +1739,7 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_command_receipts_reopen_home_and_group_replies_stay_plain(self):
         current = self.page
         for command in ('/showto', '/forwardto', '/monitor', '/channelname',
-                        '/placeholder 99 on', '/resync', '/queue done', '/mappings x',
+                        '/resync', '/queue done', '/mappings x',
                         '/flog x', '/export_range', '/tdlstop extra'):
             with self.subTest(command=command):
                 event = await self.text(command)
@@ -2073,78 +2073,29 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(q.journal.reviews()[0], 0)
         self.assertEqual(staging.job(UID, download_id).state, 'paused')
 
-    async def test_resync_opens_review_and_confirms_in_place_repair(self):
-        link = f'https://t.me/c/{SOURCE}/42'
-        self.bot.forward_log.get_recent.return_value = []
-        self.client.get_me = AsyncMock(return_value=NS(id=31337))
-        await self.text(f'/placeholder {TARGET} on')
-        self.assertTrue(self.bot.review_placeholders.enabled(TARGET))
+    async def test_resync_opens_paused_copy_and_requires_explicit_skip(self):
         q = self.bot.task_queue
+        q.journal.ordered = True
+        link = f'https://t.me/c/{SOURCE}/42'
         await q.add_task(None, link, None, UID, target_chat_id=TARGET, mode='monitor_copy',
                          source_chat_id=SOURCE, message_ids=[42])
         task = q.queue.get_nowait()
         q.queue.task_done()
         q.journal.save(task, 'review')
-        marker = NS(id=581, raw_text='', media=None, entities=[], grouped_id=None, out=True)
-        source = NS(id=42, raw_text='源帖正文', media=None, entities=[], grouped_id=None)
-
-        def read(peer, *, ids):
-            return [source] if peer.channel_id == SOURCE else marker
-
-        def send_marker(request):
-            marker.raw_text = request.message
-            return NS(updates=[types.UpdateMessageID(id=marker.id, random_id=request.random_id)])
-
-        def edit(chat, mid, body, **kwargs):
-            if isinstance(chat, types.InputPeerChannel):
-                self.assertEqual((chat.channel_id, mid), (TARGET, marker.id))
-                marker.raw_text = body
-                return marker
-            return self.edit(chat, mid, body, **kwargs)
-
-        self.client.get_messages.side_effect = read
-        self.client.forward.side_effect = send_marker
-        self.client.edit_message.side_effect = edit
-        await self.text('/queue')
-        await self.click('待核对')
-        await self.click(f'转发 #{task.job_id} 详情')
-        await self.click('确认缺失…')
-        await self.click('⬅️ 取消并返回')
-        self.client.forward.assert_not_awaited()
-        await self.text(f'/resync {link}')
-        await self.click('确认缺失…')
-        await self.click('确认创建占位帖')
-        self.assertIn('待核对转发任务', marker.raw_text)
-        mappings = self.bot.monitor_message_map()
-        self.assertIsNone(mappings.get(SOURCE, 42, TARGET))
-        self.assertEqual(mappings.copy_state(SOURCE, 42, TARGET), app.TaskStatus.UNCONFIRMED)
-        await self.text('/mappings')
-        self.assertIn(f'href="{link}">源帖 #42', self.page.raw_text)
-        self.assertIn(f'href="https://t.me/c/{TARGET}/{marker.id}">占位帖 #{marker.id}', self.page.raw_text)
-        self.assertNotIn('ask:mapclear', self.session.choices.values())
-        await self.click(f'待补齐任务 #{task.job_id}')
-        self.assertIn(f'占位帖：消息 #{marker.id}', self.page.raw_text)
-        await self.click('⬅️ 返回源帖映射')
-        self.assertIn('自动复制的源帖映射', self.page.raw_text)
-        await self.text(f'/resync {link}')
-        await self.click('补齐占位帖…')
-        await self.click('确认补齐')
-        self.assertIn('正式映射已保存', self.page.raw_text)
-        self.assertEqual(marker.raw_text, source.raw_text)
-        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 42, TARGET), marker.id)
+        await self.text('/resync ' + link)
+        await self.click('跳过此帖…')
+        self.assertIsNotNone(q.journal.review(task.job_id))
+        await self.click('确认跳过')
         self.assertIsNone(q.journal.review(task.job_id))
-        await self.text('/mappings')
-        self.assertIn(f'目标帖 #{marker.id}', self.page.raw_text)
-        self.assertNotIn(f'占位帖 #{marker.id}', self.page.raw_text)
-
+        self.assertTrue(self.bot.monitor_message_map().dismissed_copy(SOURCE, TARGET, [42]))
     async def test_bot_cleanup_can_toggle_categories_and_remove_the_selected_records(self):
         q = self.bot.task_queue
         await q.add_task(None, f'https://t.me/c/{SOURCE}/42', None, UID, target_chat_id=TARGET,
                          mode='monitor_copy', source_chat_id=SOURCE, message_ids=[42])
         task = q.queue.get_nowait()
         q.queue.task_done()
-        service = self.bot.review_placeholders
-        service.change(service.claim(task), 'ready', mid=581)
+        q.journal.ordered = True
+        q.journal.save(task, 'review')
         await q.add_task(None, f'https://t.me/c/{SOURCE}/43', None, UID, target_chat_id=TARGET)
         other = q.queue.get_nowait()
         q.queue.task_done()
@@ -2155,24 +2106,19 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.text('/queue')
         await self.click('清理任务队列')
         await self.click('☐ 普通待核对')
-        await self.click('☐ 占位帖待核对')
         await self.click('☐ 待映射编辑')
-        await self.click('☑ 普通待核对')
         await self.click('预览清理数量')
         self.assertIn('共清理 2 项', self.page.raw_text)
-        self.assertIn('占位帖待核对 1 项', self.page.raw_text)
         self.assertIn('待映射编辑 1 项', self.page.raw_text)
-        self.assertNotIn('普通待核对 1 项', self.page.raw_text)
+        self.assertIn('普通待核对 1 项', self.page.raw_text)
         await self.click('⬅️ 取消并返回')
         self.assertIsNotNone(q.journal.review(task.job_id))
         self.assertEqual(len(q.held_edits()), 1)
         await self.click('预览清理数量')
         await self.click('确认清理')
-        self.assertIn('已清理 2 项', self.page.raw_text)
-        self.assertIsNone(q.journal.review(task.job_id))
-        self.assertIsNotNone(q.journal.review(other.job_id))
+        self.assertIsNotNone(q.journal.review(task.job_id))
+        self.assertIsNone(q.journal.review(other.job_id))
         self.assertEqual(list(q.held_edits()), [])
-        self.assertEqual(service.get(task.job_id)['phase'], 'dismissed')
         self.client.forward.assert_not_awaited()
 
     async def test_input_is_not_a_command_and_cancel_never_submits(self):

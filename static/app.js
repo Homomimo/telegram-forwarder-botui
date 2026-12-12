@@ -121,7 +121,7 @@ let stagedLayout = "grid";
 let queueFilter = "all", queuePage = 1, queueDetailRequest = 0;
 let stateRequest = 0;
 const queueFilters = { all: "全部", forward: "转发", download: "下载", review: "待核对", held: "待映射编辑" };
-const queueCleanupLabels = { review: "普通待核对", placeholder: "占位帖待核对", held: "待映射编辑" };
+const queueCleanupLabels = { review: "普通待核对", held: "待映射编辑" };
 try {
   if (localStorage.getItem("relay-staged-layout") === "list") stagedLayout = "list";
 } catch {}
@@ -202,7 +202,6 @@ function queueCleanup() {
       return;
     }
     let detail = `<p>共清理 ${esc(total)} 项。</p>${rows}`;
-    if (counts.placeholder) detail += "<p>清理占位帖待核对会结束对应任务的补齐。</p>";
     if (counts.held) detail += "<p>清理待映射编辑会放弃这次等待同步。</p>";
     detail += "<p>频道帖子和已确认的映射会保留。</p>";
     modal("确认清理任务队列", detail, "确认清理", async () => {
@@ -249,6 +248,10 @@ async function queueDetail(key, inHistory = false) {
         content += "<p>请到目标频道核对投递结果。</p>";
         content += (item.target_posts || []).map((url) => pair("已确认目标帖", url, telegramTaskLink(url))).join("");
         if (item.resolution_hint) content += `<p>${esc(item.resolution_hint)}</p>`;
+        const controls = [];
+        if (item.can_retry) controls.push(btn("resolveCopy", "重试原帖…", "", "retry:" + id));
+        if (item.can_skip) controls.push(btn("resolveCopy", "跳过此帖…", "", "skip:" + id));
+        if (controls.length) content += `<div class="actions">${controls.join("")}</div>`;
       } else if (item.status === "等待相册补齐") {
         content += `<p>核对相册后可在 Bot 使用 /queue album ${esc(id)} &lt;实际项数&gt;。</p>`;
       }
@@ -334,15 +337,13 @@ function draw() {
         const source = post(row.source_label, row.source_message, row.source_url);
         const target = post(row.target_label, row.target_message, row.target_url);
         const confirmed = row.confirmed_at ? new Date(row.confirmed_at * 1000).toLocaleString() : "—";
-        const status = row.placeholder_job
-          ? btn("queueDetail", "占位帖待补齐", "", `forward:${row.placeholder_job}`)
-          : esc(confirmed);
+        const status = esc(confirmed);
         return `<tr><td>${source}</td><td>${target}</td><td>${status}</td></tr>`;
       });
       const { page: current, pages: totalPages, total } = mappings;
       const previous = current > 1 ? btn("mappingPage", "上一页", "", current - 1) : "";
       const next = current < totalPages ? btn("mappingPage", "下一页", "", current + 1) : "";
-      content += table(["源帖", "目标帖或占位帖", "状态或确认时间"], rows, "暂无源帖映射。");
+      content += table(["源帖", "目标帖", "确认时间"], rows, "暂无源帖映射。");
       content += `<div class="actions">${previous}<span>第 ${current}/${totalPages} 页 · 共 ${total} 条</span>${next}</div>`;
     } else if (!mappingError) {
       content = '<p class="hint" role="status">正在读取源帖映射…</p>';
@@ -374,7 +375,7 @@ function draw() {
     const nextListener = s.listener_engine === "kurigram" ? "TDL" : "Kurigram";
     body += card("自动同步",
       (s.listener_engine ? `<div class="pair channel"><span>监听状态</span><div class="actions"><span>${esc(s.listener_status)}</span>${btn("switchListener", `切换到 ${nextListener} 监听`)}</div></div>` +
-        pair("发布与编辑", "TDL Clone") : "") +
+        pair("发布与编辑", "TDL Clone") + '<p class="hint">同一目标频道按原帖顺序发布，队首异常时暂停后续新帖。</p>' : "") +
       `<h3>频道发送间隔</h3><p class="hint">${syncSendHint}</p>` +
       table(["目标频道", "发送间隔", "操作"], intervals, "还没有设置目标频道。配置默认目标或频道配对后，就可以在这里设置发送间隔。") +
       `<h3>编辑等待时间</h3><div class="pair channel"><span>所有频道</span><div class="actions"><span>${secondsLabel(config.edit_window)}</span>${btn("editWindow", "设置编辑等待时间")}</div></div>` +
@@ -401,7 +402,7 @@ function draw() {
   }
   const title = page === "mappings" ? "自动复制的源帖映射" : pages[page];
   const description = page === "mappings"
-    ? "占位帖发出后显示为待补齐。可在 Telegram Bot 中用原帖链接手动同步。"
+    ? "可在 Telegram Bot 中用原帖链接手动同步。"
     : page === "pairs" ? "自动复制按配对发送。手动和批量转发使用默认目标。"
     : page === "staged" ? "预览由 Bot 下载暂存的图片和视频。" : "";
   $("#page").innerHTML =
@@ -877,6 +878,17 @@ function editSyncPacing(target) {
   seconds.oninput = () => { $("#error").textContent = ""; };
 }
 const handlers = {
+  resolveCopy: (value) => {
+    const [action, id] = value.split(":");
+    const skip = action === "skip";
+    const label = skip ? "跳过" : "重试";
+    const message = skip ? "将永久跳过此帖或整组相册，后续帖子可以继续发布。频道消息会保留。"
+      : "请核实目标频道未收到此帖。确认后将按原顺序重试。";
+    modal(`${label}转发任务 #${id}`, `<p>${message}</p>`, "确认" + label, async () => {
+      const result = await act("resolve-copy", { id, action, confirmed: true });
+      notify(result.notice);
+    });
+  },
   queueFilter: (filter) => {
     if (!Object.hasOwn(queueFilters, filter)) return;
     queueFilter = filter;
