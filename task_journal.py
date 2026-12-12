@@ -494,13 +494,19 @@ class TaskJournal:
             missing.extend(skipped)
         return count
 
-    def reviews(self, before=None, limit=5, *, offset=0):
+    def reviews(self, before=None, limit=5, *, offset=0, route=None):
         db = self.open()
-        total = db.execute("SELECT count(*) FROM jobs WHERE state='review'").fetchone()[0]
-        where, args = (" AND id < ?", (before,)) if before is not None else ("", ())
+        where, args = " WHERE state='review'", ()
+        if route is not None:
+            where += (" AND json_extract(payload,'$.source_chat_id')=?"
+                      " AND json_extract(payload,'$.target_chat_id')=?")
+            args = route
+        total = db.execute("SELECT count(*) FROM jobs" + where, args).fetchone()[0]
+        if before is not None:
+            where += " AND id < ?"
+            args = (*args, before)
         recent = [dict(json.loads(payload), job_id=jid) for jid, payload in db.execute(
-            "SELECT id,payload FROM jobs WHERE state='review'"
-            + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            "SELECT id,payload FROM jobs" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
             (*args, limit, offset))]
         return total, recent
 
