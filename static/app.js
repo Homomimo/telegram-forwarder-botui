@@ -203,11 +203,20 @@ const pages = {
   settings: "工作台设置",
 };
 function go(k) {
+  const destination = Object.hasOwn(pages, k) ? k : "home";
+  if (destination !== page) {
+    // Browser history can change pages even while a modal request is in flight.
+    queueDetailRequest++;
+    if (liveDetail) {
+      liveDetail = null;
+      $("#dlg").close();
+    }
+  }
   const queueChanged = (k === "home" || k === "jobs") && page !== k;
   const enteringMappings = k === "mappings" && page !== k;
   const enteringStaged = k === "staged" && page !== k;
   if (enteringStaged) stagedView = "files";
-  page = Object.hasOwn(pages, k) ? k : "home";
+  page = destination;
   location.hash = page;
   setNavigation(false);
   draw();

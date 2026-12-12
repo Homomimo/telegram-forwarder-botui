@@ -738,6 +738,27 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(log.flush))
         self.assertEqual(len(ForwardLog(log.log_file).get_all()), 1)
 
+    async def test_verified_history_survives_snapshot_failure_without_replaying_a_send(self):
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        task = self.task([26])
+        command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, {26: 123})
+        queue = self.bot.task_queue
+        queue.journal.save(task, 'sending')
+        self.bot.monitor_message_map().reserve(SOURCE, TARGET, [26], nonces={26: 123})
+        self.reply(command)
+        with patch.object(log, '_save', return_value=False):
+            queue._restore()
+            self.assertFalse(await asyncio.to_thread(log.flush))
+        self.assertEqual(queue.journal.restore(), [])
+        original, = log.get_all()
+        for _ in range(2):
+            reopened = ForwardLog(log.log_file)
+            rows, total = reopened.dashboard_history(0)
+            self.assertEqual(total, 1)
+            self.assertEqual((rows[0]['id'], rows[0]['timestamp']), (original['id'], original['timestamp']))
+            self.assertEqual(dict(rows[0]['members']), {26: 726})
+        self.assertTrue(queue.queue.empty())
+
     async def test_bound_copy_reconciles_original_history_and_never_revives_cleared_rows(self):
         self.use_kurigram()
         log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')

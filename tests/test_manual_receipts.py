@@ -206,6 +206,24 @@ class ManualTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.q.queue.empty()); self.assertEqual(self.q.journal.restore(), [])
         self.assertEqual(self.client.forward.await_count, 3)
 
+    async def test_clear_after_failed_snapshot_does_not_restore_manual_history(self):
+        await self.enqueue_range()
+        history = self.bot.forward_log
+        with patch.object(history, '_save', return_value=False):
+            await self.process()
+            self.assertFalse(await asyncio.to_thread(history.flush))
+        self.assertTrue(await asyncio.to_thread(history.clear))
+        self.assertEqual(self.q.journal.restore()[0][1], 'sending')
+        self.bot.forward_log = ForwardLog(self.history)
+        self.q._loaded = False
+        self.q._restore()
+        self.assertEqual(self.bot.forward_log.get_all(), [])
+        self.assertEqual(self.q.journal.restore(), [])
+        self.assertEqual(self.client.forward.await_count, 3)
+        await self.enqueue_range()
+        await self.process()
+        self.assertEqual(len(ForwardLog(self.history).get_all()), 1)
+
     async def test_restart_between_json_flush_and_journal_cleanup_does_not_duplicate(self):
         await self.enqueue_range()
         with patch.object(self.q, '_finish_manual'):
