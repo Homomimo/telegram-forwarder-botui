@@ -12,16 +12,80 @@ const $ = (s) => document.querySelector(s),
           "'": "&#39;",
         })[c],
     );
-const paths = {
-  home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
-  jobs: "M4 6h16 M4 12h16 M4 18h11",
-  history: "M4 10a8 8 0 1 1 1 7 M4 4v6h6 M12 7v5l4 2",
-  staged: "M3 5h6l2 2h10v12H3z",
-  settings:
-    "M3 6h8m5 0h5 M3 12h2m5 0h11 M3 18h10m5 0h3 M12 3v6 M7 9v6 M15 15v6",
+const pageIcons = {
+  home: "LayoutDashboard",
+  jobs: "ListTodo",
+  history: "History",
+  mappings: "Waypoints",
+  pairs: "ArrowRightLeft",
+  staged: "FolderClosed",
+  settings: "Settings2",
 };
-function ico(k) {
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[k === "mappings" || k === "pairs" ? "jobs" : k]}"/></svg>`;
+function ico(name, size = 18) {
+  return `<canvas data-icon="${name}" style="width:${size}px;height:${size}px" aria-hidden="true"></canvas>`;
+}
+function paintIcons() {
+  if (!document.querySelectorAll) return;
+  for (const canvas of document.querySelectorAll("canvas[data-icon]")) {
+    canvas.width = canvas.height = 54;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(2.25, 2.25);
+    ctx.strokeStyle = getComputedStyle(canvas).color;
+    ctx.lineCap = ctx.lineJoin = "round";
+    ctx.lineWidth = 1.8;
+    for (const [tag, shape] of iconShapes[canvas.dataset.icon] || []) {
+      if (tag === "path") {
+        ctx.stroke(new Path2D(shape.d));
+        continue;
+      }
+      ctx.beginPath();
+      if (tag === "circle") ctx.arc(shape.cx, shape.cy, shape.r, 0, Math.PI * 2);
+      if (tag === "rect") ctx.roundRect(shape.x, shape.y, shape.width, shape.height, Number(shape.rx || 0));
+      if (tag === "line") {
+        ctx.moveTo(shape.x1, shape.y1);
+        ctx.lineTo(shape.x2, shape.y2);
+      }
+      if (tag === "polyline") {
+        const points = shape.points.split(/[ ,]+/);
+        for (let i = 0; i < points.length; i += 2) ctx.lineTo(points[i], points[i + 1]);
+      }
+      ctx.stroke();
+    }
+  }
+}
+// Sample the live counters in this session only. No invented history on first load.
+const samples = [];
+function plotTrends() {
+  if (!document.querySelectorAll || samples.length < 2) return;
+  for (const canvas of document.querySelectorAll("canvas[data-series]")) {
+    const values = samples.map((sample) => sample[canvas.dataset.series]);
+    const low = Math.min(...values);
+    const high = Math.max(...values);
+    const ctx = canvas.getContext("2d");
+    const color = getComputedStyle(canvas).color;
+    const step = canvas.width / (values.length - 1);
+    const y = (value) => {
+      if (high === low) return high ? canvas.height / 2 : canvas.height - 7;
+      return canvas.height - 7 - ((value - low) * (canvas.height - 16)) / (high - low);
+    };
+    ctx.beginPath();
+    ctx.moveTo(0, y(values[0]));
+    for (let i = 1; i < values.length; i++) {
+      const mid = (i - 0.5) * step;
+      ctx.bezierCurveTo(mid, y(values[i - 1]), mid, y(values[i]), i * step, y(values[i]));
+    }
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+    ctx.lineTo(canvas.width, canvas.height);
+    ctx.lineTo(0, canvas.height);
+    const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
+    gradient.addColorStop(0, color);
+    gradient.addColorStop(1, "transparent");
+    ctx.globalAlpha = 0.15;
+    ctx.fillStyle = gradient;
+    ctx.fill();
+  }
 }
 const pair = (k, v, url) =>
   `<div class="pair"><span>${k}</span><span>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(v)}</a>` : esc(v)}</span></div>`;
@@ -75,7 +139,9 @@ let modalRevision = 0;
 function modal(title, html, ok, fn, back = "关闭") {
   if (!$("#dlg").open) retireLogin();
   modalRevision++;
+  $("#dlg").className = "";
   $("#mt").textContent = title;
+  $("#fields").scrollTop = 0;
   $("#fields").innerHTML = html;
   $("#error").textContent = "";
   $("#submit").hidden = !fn;
@@ -135,6 +201,7 @@ const pages = {
   settings: "工作台设置",
 };
 function go(k) {
+  const queueChanged = (k === "home" || k === "jobs") && page !== k;
   const enteringMappings = k === "mappings" && page !== k;
   const enteringStaged = k === "staged" && page !== k;
   if (enteringStaged) stagedView = "files";
@@ -142,6 +209,10 @@ function go(k) {
   location.hash = page;
   setNavigation(false);
   draw();
+  if (queueChanged && s) {
+    queuePage = 1;
+    refresh(true);
+  }
   if (enteringMappings) loadMappings(1);
   if (enteringStaged) loadStaged(1);
 }
@@ -154,38 +225,274 @@ const head = (t, extra = "") =>
   `<div class="cardhead"><h2>${t}</h2>${extra}</div>`;
 const tag = (k, t) => `<span class="tag ${k}">${esc(t)}</span>`;
 const queueState = {
-  active: "on", waiting: "off", paused: "off", review: "review", done: "done", failed: "failed",
+  active: "blue", waiting: "orange", paused: "gray", review: "red", done: "green", failed: "red",
 };
 const queueName = (job) => queueFilters[job.type] + (job.id == null ? "" : " #" + job.id);
 
-function renderQueue(view, table) {
-  const { counts, pages: totalPages } = view;
-  const rows = view.items.map((item) => {
-    const source = item.source || item.link || "—";
-    const detail = item.id == null ? "" : btn("queueDetail", "详情", "", item.type + ":" + item.id);
-    return `<tr><td>${esc(queueName(item))}<small class="cellSub">${esc(item.label)}</small></td><td>${tag(queueState[item.bucket] || "off", item.status)}${item.progress ? '<small class="cellSub">' + esc(item.progress) + "</small>" : ""}</td><td>${esc(source)}</td><td>${esc(item.target || "—")}</td><td><div class="actions">${detail}</div></td></tr>`;
-  });
-  const tabs = Object.entries(queueFilters)
-    .filter(([key]) => key !== "held" || view.held_edits || queueFilter === "held")
-    .map(([key, label]) =>
-      `<button type="button" class="btn ${queueFilter === key ? "primary" : ""}" aria-pressed="${queueFilter === key}" data-act="queueFilter" data-id="${key}">${key === "held" ? `${label} ${view.held_edits} 项` : label}</button>`,
-    ).join("");
-  const downloadControls = view.downloads_configured && (queueFilter === "all" || queueFilter === "download");
-  const pause = downloadControls ? (view.download_paused
-    ? btn("queueDownloadAll", "恢复全部下载", "", "resume-all")
-    : btn("queueDownloadAll", "暂停全部下载", "", "pause-all")) : "";
-  const indicators = [];
-  if (view.forward_stopping && (queueFilter === "all" || queueFilter === "forward")) indicators.push("转发队列正在停止。");
-  if (view.download_paused && downloadControls) indicators.push("下载队列当前暂停。");
-  if (view.download_storage_warning && downloadControls) indicators.push(view.download_storage_warning);
-  if (view.followups && (queueFilter === "all" || queueFilter === "forward")) indicators.push(`已合并后续编辑 ${view.followups} 项。`);
-  const pager = totalPages > 1 ? `<div class="actions">${queuePage > 1 ? btn("queuePage", "上一页", "", queuePage - 1) : ""}<span>第 ${queuePage}/${totalPages} 页</span>${queuePage < totalPages ? btn("queuePage", "下一页", "", queuePage + 1) : ""}</div>` : "";
-  const empty = queueFilter === "held" ? "目前没有等待同步的编辑。" :
-    queueFilter === "download" && !view.downloads_configured ? "文件暂存区尚未配置。" : "当前筛选下队列为空。";
-  const summary = `执行中 ${counts.active} 项 · 排队 ${counts.waiting} 项 · 已暂停 ${counts.paused} 项 · 待核对 ${counts.review} 项`;
-  return `<div class="actions" role="group" aria-label="任务筛选">${tabs}</div><p class="hint">${queueFilter === "all" ? "" : "队列总计 · "}${summary}</p>${indicators.length ? '<p class="note">' + indicators.map(esc).join(" ") + "</p>" : ""}${table(["任务", "状态", "来源", "目标", "操作"], rows, empty)}${pager}<div class="actions">${btn("queueRefresh", "刷新")}${btn("queueCleanup", "清理任务队列")}${pause}</div>`;
+const statuses = {
+  all: "全部",
+  active: "执行中",
+  waiting: "等待中",
+  review: "待核对",
+  paused: "已暂停",
+  failed: "失败",
+};
+let queueStatus = "all";
+let queueRoute = "";
+let updatedAt = 0;
+
+function countdown(deadline) {
+  const seconds = Math.ceil((deadline - Date.now()) / 1000);
+  if (seconds <= 0) return "等待重试结果";
+  const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
+  return `${minutes}:${String(seconds % 60).padStart(2, "0")} 后重试`;
 }
 
+function taskProgress(item, at) {
+  if (item.blocked_by) {
+    return `等待前序任务 ${btn("queueDetail", "#" + esc(item.blocked_by), "link", "forward:" + item.blocked_by)} 完成`;
+  }
+  if (item.retry_in != null) {
+    const deadline = at + item.retry_in * 1000;
+    return `<span class="orange">${esc(item.wait_reason || "等待重试")} <time data-deadline="${deadline}">${countdown(deadline)}</time></span>`;
+  }
+  if (item.type === "download" && item.count > 0 && item.bucket === "active") {
+    const percent = Math.min(100, Math.round((100 * item.completed) / item.count));
+    return `<div class="row blue"><div class="meter"><i style="width:${percent}%"></i></div>${percent}%</div>${esc(item.progress)}`;
+  }
+  return esc(item.progress || item.resolution_hint || item.reason || item.status);
+}
+setInterval(() => {
+  for (const el of document.querySelectorAll("time[data-deadline]")) {
+    el.textContent = countdown(Number(el.dataset.deadline));
+  }
+}, 1000);
+
+function taskRow(item) {
+  const source = item.source || item.link || "—";
+  const target = item.type === "download" ? "文件暂存区" : item.target || "—";
+  const action = item.bucket === "review" ? "处理" : "详情";
+  const key = item.type + ":" + item.id;
+  const shades = ["#8864dc", "#4279df", "#15988e", "#445576", "#cd7939", "#b95594"];
+  const color = shades[Array.from(source).reduce((sum, c) => sum + c.codePointAt(0), 0) % shades.length];
+  const state = item.blocked_by && item.bucket === "waiting" ? "gray" : queueState[item.bucket] || "gray";
+  const rateLimited = item.retry_in != null && /限流|慢速模式/.test(item.wait_reason);
+  const open = item.id == null ? "" : `data-act="queueDetail" data-id="${esc(key)}"`;
+  return `<div class="task" ${open}>
+   <div><span class="id">${item.id == null ? "—" : "#" + esc(item.id)}</span><small>${esc(item.label)}</small></div>
+   <div class="route">
+    <div class="symbol" style="--shade:${color}">${ico(item.type === "download" ? "Download" : "Radio")}</div>
+    <span class="origin" title="${esc(source)}">${esc(source)}</span>${ico("ArrowRight", 16)}
+    <span title="${esc(target)}">${esc(target)}</span>
+   </div>
+   <span class="state ${state}"><i class="dot"></i>${rateLimited ? "限流等待" : esc(item.status)}</span>
+   <div class="reason">${taskProgress(item, updatedAt)}</div>
+   <div class="action">${open ? btn("queueDetail", action + ico("ChevronRight", 14), item.bucket === "review" ? "link red" : "link", key) : ""}</div>
+  </div>`;
+}
+
+function renderQueue(view, mode = "full") {
+  const counts = view.tab_counts || view.counts;
+  const tabs = Object.entries(statuses)
+    .filter(
+      ([key]) =>
+        key === queueStatus ||
+        counts[key] ||
+        key === "all" ||
+        (queueFilter !== "held" && ["active", "waiting", "review"].includes(key)),
+    )
+    .map(
+      ([key, title]) =>
+        `<button type="button" class="tab ${queueStatus === key ? "active" : ""}" aria-pressed="${queueStatus === key}" data-act="queueStatus" data-id="${key}">${title}<span>${counts[key] || 0}</span></button>`,
+    )
+    .join("");
+  const downloadControls = view.downloads_configured && ["all", "download"].includes(queueFilter);
+  const indicators = [];
+  if (view.forward_stopping && queueFilter !== "download") indicators.push("转发队列正在停止。");
+  if (downloadControls && view.download_paused) indicators.push("下载队列当前暂停。");
+  if (downloadControls && view.download_storage_warning) indicators.push(view.download_storage_warning);
+  if (view.followups && queueFilter !== "download") indicators.push(`已合并后续编辑 ${view.followups} 项。`);
+  const held =
+    view.held_edits && queueFilter !== "held"
+      ? btn("queueFilter", `待映射编辑 ${view.held_edits} 项`, "link", "held")
+      : "";
+  const filterLabel = queueRoute ? "已选配对" : queueFilters[queueFilter];
+  const filter = btn(
+    "filter",
+    ico("ListFilter", 16) + (queueFilter === "all" ? "筛选" : filterLabel),
+    queueFilter === "all" ? "" : "blue",
+  );
+  const full = mode !== "compact";
+  const title = full
+    ? "全部任务"
+    : `任务队列<button class="gray" data-act="jobs" aria-label="打开全部任务">${ico("ArrowUpRight", 16)}</button>`;
+  const empty =
+    queueFilter === "held"
+      ? "目前没有等待同步的编辑。"
+      : queueFilter === "download" && !view.downloads_configured
+        ? "文件暂存区尚未配置。"
+        : "当前筛选下队列为空。";
+  const pager = [];
+  const current = view.page || 1;
+  if (view.pages > 1) {
+    if (current > 1) pager.push(btn("queuePage", ico("ChevronLeft", 15) + '<span class="sr-only">上一页</span>', "", current - 1));
+    for (let n = Math.max(1, current - 1); n <= Math.min(view.pages, current + 1); n++) {
+      pager.push(btn("queuePage", n, current === n ? "active" : "", n));
+    }
+    if (current < view.pages) pager.push(btn("queuePage", ico("ChevronRight", 15) + '<span class="sr-only">下一页</span>', "", current + 1));
+  }
+  const controls = [btn("queueCleanup", "清理任务队列")];
+  if (downloadControls)
+    controls.push(
+      view.download_paused
+        ? btn("queueDownloadAll", "恢复全部下载", "", "resume-all")
+        : btn("queueDownloadAll", "暂停全部下载", "", "pause-all"),
+    );
+  return `<section class="panel">
+    <div class="section spread"><h2 class="left">${title}</h2><div class="actions">${held}${filter}</div></div>
+    <div class="tabs" role="group" aria-label="任务状态">${tabs}</div>
+    ${indicators.length ? `<p class="note">${indicators.map(esc).join(" ")}</p>` : ""}
+    <div class="task labels"><div>任务编号</div><div>来源频道　→　目标位置</div><div>状态</div><div>进度 / 等待原因</div><div>操作</div></div>
+    ${view.items.map(taskRow).join("") || `<div class="empty">${ico("Inbox", 30)}${empty}</div>`}
+    <div class="spread footer"><span>共 ${view.total ?? view.items.length} 项任务${view.pages > 1 ? ` · ${current}/${view.pages} 页` : ""}</span><div class="queue-pages">${pager.join("")}</div></div>
+    ${full ? `<div class="queue-tools actions">${controls.join("")}</div>` : ""}
+  </section>`;
+}
+
+function metrics(tasks) {
+  const cards = [
+    ["today", "今日已转发", "Send", "blue", s.today_forwarded],
+    ["active", "执行中", "Activity", "green", tasks.counts.active],
+    ["waiting", "等待中", "Clock3", "orange", tasks.counts.waiting],
+    ["review", "待核对", "CircleAlert", "red", tasks.counts.review],
+  ];
+  return `<div class="cards">${cards
+    .map(
+      ([key, label, icon, color, value]) =>
+        `<button class="metric ${queueStatus === key ? "selected" : ""}" data-act="${key === "today" ? "history" : "metric"}" data-id="${key}" style="--shade:var(--${color})" title="${key === "today" ? "按本地日期统计保留的成功转发记录" : "筛选" + label}">
+      <span class="row"><span class="symbol">${ico(icon)}</span>${label}</span>
+      <span class="spread"><strong>${value == null ? "—" : value.toLocaleString()}</strong><canvas data-series="${key}" class="spark" width="330" height="106" aria-hidden="true"></canvas></span>
+    </button>`,
+    )
+    .join("")}</div>`;
+}
+let renderedNav = "";
+function drawSidebar() {
+  $("#version").textContent = s.version;
+  $("#engine").textContent = "已同步";
+  $("#publisher").textContent = s.accounts?.tdl ? "会话已保存" : "未配置";
+  const listener = s.listener_status || "未启用监听";
+  $("#listener").textContent = listener;
+  $("#listener").className = listener.endsWith("已连接") ? "green" : "orange";
+  const counts = s.tasks?.counts;
+  const total = counts
+    ? Object.values(counts).reduce((sum, n) => sum + n, 0) + (s.tasks.failed_downloads || 0)
+    : 0;
+  const groups = { home: "工作空间", mappings: "资源管理", settings: "系统" };
+  const nav = Object.entries(pages)
+    .map(([key, label]) => {
+      const group = groups[key] ? `<div class="group">${groups[key]}</div>` : "";
+      const number = key === "jobs" ? `<span class="num">${total}</span>` : "";
+      return `${group}<button type="button" class="nav ${key === page ? "active" : ""}" ${key === page ? 'aria-current="page"' : ""} data-act="${key}">${ico(pageIcons[key])}${label}${number}</button>`;
+    })
+    .join("");
+  if (renderedNav !== nav) {
+    $("#nav").innerHTML = nav;
+    renderedNav = nav;
+  }
+}
+function queueOptions() {
+  const fields = Object.entries(queueFilters)
+    .filter(([key]) => key !== "review")
+    .map(([key, label]) => `<option value="${key}" ${key === queueFilter ? "selected" : ""}>${label}</option>`)
+    .join("");
+  const routes = s.pairing.rows.map(({source, target}) => {
+    const key = source + ":" + target;
+    const label = channelLabel(source) + " → " + channelLabel(target);
+    return `<option value="${esc(key)}" ${key === queueRoute ? "selected" : ""}>${esc(label)}</option>`;
+  });
+  const routePicker = routes.length
+    ? `<label>转发频道配对<select name="route"><option value="">全部频道</option>${routes.join("")}</select></label>`
+    : "";
+  modal(
+    "筛选任务",
+    `<label>任务类型<select name="type">${fields}</select></label>${routePicker}`,
+    "应用筛选",
+    ({ type, route }) => handlers.queueFilter(type, route),
+    "取消",
+  );
+  if (routePicker) {
+    const type = $('#fields select[name="type"]');
+    const route = $('#fields select[name="route"]');
+    type.onchange = () => {
+      route.disabled = !["all", "forward"].includes(type.value);
+      if (type.value !== "forward") route.value = "";
+    };
+    route.onchange = () => {
+      if (route.value) type.value = "forward";
+    };
+    type.onchange();
+  }
+}
+
+function searchTasks() {
+  if (!s) return;
+  modal(
+    "搜索任务或频道",
+    `<label>任务编号或频道名称<input type="search" id="term" autocomplete="off" placeholder="输入编号可跨页查看任务"></label><p class="hint">按名称匹配当前页任务、频道配置和最近 100 条转发记录。</p><div id="hits"></div>`,
+    null,
+    null,
+  );
+  const input = $("#term");
+  function update() {
+    const term = input.value.trim().toLowerCase().replace(/^#/, "");
+    const matches = (...fields) =>
+      fields.some((field) =>
+        String(field ?? "")
+          .toLowerCase()
+          .includes(term),
+      );
+    const found = [];
+    const numeric = /^[1-9]\d{0,18}$/.test(term);
+    if (numeric) {
+      for (const type of ["forward", "download"]) {
+        found.push(btn("queueDetail", `查看${queueFilters[type]}任务 #${term}`, "hit", type + ":" + term));
+      }
+    }
+    for (const item of s.tasks.items) {
+      if (item.id != null && !numeric && matches(item.id, item.label, item.source, item.link, item.target)) {
+        found.push(
+          btn(
+            "queueDetail",
+            esc(`${queueName(item)}　${item.source || item.link || ""} → ${item.type === "download" ? "文件暂存区" : item.target || "—"}`),
+            "hit",
+            item.type + ":" + item.id,
+          ),
+        );
+      }
+    }
+    const channels = new Set([s.config.target, ...s.sources].filter(Boolean).map(channelLabel));
+    for (const route of s.pairing.rows) {
+      const from = channelLabel(route.source),
+        to = channelLabel(route.target);
+      if (term && matches(from, to)) found.push(btn("pairs", esc(`频道配对　${from} → ${to}`), "hit"));
+    }
+    for (const name of channels) {
+      if (term && matches(name)) found.push(btn("settings", esc("频道设置　" + name), "hit"));
+    }
+    for (const row of s.history) {
+      if (term && matches(row.id, row.job_id, row.source_label, row.target_label, row.from)) {
+        found.push(
+          btn("detail", esc(`记录 #${row.id}　${row.source_label} → ${row.target_label}`), "hit", row.id),
+        );
+      }
+    }
+    $("#hits").innerHTML = found.join("") || '<p class="hint">没有匹配结果</p>';
+  }
+  input.oninput = update;
+  input.focus();
+  update();
+}
 function queueCleanup() {
   const fields = Object.entries(queueCleanupLabels)
     .map(([kind, label]) => `<label class="queue-cleanup-choice"><input type="checkbox" name="${kind}" value="1"> ${label}</label>`)
@@ -223,10 +530,11 @@ const downloadTimestamp = (value) => value ? new Date(value * 1000).toLocaleStri
 async function queueDetail(key, inHistory = false) {
   const [type, id] = key.split(":");
   const epoch = authEpoch, request = ++queueDetailRequest;
-  const origin = page;
+  const origin = page, revision = modalRevision;
+  const opened = $("#dlg").open;
   const isCurrent = () => epoch === authEpoch && request === queueDetailRequest &&
     (inHistory ? page === "staged" && stagedView === "history"
-      : (origin === "jobs" || origin === "mappings") && page === origin);
+      : page === origin) && revision === modalRevision && opened === $("#dlg").open;
   try {
     const response = await fetch("/api/queue-task?" + new URLSearchParams({ type, id }), { cache: "no-store" });
     if (!isCurrent()) return;
@@ -271,23 +579,22 @@ async function queueDetail(key, inHistory = false) {
       }
       if (controls.length) content += `<div class="actions">${controls.join("")}</div>`;
     }
-    if (item.progress) content += pair("进度", item.progress);
+    if (item.progress || item.blocked_by) {
+      content = `<div class="note reason">${taskProgress(item, Date.now())}</div>` + content;
+    }
     modal(queueName(item) + " · " + item.status, content, null, null);
+    $("#dlg").className = "drawer";
   } catch (error) {
-    if (isCurrent()) notify(error.message || "任务详情暂不可用");
+    if (!isCurrent()) return;
+    const message = error.message || "任务详情暂不可用";
+    if ($("#dlg").open) $("#error").textContent = message;
+    else notify(message);
   }
 }
 function draw() {
   if (!s) return;
-  $("#version").textContent = s.version;
-  $("#engine").textContent = "Bot 与网页共用队列";
+  drawSidebar();
   $("#breadcrumb").textContent = pages[page];
-  $("#nav").innerHTML = Object.entries(pages)
-    .map(
-      ([k, t]) =>
-        `<button type="button" class="navitem ${k === page ? "active" : ""}" ${k === page ? 'aria-current="page"' : ""} data-act="${k}">${ico(k)}${t}</button>`,
-    )
-    .join("");
   const { tasks, config, history } = s;
   const card = (title, body, extra = "") =>
     `<section class="card">${head(title, extra)}${body}</section>`;
@@ -308,19 +615,9 @@ function draw() {
     );
   let body = "";
   if (page === "home") {
-    const metrics = [
-      ["settings", "默认目标频道", channelLabel(config.target)],
-      ["jobs", "排队任务", tasks.counts.waiting],
-      ["jobs", "待人工核对", tasks.counts.review],
-      ["jobs", "执行中任务", tasks.counts.active],
-    ];
-    body += `<div class="metrics">${metrics.map(([route, label, value]) =>
-      `<a class="metric" href="#${route}"><span class="metric-label">${label}<span class="metric-icon">${ico(route)}</span></span><strong>${esc(value)}</strong></a>`).join("")}</div>`;
-    const recent = card("最近转发", records(history.slice(0, 6)), btn("history", "查看全部"));
-    const channels = card("频道配置", pair("监听源", s.sources.length) + pair("自动复制", s.pairing?.strict ? "严格一对一" : "默认目标频道"), btn("pairs", "频道配对"));
-    body += `<div class="dashboard-columns">${recent}${channels}</div>`;
+    body = metrics(tasks) + renderQueue(tasks, "compact");
   } else if (page === "jobs") {
-    body += card(`任务队列 · ${queueFilters[queueFilter]}`, renderQueue(tasks, table));
+    body = renderQueue(tasks);
   } else if (page === "history") {
     body += card("最近 100 条转发记录", records(history), btn("clearForwardHistory", "清空转发记录…"));
   } else if (page === "mappings") {
@@ -405,8 +702,29 @@ function draw() {
     ? "可在 Telegram Bot 中用原帖链接手动同步。"
     : page === "pairs" ? "自动复制按配对发送。手动和批量转发使用默认目标。"
     : page === "staged" ? "预览由 Bot 下载暂存的图片和视频。" : "";
+  const updated = updatedAt ? new Date(updatedAt).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
+  const subtitle = description || "更新于 " + updated;
+  const controls =
+    page === "staged"
+      ? ""
+      : `<div class="actions">
+       <button class="iconbtn" data-act="queueRefresh" aria-label="刷新状态">${ico("RefreshCw", 17)}</button>
+       ${btn("new", ico("Plus", 17) + "新建转发", "primary")}</div>`;
+  const tabsLeft = $("#page .tabs")?.scrollLeft || 0;
+  const focused = document.activeElement?.closest("#page button[data-act]");
   $("#page").innerHTML =
-    `<div class="rowhead"><div><h1>${title}</h1>${description ? `<div class="sub">${description}</div>` : ""}</div>${page === "staged" ? "" : btn("new", "新建转发", "primary")}</div><div class="stack">${body}</div>`;
+    `<div class="spread pagehead"><div class="left"><h1>${title}</h1><span class="sub">${subtitle}</span></div>${controls}</div>
+       <div class="stack">${body}</div>`;
+  if ($("#page .tabs")) $("#page .tabs").scrollLeft = tabsLeft;
+  if (focused) {
+    const buttons = document.querySelectorAll("#page button[data-act]");
+    const replacement = Array.from(buttons).find((button) =>
+      button.dataset.act === focused.dataset.act && button.dataset.id === focused.dataset.id
+    );
+    replacement?.focus({ preventScroll: true });
+  }
+  paintIcons();
+  plotTrends();
   stopStagedThumbnails();
   if (page === "staged" && !mediaDialog.open) loadStagedThumbnails();
 }
@@ -744,6 +1062,12 @@ async function refresh(force = false) {
   if (!signedIn || (fetching && !force)) return;
   const epoch = authEpoch, request = ++stateRequest;
   const query = new URLSearchParams({ queue_filter: queueFilter, queue_page: queuePage });
+  query.set("queue_status", queueStatus);
+  if (queueRoute) query.set("queue_route", queueRoute);
+  if (page === "home") {
+    query.set("queue_size", "6");
+    query.set("day_start", String(new Date().setHours(0,0,0,0)/1000));
+  }
   fetching = true;
   try {
     const res = await fetch("/api/state?" + query, { cache: "no-store" });
@@ -752,11 +1076,16 @@ async function refresh(force = false) {
     if (!res.ok) throw Error();
     const next = await res.json();
     if (epoch !== authEpoch || request !== stateRequest) return;
+    updatedAt = Date.now();
+    if (next.today_forwarded != null) {
+      samples.push({ today: next.today_forwarded, ...next.tasks.counts });
+      if (samples.length > 20) samples.shift();
+    }
     s = next;
     queuePage = next.tasks.page;
     if (page === "staged" && $("#page .staging-panel")) {
-      $("#version").textContent = s.version;
-      $("#engine").textContent = "Bot 与网页共用队列";
+      drawSidebar();
+      paintIcons();
     } else draw();
   } catch {
     if (epoch === authEpoch && request === stateRequest) $("#engine").textContent = "连接中断，正在重试";
@@ -889,9 +1218,24 @@ const handlers = {
       notify(result.notice);
     });
   },
-  queueFilter: (filter) => {
+  search: searchTasks,
+  filter: queueOptions,
+  metric: (status) => {
+    queueFilter = "all";
+    queueRoute = "";
+    return handlers.queueStatus(status);
+  },
+  queueStatus: (status) => {
+    if (!Object.hasOwn(statuses, status)) return;
+    queueStatus = status;
+    queuePage = 1;
+    return refresh(true);
+  },
+  queueFilter: (filter, route = "") => {
     if (!Object.hasOwn(queueFilters, filter)) return;
     queueFilter = filter;
+    queueRoute = filter === "forward" ? route : "";
+    queueStatus = "all";
     queuePage = 1;
     return refresh(true);
   },
@@ -1066,10 +1410,15 @@ const handlers = {
   kurigramLogin: () => openLogin("kurigram"),
 };
 document.addEventListener("click", (e) => {
+  if (!e.target.closest("#account")) $("#account").open = false;
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const a = b.dataset.act;
-  if (Object.hasOwn(pages, a)) go(a);
+  if (Object.hasOwn(pages, a)) {
+    if ($("#dlg").open) $("#dlg").close();
+    go(a);
+    window.scrollTo(0,0);
+  }
   else if (Object.hasOwn(handlers, a)) handlers[a](b.dataset.id);
 });
 let loginTicket = null,
@@ -1227,30 +1576,58 @@ $("#form").onsubmit = async (e) => {
 $("#back").onclick = $("#close").onclick = () => $("#dlg").close();
 function setNavigation(open) {
   document.body.classList.toggle("open", open);
-  $("#menu").setAttribute("aria-expanded", String(open));
-  $("#menu").setAttribute("aria-label", open ? "关闭导航" : "打开导航");
+  const visible = matchMedia("(max-width: 990px)").matches
+    ? open
+    : !document.body.classList.contains("collapsed");
+  $("#menu").setAttribute("aria-expanded", String(visible));
 }
 function setTheme(dark) {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   $("#theme").setAttribute("aria-pressed", String(dark));
-  $("#theme").textContent = dark ? "浅色模式" : "深色模式";
+  $("#theme").setAttribute("aria-label", dark ? "浅色模式" : "深色模式");
+  $("#theme").innerHTML = ico(dark ? "Sun" : "Moon");
+  paintIcons();
+  if (s) draw();
 }
 let savedTheme;
-try { savedTheme = localStorage.getItem("relay-theme"); } catch {}
+try {
+  savedTheme = localStorage.getItem("relay-theme");
+} catch {}
 setTheme(savedTheme ? savedTheme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches);
 $("#theme").onclick = () => {
   const dark = document.documentElement.dataset.theme !== "dark";
   setTheme(dark);
-  try { localStorage.setItem("relay-theme", dark ? "dark" : "light"); } catch {}
+  try {
+    localStorage.setItem("relay-theme", dark ? "dark" : "light");
+  } catch {}
 };
-$("#menu").onclick = () =>
-  setNavigation(!document.body.classList.contains("open"));
+$("#menu").onclick = () => {
+  if (matchMedia("(max-width: 990px)").matches) {
+    setNavigation(!document.body.classList.contains("open"));
+  } else {
+    document.body.classList.toggle("collapsed");
+    $("#menu").setAttribute("aria-expanded", String(!document.body.classList.contains("collapsed")));
+  }
+};
 $("#shade").onclick = () => setNavigation(false);
 document.addEventListener("keydown", (event) => {
   if (
+    event.key === "/" &&
+    signedIn &&
+    s &&
+    !$("#dlg").open &&
+    !mediaDialog.open &&
+    !event.target.closest("input,select,textarea")
+  ) {
+    event.preventDefault();
+    searchTasks();
+  }
+  if (event.key === "Escape") $("#account").open = false;
+  if (
     event.key === "Escape" &&
     document.body.classList.contains("open") &&
-    !$("#dlg").open && !mediaDialog.open
+    !$("#dlg").open &&
+    !mediaDialog.open
   ) {
     setNavigation(false);
     $("#menu").focus();
@@ -1264,6 +1641,12 @@ function loginScreen(message = "") {
   authEpoch++;
   csrf = "";
   s = null;
+  queueFilter = queueStatus = "all";
+  queueRoute = "";
+  queuePage = 1;
+  updatedAt = 0;
+  samples.length = 0;
+  $("#account").open = false;
   page = "home";
   mappings = null;
   mappingError = "";
@@ -1280,6 +1663,7 @@ function loginScreen(message = "") {
   $("#gate").hidden = false;
   $("#page").replaceChildren();
   $("#nav").replaceChildren();
+  renderedNav = "";
   $("#loginerr").textContent = message;
 }
 async function enter() {

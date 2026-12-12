@@ -111,6 +111,15 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
         self.assertEqual(calls, [101])
         self.assertIn(f'等待前序任务 #{first.job_id}', forward_task(self.bot, later.job_id)['progress'])
+        console = Console(self.bot, app, self.bot.console_data)
+        filters = dict(queue_filter='forward', queue_route=f'{SOURCE}:{TARGET}')
+        tasks = (await console.command('state', filters))['tasks']
+        self.assertEqual(tasks['items'][0]['blocked_by'], first.job_id)
+        self.assertEqual(tasks['tab_counts']['review'], 1)
+        filters['queue_route'] = f'{SOURCE}:{TARGET + 1}'
+        tasks = (await console.command('state', filters))['tasks']
+        self.assertEqual(tasks['total'], 0)
+        self.assertEqual(tasks['counts']['review'], 1)
         self.assertEqual(queue.journal.resolve_reviews(), 0)
         self.assertTrue(forward_task(self.bot, first.job_id)['can_retry'])
         fail = False

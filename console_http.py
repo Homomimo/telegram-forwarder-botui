@@ -83,11 +83,30 @@ class Console:
             return await bot.list_monitor_mappings(int(page))
         if op == "state":
             selected, page = p.get("queue_filter", "all"), p.get("queue_page", "1")
+            status = p.get("queue_status", "all")
+            check(status in ("all", "active", "waiting", "review", "paused", "failed"), "无效的任务状态")
+            size = p.get("queue_size", "20")
+            check(size in ("6", "20"), "无效的分页大小")
             check(isinstance(selected, str) and selected in QUEUE_FILTERS, "无效的队列筛选")
+            route = p.get("queue_route")
+            if route is not None:
+                check(selected == "forward" and isinstance(route, str)
+                      and re.fullmatch(r"[1-9][0-9]{0,11}:[1-9][0-9]{0,11}", route), "无效的频道配对")
+                route = tuple(map(int, route.split(":")))
             check(isinstance(page, str) and re.fullmatch(r"[1-9][0-9]{0,8}", page), "页码必须是正整数")
             channel_ids = {*bot.monitor_chat_ids, bot.target_chat_id, *bot.channel_pairs}
             channel_ids.update(pair[0] for pair in bot.channel_pairs.values())
-            history = bot.forward_log.get_recent(100)
+            since = p.get("day_start")
+            today = None
+            if since is not None:
+                check(isinstance(since, str) and re.fullmatch(r"[0-9]{1,11}", since), "无效的统计起点")
+                # Midnight in the viewer's timezone. Keep the response limited to 100 records.
+                start = int(since)
+                history = bot.forward_log.get_all()
+                today = sum(1 for row in history if row.get("success") and row["timestamp"] >= start)
+                history = history[-100:]
+            else:
+                history = bot.forward_log.get_recent(100)
             recent = [
                 {
                     k: display_route(row[k]) if k == "route" else row[k]
@@ -138,8 +157,9 @@ class Console:
                     )
                 },
                 queue=snapshot,
-                tasks=unified_queue(bot, owner, selected=selected, page=int(page),
-                                    snapshot=snapshot, review_total=total),
+                today_forwarded=today,
+                tasks=unified_queue(bot, owner, selected=selected, status=status, route=route,
+                                    page=int(page), page_size=int(size), snapshot=snapshot, review_total=total),
                 reviews=[
                     dict(id=r["job_id"], link=r["link"],
                          source_label=bot.source_channel_label(r["link"], r.get("source_chat_id")),
@@ -512,7 +532,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             params = {key: values[0] if len(values) == 1 else ""
                       for key, values in parse_qs(url.query, keep_blank_values=True).items()
-                      if key in ("queue_filter", "queue_page")}
+                      if key in ("queue_filter", "queue_page", "queue_status", "queue_size", "day_start",
+                                 "queue_route")}
             try:
                 return self.reply(200, self.server.console.dispatch("state", params, owner=identity[0]))
             except (TimeoutError, sqlite3.Error, OSError):
@@ -558,6 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             "/glass.css": ("glass.css", "text/css"),
             "/prism.svg": ("prism.svg", "image/svg+xml"),
             "/vendor/artplayer.js": ("vendor/artplayer.js", "application/javascript"),
+            "/vendor/icons.js": ("vendor/icons.js", "application/javascript"),
             "/login": ("index.html", "text/html; charset=utf-8"),
         }
         if path not in files:

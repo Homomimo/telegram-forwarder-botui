@@ -7,6 +7,7 @@
     <title>Telegram Forwarder · Bot + WebUI</title>
     <link rel="stylesheet" href="ui.css" />
     <link rel="stylesheet" href="glass.css" />
+    <script src="vendor/icons.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -14,20 +15,10 @@
       <div class="gate-sheet">
         <div class="gate-story">
           <div class="brand">
-            <span class="logo" aria-hidden="true"
-              ><svg viewBox="0 0 32 32">
-                <path
-                  d="M6 17 18 5l8 0-12 12h8L10 29l4-10H6z"
-                  fill="currentColor"
-                /></svg
-            ></span>
-            <div>Telegram频道转发<small>Telegram Forwarder Web</small></div>
+            <span class="logo" aria-hidden="true"></span>
+            <div><strong>Forwarder</strong><small>Telegram 频道转发</small></div>
           </div>
-          <img
-            src="prism.svg"
-            alt="连接来源与目标频道的玻璃转发节点"
-            class="gate-art"
-          />
+          <img src="prism.svg" alt="连接来源与目标频道的玻璃转发节点" class="gate-art" />
           <div class="gate-foot">
             <span><i></i> Telegram Forwarder Web</span>
           </div>
@@ -42,41 +33,50 @@
     <div id="workspace" hidden>
       <aside id="side">
         <div class="brand">
-          <span class="logo" aria-hidden="true"
-            ><svg viewBox="0 0 32 32">
-              <path
-                d="M6 17 18 5l8 0-12 12h8L10 29l4-10H6z"
-                fill="currentColor"
-              /></svg
-          ></span>
-          <div>Telegram频道转发<small>Telegram Forwarder Web</small></div>
+          <span class="logo" aria-hidden="true"></span>
+          <div><strong>Forwarder</strong><small>Telegram 频道转发</small></div>
         </div>
         <nav id="nav" aria-label="主导航"></nav>
         <div class="sidefoot">
-          <span class="light"></span
-          ><span>转发引擎<small id="engine">正在连接</small></span
-          ><b id="version">—</b>
+          <div class="engines">
+            <div class="spread">
+              <b>引擎状态</b
+              ><button data-act="settings" aria-label="管理引擎"><canvas data-icon="Settings"></canvas></button>
+            </div>
+            <div id="listener"></div>
+            <div class="spread"><span>TDL Clone</span><span id="publisher"></span></div>
+          </div>
+          <div class="spread ver"><span id="version"></span><span id="engine" role="status"></span></div>
         </div>
       </aside>
       <div id="shade"></div>
-      <div class="shell">
-        <header class="topbar">
-          <div class="top-left">
-            <button id="menu" class="iconbtn mobile" aria-label="打开导航" aria-controls="side" aria-expanded="false">☰</button>
-            <span id="breadcrumb" class="muted"></span>
+      <main>
+        <header class="spread">
+          <div class="left">
+            <button id="menu" class="plain" aria-label="切换导航" aria-controls="side">
+              <canvas data-icon="PanelLeft"></canvas>
+            </button>
+            <span class="wide">控制台</span><span class="wide"><canvas data-icon="ChevronRight"></canvas></span>
+            <b id="breadcrumb"></b>
           </div>
-          <div class="profile">
-            <button id="theme" class="btn" type="button" aria-pressed="false">深色模式</button>
-            <button id="out" class="link" type="button">退出登录</button>
+          <div class="actions">
+            <button class="search" data-act="search" aria-label="搜索任务或频道">
+              <canvas data-icon="Search"></canvas><span class="wide">搜索任务或频道</span
+              ><kbd class="wide">/</kbd>
+            </button>
+            <button id="theme" class="plain" type="button" aria-pressed="false"></button>
+            <span class="vline"></span>
+            <details id="account">
+              <summary class="profile" aria-label="管理员菜单">
+                <span class="avatar">管</span><span class="wide">管理员</span
+                ><span class="wide"><canvas data-icon="ChevronDown"></canvas></span>
+              </summary>
+              <button id="out" type="button">退出登录</button>
+            </details>
           </div>
         </header>
-        <main>
-          <div id="page"></div>
-          <footer class="workspace-foot">
-            Telegram Forwarder Web
-          </footer>
-        </main>
-      </div>
+        <div id="page" class="wrap"></div>
+      </main>
     </div>
     <dialog id="dlg" aria-labelledby="mt">
       <form id="form">
@@ -84,9 +84,7 @@
           <div>
             <h2 id="mt"></h2>
           </div>
-          <button type="button" id="close" class="iconbtn" aria-label="关闭">
-            ×
-          </button>
+          <button type="button" id="close" class="plain" aria-label="关闭">×</button>
         </div>
         <div id="fields"></div>
         <div class="err" id="error" role="alert"></div>
@@ -98,7 +96,10 @@
     </dialog>
     <dialog id="media-dialog" aria-labelledby="media-title">
       <div class="modalhead" id="media-header">
-        <div><h2 id="media-title"></h2><p id="media-detail" class="muted"></p></div>
+        <div>
+          <h2 id="media-title"></h2>
+          <p id="media-detail" class="muted"></p>
+        </div>
         <div class="actions">
           <a id="media-download" class="btn" download>下载</a>
           <button id="media-close" type="button" class="btn" autofocus>关闭预览</button>

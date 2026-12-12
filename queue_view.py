@@ -49,7 +49,10 @@ def forward_row(category, task):
                 status=state, bucket='active' if active else 'waiting',
                 source=task['source_label'], target=task['target_label'], link=task['link'],
                 target_url=post_channel_url(task['target_chat_id']),
-                range=task['range'], count=task['count'], progress=forward_progress(category, task))
+                range=task['range'], count=task['count'], progress=forward_progress(category, task),
+                blocked_by=task.get('blocked_by'),
+                retry_in=task['ready_in'] if category == 'retry' else None,
+                wait_reason=task.get('wait_reason', ''))
 
 
 def review_row(bot, row, evidence=None):
@@ -71,8 +74,11 @@ def review_row(bot, row, evidence=None):
     ordered = bot.task_queue.journal.ordered and row.get('mode') == 'monitor_copy'
     can_retry = False
     progress = ''
+    blocked_by = None
     if ordered:
         head, backlog = bot.task_queue.journal.copy_heads()[target]
+        if head != job:
+            blocked_by = head
         progress = f'目标频道暂停，后续 {backlog} 项' if head == job else f'等待前序任务 #{head} 完成'
         if not hint:
             hint = '核对后可在 Bot 绑定已有目标帖，或确认跳过本帖。'
@@ -84,7 +90,7 @@ def review_row(bot, row, evidence=None):
                 target_posts=target_posts, confirmed=sum(mid > 0 for _, mid in members) if members else None,
                 count=len(members) if members else None, progress=progress,
                 can_resolve=not ordered and not active, can_retry=can_retry, can_skip=ordered and not active,
-                resolution_hint=hint)
+                resolution_hint=hint, blocked_by=blocked_by)
 
 
 def held_edit_row(bot, key, edit):
@@ -156,7 +162,8 @@ def download_row(record, paused, *, detail=False):
     return row
 
 
-def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=None, review_total=None):
+def unified_queue(bot, owner, *, selected='all', status='all', route=None, page=1, page_size=20,
+                  snapshot=None, review_total=None):
     queue = bot.task_queue
     snapshot = snapshot if snapshot is not None else queue.snapshot(limit=0)
     if review_total is None:
@@ -175,6 +182,8 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
     if selected in ('all', 'forward'):
         for category, entries in queue.task_groups().items():
             for task, ready_at in entries:
+                if route is not None and (task.source_chat_id, task.target_chat_id) != route:
+                    continue
                 running = category == 'current_task' or (category == 'tdl_steps' and task.job_id in queue._tdl_running)
                 (active if running else waiting).append((category, task, ready_at))
 
@@ -187,7 +196,7 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
 
     def reviews(offset, limit):
         return [review_row(bot, item)
-                for item in queue.journal.reviews(limit=limit, offset=offset)[1]]
+                for item in queue.journal.reviews(limit=limit, offset=offset, route=route)[1]]
 
     def held_edits(offset, limit):
         return [held_edit_row(bot, key, edit)
@@ -198,22 +207,32 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
     download_paused = download_counts.get('paused', 0)
     show_downloads = selected in ('all', 'download')
     show_reviews = selected in ('all', 'forward', 'review')
+    matching_reviews = review_total
+    if route is not None:
+        matching_reviews, _ = queue.journal.reviews(limit=0, route=route)
     buckets = [
-        (len(active), partial(forwards, active)),
-        (download_active if show_downloads else 0, partial(downloads, ('working', 'pausing'))),
-        (len(waiting), partial(forwards, waiting)),
-        (download_waiting if show_downloads else 0, partial(downloads, ('pending',))),
-        (download_paused if show_downloads else 0, partial(downloads, ('paused',))),
-        (review_total if show_reviews else 0, reviews),
-        (download_counts.get('failed', 0) if show_downloads else 0, partial(downloads, ('failed',))),
-        (snapshot['counts']['early_edits'] if selected == 'held' else 0, held_edits),
+        ('active', len(active), partial(forwards, active)),
+        ('active', download_active if show_downloads else 0, partial(downloads, ('working', 'pausing'))),
+        ('waiting', len(waiting), partial(forwards, waiting)),
+        ('waiting', download_waiting if show_downloads else 0, partial(downloads, ('pending',))),
+        ('paused', download_paused if show_downloads else 0, partial(downloads, ('paused',))),
+        ('review', matching_reviews if show_reviews else 0, reviews),
+        ('failed', download_counts.get('failed', 0) if show_downloads else 0, partial(downloads, ('failed',))),
+        ('held', snapshot['counts']['early_edits'] if selected == 'held' else 0, held_edits),
     ]
-    total = sum(size for size, _ in buckets)
+    # Keep tab counts scoped to the selected type, before status filtering and pagination.
+    tab_counts = {}
+    for bucket, size, _ in buckets:
+        tab_counts[bucket] = tab_counts.get(bucket, 0) + size
+    tab_counts['all'] = sum(tab_counts.values())
+    total = tab_counts[status]
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(max(1, page), pages)
     offset = (page - 1) * page_size
     tasks = []
-    for size, load in buckets:
+    for bucket, size, load in buckets:
+        if status != 'all' and bucket != status:
+            continue
         if offset >= size:
             offset -= size
             continue
@@ -229,6 +248,7 @@ def unified_queue(bot, owner, *, selected='all', page=1, page_size=20, snapshot=
         waiting=sum(counts[k] for k in pending) + snapshot.get('tdl_count', 0) - snapshot.get('tdl_running', 0)
                 + download_waiting,
         paused=download_paused, review=review_total),
+        tab_counts=tab_counts, failed_downloads=download_counts.get('failed', 0),
         held_edits=counts.get('early_edits', 0), followups=counts.get('followup', 0),
         forward_stopping=snapshot['stopping'], download_paused=paused, downloads_configured=staging is not None,
         download_storage_warning=storage_warning)

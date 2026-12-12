@@ -1324,6 +1324,16 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
                     detail = await console.command('queue-task', dict(type=selected, id=job), owner=61)
                     self.assertEqual(detail['id'], job)
             await console.command('download-control', dict(action='pause', id=last_download), owner=61)
+            filters = dict(queue_filter='download', queue_size='6', queue_status='paused', day_start='0')
+            state = await console.command('state', filters, owner=61)
+            view = state['tasks']
+            self.assertEqual((view['total'], view['pages'], view['items'][0]['id']), (1, 1, last_download))
+            self.assertEqual((view['tab_counts']['waiting'], view['tab_counts']['all']), (100, 101))
+            self.assertEqual(state['today_forwarded'], 0)
+            filters.update(queue_status='waiting', queue_page='17')
+            view = (await console.command('state', filters, owner=61))['tasks']
+            self.assertEqual((view['total'], view['pages'], len(view['items'])), (100, 17, 4))
+            self.assertTrue(all(row['bucket'] == 'waiting' for row in view['items']))
         self.assertEqual(staging.job(61, last_download).state, 'paused')
 
     async def test_user_session_refresh_waits_for_running_task_before_starting_the_next(self):
