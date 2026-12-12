@@ -80,6 +80,18 @@ class QueueDetailsTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.queue.queue.empty())
         self.bot.client.forward.assert_not_awaited()
 
+    async def test_cleanup_rejects_late_album_member_with_same_review_id(self):
+        options = dict(mode='monitor_copy', grouped_id=80, source_chat_id=SOURCE, boundary_review='gap')
+        await self.admit(12, message_ids=[12], **options)
+        candidates, snapshot = self.queue.queue_cleanup(['review'])
+        job, = candidates['review']
+        await self.admit(15, message_ids=[15], **options)
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            await self.queue.confirm_queue_cleanup(['review'], snapshot)
+        self.assertEqual(self.queue.journal.review(job)['message_ids'], [12, 15])
+        _, current = self.queue.queue_cleanup(['review'])
+        self.assertEqual(await self.queue.confirm_queue_cleanup(['review'], current), {'review': 1})
+
     async def test_empty_notice_unchanged(self):
         self.assertEqual(await self.command('/queue'), '📋 转发队列为空，当前没有正在处理或等待中的任务。')
 

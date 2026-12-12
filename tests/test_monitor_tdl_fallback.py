@@ -70,6 +70,22 @@ class RestrictedCloneTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTest
     def state(self, mid):
         return self.bot.monitor_message_map().copy_state(SOURCE, mid, TARGET)
 
+    async def test_stop_releases_native_reservation_while_fallback_waits_for_tdl(self):
+        self.restrict(photo(3))
+        queue = self.bot.task_queue
+        await queue.start()
+        async with self.bot.tdl_queue.slot():
+            await self.enqueue(self.event(3))
+            async with asyncio.timeout(5):
+                while not queue._tdl_steps:
+                    await asyncio.sleep(0.01)
+                self.assertEqual(await queue.stop_tdl_tasks(), (False, 1))
+        await asyncio.wait_for(queue.queue.join(), 5)
+        self.bot.tdl.download_media.assert_not_awaited()
+        self.assertEqual(self.publications(), [])
+        self.assertEqual(self.state(3), app.TaskStatus.PENDING)
+        self.assertEqual(queue.journal.restore(), [])
+
     async def test_album_one_request_exact_members_and_random_id_mapping(self):
         self.restrict(photo(3, 99), photo(7, 99), photo(12, 99))
         self.bot.report_monitor_status = AsyncMock()

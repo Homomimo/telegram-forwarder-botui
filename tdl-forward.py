@@ -889,7 +889,7 @@ class TaskQueue:
                      and active.target_chat_id == task.target_chat_id
                      and members.intersection(active.album_event_ids or active.message_ids)), None)
 
-    def _cancel_pending(self, stop_current=False):
+    def _cancel_pending(self, stop_current=False, *, cancel_tdl=()):
         clients = [self.bot.client]
         if self.bot.user_client is not None:
             clients.append(self.bot.user_client)
@@ -898,7 +898,8 @@ class TaskQueue:
         cursors = [row for client in clients for row in client.observed_channel_cursors()]
         stops = self.journal.cancel_waiters(
             self.current_task.job_id if self.current_task else None,
-            [t.job_id for t in self._retry_timers.values()], stop_current, protected_ids=tuple(self._tdl_steps),
+            [t.job_id for t in self._retry_timers.values()], stop_current,
+            protected_ids=tuple(self._tdl_steps.keys() - {task.job_id for task in cancel_tdl}),
             channel_cursors=[row for row in cursors if row[0] is not None],
             tdl_sources=self.bot.tdl_monitor.watched_sources() if self.bot.tdl_monitor is not None else (),
         )
@@ -909,6 +910,10 @@ class TaskQueue:
             client.cancel_channel_updates(stops)
         held = self._held_edit_count()
         pending = self._take_pending()
+        for task in cancel_tdl:
+            if task.mode == 'monitor_edit':
+                self._edits.pop(task.edit_key, None)
+            pending.append(task)
         for task in self.active_tasks():
             task.followup = None
             task.edit_dirty = False
@@ -948,12 +953,24 @@ class TaskQueue:
             self._restore()
             manual = [(runner, task) for runner, task in self._running.items()
                       if task.mode in ("clone", "export_range") and task.status == TaskStatus.PROCESSING]
-            pending, held = self._cancel_pending()
+            waiting_ids = self._tdl_steps.keys() - self._tdl_running
+            waiting = [(runner, task) for runner, task in self._running.items()
+                       if task.mode in ('monitor_copy', 'monitor_edit') and task.job_id in waiting_ids]
+            # A rejected native copy may still own reservations until its fallback unwinds.
+            fallback = [(runner, task) for runner, task in waiting if task.send_started and task.mode == 'monitor_copy']
+            pending, held = self._cancel_pending(cancel_tdl=[task for _, task in waiting])
             self._resume.clear()
             try:
-                for runner, _ in manual:
+                cancelled = [runner for runner, _ in manual + waiting]
+                for runner in cancelled:
                     runner.cancel()
-                await asyncio.gather(*(runner for runner, _ in manual), return_exceptions=True)
+                await asyncio.gather(*cancelled, return_exceptions=True)
+                for runner, task in fallback:
+                    if runner.cancelled() and not task.send_started:
+                        try:
+                            self.journal.discard([task.job_id])
+                        except (sqlite3.Error, OSError):
+                            logger.exception("停止回退任务时清理发送记录失败：任务=%s", task.job_id)
                 for _, current in manual:
                     # A manual step still in preflight has no attempted members.
                     if current.manual_meta is None and not current.send_started:
@@ -997,6 +1014,7 @@ class TaskQueue:
                 or any(not isinstance(kind, str) or kind not in QUEUE_CLEANUP_LABELS for kind in categories)):
             raise ValueError('请选择至少一种要清理的记录。')
         candidates = {kind: [] for kind in QUEUE_CLEANUP_LABELS if kind in categories}
+        digest = hashlib.sha256()
         active = {task.job_id for task in self.active_tasks()}
         if 'review' in candidates or 'placeholder' in candidates:
             for row in self.journal.reviews(limit=-1)[1]:
@@ -1009,13 +1027,19 @@ class TaskQueue:
                     task = self.bot.review_copy_task(row['job_id'])
                     service = self.bot.review_placeholders
                     lock = service.target_locks.get(task.target_chat_id)
-                    if (lock is not None and lock.locked()) or self.active_copy(task) or not service.get(task.job_id):
+                    if (lock is not None and lock.locked()) or self.active_copy(task):
                         continue
+                    marker = service.get(task.job_id)
+                    if not marker:
+                        continue
+                    digest.update(json.dumps(marker, sort_keys=True).encode('ascii'))
+                # Late album members can change a review without changing its job ID.
+                digest.update(json.dumps(row, sort_keys=True).encode('ascii'))
                 candidates[kind].append(row['job_id'])
         if 'held' in candidates:
             candidates['held'] = [job for _, _, _, job, _ in self.journal.held_edit_rows()]
-        snapshot = hashlib.sha256(json.dumps(candidates).encode('ascii')).hexdigest()
-        return candidates, snapshot
+        digest.update(json.dumps(candidates).encode('ascii'))
+        return candidates, digest.hexdigest()
 
     async def confirm_queue_cleanup(self, categories, snapshot):
         if self.bot._stopping:
@@ -1263,17 +1287,16 @@ class TaskQueue:
             async with self.bot.tdl_queue.slot():
                 if scheduled:
                     self._tdl_running.add(task.job_id)
-                try:
-                    yield
-                finally:
-                    self._tdl_running.discard(task.job_id)
+                yield
         finally:
             if scheduled:
+                # Keep started steps protected while they wait to process the receipt.
                 try:
                     if not asyncio.current_task().cancelling():
                         await self._native.acquire()
                         self.current_task = task
                 finally:
+                    self._tdl_running.discard(task.job_id)
                     self._tdl_steps.pop(task.job_id, None)
 
     def _clean_progress_line(self, line: str, max_len: int = 800) -> str:
@@ -1331,7 +1354,8 @@ class TaskQueue:
             try:
                 await self.bot.process_monitor_task(task)
             except BaseException:
-                self._edits.pop(task.edit_key, None)
+                if self._edits.get(task.edit_key) is task:
+                    self._edits.pop(task.edit_key)
                 raise
             if task.status == TaskStatus.PENDING:  # The retry already reads the latest source.
                 if task.followup:
