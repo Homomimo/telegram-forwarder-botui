@@ -46,12 +46,20 @@ class TaskJournal:
                 db.execute(f"CREATE INDEX IF NOT EXISTS early_by_post ON jobs({HELD_EDIT_KEY}) WHERE state='early'")
                 db.execute('CREATE TABLE IF NOT EXISTS channel_update_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
-                           'bootstrap_since INTEGER, PRIMARY KEY(listener,channel))')
+                           'bootstrap_since INTEGER, first_since INTEGER, PRIMARY KEY(listener,channel))')
                 cursor_columns = {row[1] for row in db.execute('PRAGMA table_info(channel_update_pts)')}
                 if 'post_id' not in cursor_columns:
                     db.execute('ALTER TABLE channel_update_pts ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0')
                 if 'bootstrap_since' not in cursor_columns:
                     db.execute('ALTER TABLE channel_update_pts ADD COLUMN bootstrap_since INTEGER')
+                if 'first_since' not in cursor_columns:
+                    # A completed first scan clears bootstrap_since, but later updates can
+                    # still share the activation second. Never infer a date from a legacy PTS.
+                    with db:
+                        db.execute('BEGIN IMMEDIATE')
+                        db.execute('ALTER TABLE channel_update_pts ADD COLUMN first_since INTEGER')
+                        db.execute('UPDATE channel_update_pts SET first_since=bootstrap_since '
+                                   'WHERE bootstrap_since IS NOT NULL')
                 db.execute('CREATE TABLE IF NOT EXISTS channel_stop_pts(listener TEXT NOT NULL, '
                            'channel INTEGER NOT NULL, pts INTEGER NOT NULL, post_id INTEGER NOT NULL DEFAULT 0, '
                            'stopped_at INTEGER, PRIMARY KEY(listener,channel))')
@@ -181,8 +189,8 @@ class TaskJournal:
         # A channel's PTS belongs to the channel, independently of the previous listener.
         with self.open() as db:
             db.execute("""
-                INSERT OR IGNORE INTO channel_update_pts(listener, channel, pts, post_id, bootstrap_since)
-                SELECT ?, channel, pts, post_id, bootstrap_since FROM (
+                INSERT OR IGNORE INTO channel_update_pts(listener, channel, pts, post_id, bootstrap_since, first_since)
+                SELECT ?, channel, pts, post_id, bootstrap_since, first_since FROM (
                     SELECT *, row_number() OVER (
                         PARTITION BY channel ORDER BY pts DESC, post_id DESC, bootstrap_since
                     ) AS priority
@@ -192,7 +200,8 @@ class TaskJournal:
 
     def channel_cursors(self, listener):
         return self.open().execute(
-            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id,current.bootstrap_since '
+            'SELECT current.channel,current.pts,coalesce(stopped.pts,0),current.post_id,current.bootstrap_since,'
+            'current.first_since '
             'FROM channel_update_pts AS current '
             'LEFT JOIN (SELECT channel,max(pts) AS pts FROM channel_stop_pts GROUP BY channel) AS stopped USING(channel) '
             'WHERE current.listener=? '
@@ -214,8 +223,13 @@ class TaskJournal:
 
     def begin_channel_bootstrap(self, listener, channel, since):
         with self.open() as db:
-            db.execute('INSERT OR IGNORE INTO channel_update_pts(listener,channel,pts,bootstrap_since) VALUES(?,?,0,?)',
-                       (listener, channel, since))
+            db.execute('INSERT OR IGNORE INTO channel_update_pts(listener,channel,pts,bootstrap_since,first_since) '
+                       'VALUES(?,?,0,?,?)', (listener, channel, since, since))
+
+    def channel_first_since(self, listener, channel):
+        row = self.open().execute('SELECT first_since FROM channel_update_pts WHERE listener=? AND channel=?',
+                                  (listener, channel)).fetchone()
+        return row[0] if row else None
 
     def channel_bootstrap_since(self, listener, channel):
         row = self.open().execute('SELECT bootstrap_since FROM channel_update_pts WHERE listener=? AND channel=?',
@@ -415,6 +429,13 @@ class TaskJournal:
             f"json_extract(payload,'$.created_at')) FROM jobs WHERE state='early' AND ({HELD_EDIT_KEY})=(?,?,?)",
             key).fetchone()
 
+    def edit_mapping_keys(self):
+        """Keep the original destination while an edit can still be run or retried."""
+        return self.open().execute(
+            f"SELECT {HELD_EDIT_KEY} FROM jobs WHERE json_extract(payload,'$.mode')='monitor_edit' "
+            "AND (state!='review' OR json_extract(payload,'$.retry_safe')=1)"
+        ).fetchall()
+
     def hold_edit(self, task):
         with self.open() as db:
             previous = self.held_edit(task.edit_key)
@@ -453,7 +474,8 @@ class TaskJournal:
             protected = (current_id, json.dumps(protected_ids))
             # Cancel the future verification, not the evidence of an earlier in-flight edit.
             db.execute("UPDATE jobs SET state='review' WHERE state IN ('pending','wait_peer','wait_store') " + inactive +
-                       "AND json_extract(payload,'$.mode')='monitor_edit' AND json_extract(payload,'$.verify_edit')=1",
+                       "AND json_extract(payload,'$.mode')='monitor_edit' AND "
+                       "(json_extract(payload,'$.verify_edit')=1 OR json_type(payload,'$.auto_tdl_attempt')='object')",
                        protected)
             db.execute("UPDATE jobs SET state='review' WHERE state='retry_rejected' " + inactive +
                        "AND json_type(payload,'$.rejected_route')='array'", protected)
@@ -486,7 +508,10 @@ class TaskJournal:
 
     def resolve_reviews(self, ids=None, *, current_id=None, missing=None) -> int:
         """Acknowledge review rows only; never change delivery intents or mappings."""
-        delete = "DELETE FROM jobs WHERE state='review' AND id IS NOT ? "
+        # A temporary read/flush failure still has a background receipt reader.
+        # Keep its only durable evidence, even for /queue done all.
+        delete = ("DELETE FROM jobs WHERE state='review' AND id IS NOT ? "
+                  "AND json_type(payload,'$.manual_meta.tdl_attempt') IS NOT 'object' ")
         if self.ordered:
             delete += "AND json_extract(payload,'$.mode')!='monitor_copy' "
         skipped = []

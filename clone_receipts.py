@@ -65,15 +65,17 @@ class ReceiptUnavailable(Uncertain):
 
 
 class Delivered(dict):
-    def __init__(self, mapping, actor):
+    def __init__(self, mapping, actor, *, received_at=None):
         super().__init__(mapping)
         self.actor = str(actor)
+        self.received_at = received_at
 
 
 def read_receipts(path, token, channel, dest, members, target=None, actor=None):
     try:
         path = Path(path)
-        if not 0 < path.stat().st_size <= 65536:
+        metadata = path.stat()
+        if not 0 < metadata.st_size <= 65536:
             raise ValueError
         rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
         result = {}
@@ -102,7 +104,7 @@ def read_receipts(path, token, channel, dest, members, target=None, actor=None):
             sender = row["actor"]
         if set(result) != set(members) or not result:
             raise ValueError
-        return Delivered(result, sender)
+        return Delivered(result, sender, received_at=metadata.st_mtime)
     except OSError as e:
         if not isinstance(e, FileNotFoundError):
             raise ReceiptUnavailable("TDL 回执暂时无法读取，请勿直接重发") from e

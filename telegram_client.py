@@ -228,6 +228,7 @@ class _ChannelUpdates:
     recovery: asyncio.Task | None = None
     caught_up: bool = False
     checked_at: int = 0
+    first_since: int | None = None
 
 
 @dataclass
@@ -326,13 +327,13 @@ class RelayClient:
             self._startup_since = None
 
     def _resume_channel_updates(self, listener, since):
-        saved = {channel: (pts, stopped, post_id, bootstrap)
-                 for channel, pts, stopped, post_id, bootstrap
+        saved = {channel: (pts, stopped, post_id, bootstrap, first_since)
+                 for channel, pts, stopped, post_id, bootstrap, first_since
                  in self._update_journal.channel_cursors(listener)}
         for channel in sorted(self._watch_sources()):
             if not self._watches_channel(channel):
                 continue
-            pts, stopped, post_id, bootstrap = saved.get(channel, (None, 0, 0, None))
+            pts, stopped, post_id, bootstrap, first_since = saved.get(channel, (None, 0, 0, None, None))
             if pts is None:
                 stopped = self._update_journal.channel_stop_pts(listener, channel)
                 if stopped:
@@ -340,10 +341,10 @@ class RelayClient:
                     pts = stopped
                 else:
                     self._update_journal.begin_channel_bootstrap(listener, channel, since)
-                    pts, bootstrap = 0, since
+                    pts, bootstrap, first_since = 0, since, since
             state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(
                 None if pts == 0 and bootstrap is not None else pts, post_id=post_id,
-                stopped_through=stopped, bootstrap_since=bootstrap,
+                stopped_through=stopped, bootstrap_since=bootstrap, first_since=first_since,
                 cursor_loaded=pts >= stopped,
             ))
             self._start_channel_recovery(listener, channel, state)
@@ -372,6 +373,18 @@ class RelayClient:
         if self._listener_role == 'automatic':
             return self._update_journal.tdl_stop_date(channel)
         return None
+
+    def post_boundary(self, channel, *, history_stop_date=None):
+        # Finishing a difference page proves PTS continuity, not the publication
+        # time of updates that have yet to arrive in the same second.
+        state = self._channel_updates.get((self.channel_listener, channel))
+        if state is None:
+            return None, None
+        since = state.bootstrap_since if state.bootstrap_since is not None else state.first_since
+        stop_date = history_stop_date if history_stop_date is not None else self._recovery_stop_date(channel)
+        if stop_date is not None and stop_date >= (since or 0):
+            return stop_date, 'stop'
+        return since, 'bootstrap'
 
     def _save_channel_pts(self, listener, channel, state, pts, post_id=0, *, finish_bootstrap=False):
         pts = max(pts, state.pts or 0)
@@ -425,6 +438,7 @@ class RelayClient:
             # SDK startup can dispatch posts before the caller resumes channel recovery.
             self._update_journal.begin_channel_bootstrap(listener, channel, self._startup_since)
             state.bootstrap_since = self._startup_since
+        state.first_since = self._update_journal.channel_first_since(listener, channel)
         state.pts = saved if saved is not None or state.bootstrap_since is not None else state.initial_pts
         skipped = state.stopped_through > (saved or 0)
         if state.stopped_through:
@@ -467,9 +481,6 @@ class RelayClient:
             if pts and pts <= state.stopped_through:
                 return False
             cutoff = None
-            if isinstance(update, types.UpdateNewChannelMessage) and isinstance(update.message, types.Message):
-                if update.message.post and state.bootstrap_since is not None and update.message.date <= state.bootstrap_since:
-                    cutoff = state.bootstrap_since
             initializing = state.pts is None and (state.bootstrap_since is not None or (
                 state.recovery is not None and not state.recovery.done()
             ))
@@ -487,17 +498,22 @@ class RelayClient:
                 first = state.pts is None and not initializing
                 if first:
                     state.pts = pts - count
-                if pts in state.ahead or (state.pts is not None and state.pts + count > pts):
-                    return cutoff is None
                 contiguous = state.pts is not None and state.pts + count == pts
                 try:
+                    if (isinstance(update, types.UpdateNewChannelMessage)
+                            and isinstance(update.message, types.Message) and update.message.post):
+                        since, reason = self.post_boundary(channel)
+                        if since is not None and update.message.date <= since:
+                            cutoff = since
+                    if pts in state.ahead or (state.pts is not None and state.pts + count > pts):
+                        return cutoff is None
                     if first:
                         self._save_channel_pts(listener, channel, state, state.pts)
                     if cutoff is None:
                         applied = await self._handle_update(self._client, update, {}, chats)
                     else:
                         applied = await self._dispatch_message(EventKind.NEW_MESSAGE, update.message, chats,
-                                                               bootstrap_since=cutoff)
+                                                               bootstrap_since=cutoff, boundary_reason=reason)
                     if self._channel_updates.get((listener, channel)) is not state or not self._watches_channel(channel):
                         return False
                     if applied is not False:
@@ -516,6 +532,8 @@ class RelayClient:
                                 state.ahead_posts[post_id] = pts
                 except (sqlite3.Error, OSError, *FLOOD_WAIT):
                     logger.exception('处理频道实时更新失败：监听=%s 来源=%s pts=%s', self._listener_role, channel, pts)
+                    self._start_channel_recovery(listener, channel, state)
+                    return False
             else:
                 return
             self._start_channel_recovery(listener, channel, state)
@@ -532,13 +550,10 @@ class RelayClient:
                 groups.setdefault(key, {})[message.id] = message
         handler = self._handlers.get(EventKind.RECOVERED_POST)
         dispatched = set()
+        since, boundary_reason = self.post_boundary(channel, history_stop_date=history_stop_date)
         for group in sorted(groups.values(), key=min):
             if stop_cursor != state.stopped_through or not self._watches_channel(channel):
                 break
-            since = state.bootstrap_since
-            boundary_reason = 'bootstrap'
-            if history_stop_date is not None and history_stop_date >= (since or 0):
-                since, boundary_reason = history_stop_date, 'stop'
             if since is not None and any(message.date < since for message in group.values()):
                 continue
             grouped = any(message.grouped_id is not None for message in group.values())
@@ -679,7 +694,7 @@ class RelayClient:
                             after = max(after, stop_post_id)
                         elif observed_stop_date is not None:
                             stop_date = max(stop_date or 0, observed_stop_date)
-                    history_since = max(since or 0, stop_date or 0) or None
+                    history_since, _ = self.post_boundary(channel, history_stop_date=stop_date)
                     if not after and history_since is not None:
                         after = await self._history_start_at_date(peer, state, top, history_since, stop_cursor)
                         if after is None:
@@ -703,7 +718,6 @@ class RelayClient:
                     chats = {chat.id: chat for chat in getattr(result, 'chats', ())}
                     group_count, dispatched = await self._admit_recovered_posts(
                         peer, state, new_posts, chats, next_pts, stop_cursor,
-                        history_stop_date=self._recovery_stop_date(channel),
                     )
                     candidates = {msg.id: msg for msg in messages
                                   if isinstance(msg, types.Message) and msg.edit_date and msg.peer_id == peer_id
@@ -773,12 +787,14 @@ class RelayClient:
             return
         return await self._dispatch_message(kind, update.message, chats)
 
-    async def _dispatch_message(self, kind, message, chats, *, recovered=False, bootstrap_since=None):
+    async def _dispatch_message(self, kind, message, chats, *, recovered=False, bootstrap_since=None,
+                                boundary_reason='bootstrap'):
         handler = self._handlers.get(kind)
         if handler and isinstance(message, types.Message):
             event = MessageEvent(self, [message], chats)
             event.recovered = recovered
             event.bootstrap_since = bootstrap_since
+            event.boundary_reason = boundary_reason
             return await handler(event)
 
     def _handle_update_batch(self, updates, chats):

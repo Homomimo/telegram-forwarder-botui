@@ -940,7 +940,12 @@ class AdminPanel:
             s.file_cleanup = frozenset()
             s.file_selection.clear()
             size = size_label(sum(item['size'] for item in removed))
-            await self._screen(s, f'✅ 已清理 {len(removed)} 项，释放 {size}。\n跳过 {skipped} 项，失败 {failed} 项。', [
+            result = f'已清理 {len(removed)} 项，释放 {size}。\n跳过 {skipped} 项，失败 {failed} 项。'
+            if failed:
+                result = f'⚠️ {result}\n部分文件已变更或不可访问，请核对暂存区。'
+            else:
+                result = '✅ ' + result
+            await self._screen(s, result, [
                 [('查看剩余文件', 'files:list:0')], BACK])
         else:
             await self._result(s, '操作已失效，请返回面板。')
@@ -1250,7 +1255,7 @@ class AdminPanel:
             review = self.journal.review(job)
             if task['count'] is not None:
                 lines.append(f'已确认送达 {task["confirmed"]}/{task["count"]} 条。')
-            if not task.get('can_retry_edit'):
+            if not task.get('can_retry_edit') and not task.get('recovering_receipt'):
                 lines.append('请到目标频道核对投递结果。')
             if task['target_url']:
                 controls.append(Button.url('打开目标频道', task['target_url']))

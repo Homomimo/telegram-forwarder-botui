@@ -13,6 +13,7 @@ function loadWorkbench(fetch = () => new Promise(() => {})) {
       style: {},
       open: false,
       listeners: {},
+      querySelectorAll() { return []; },
       setAttribute() {},
       addEventListener(event, listener) { this.listeners[event] = listener; },
       showModal() { this.open = true; },
@@ -165,6 +166,32 @@ test("polling uses the current download state even when the item is outside the 
   assert.match(select("#mt").textContent, /已完成/);
   vm.runInContext('handlers.queueDownload("restart:77")', context);
   assert.match(select("#fields").innerHTML, /创建新的下载任务，已暂存的文件会保留/);
+});
+
+test("a temporary error reading the paused task keeps polling and disables stale controls", async () => {
+  let reads = 0;
+  const { select, context } = loadWorkbench(async (url) => {
+    if (url === "/api/download-control") return { ok: true, json: async () => ({ state: "paused" }) };
+    if (!url.startsWith("/api/queue-task?")) return new Promise(() => {});
+    reads++;
+    if (reads === 2) return { ok: false, status: 503, json: async () => ({ error: "详情暂不可用" }) };
+    return { ok: true, json: async () => ({
+      id: 8, type: "download", label: "原帖下载", status: reads === 1 ? "执行中" : "已暂停",
+      state: reads === 1 ? "working" : "paused",
+    }) };
+  });
+  context.URLSearchParams = URLSearchParams;
+  const pause = { disabled: false };
+  select("#fields").querySelectorAll = () => [pause];
+  await vm.runInContext('queueDetail("download:8")', context);
+  await vm.runInContext('handlers.queueDownload("pause:8")', context);
+  assert.equal(pause.disabled, true);
+  assert.equal(select("#error").textContent, "详情暂不可用");
+  await vm.runInContext("queueDetail(liveDetail.key, false, true)", context);
+  assert.equal(reads, 3);
+  assert.equal(select("#error").textContent, "");
+  assert.match(select("#mt").textContent, /已暂停/);
+  assert.match(select("#fields").innerHTML, /恢复下载/);
 });
 
 test("a late pause response cannot replace a newer form", async () => {

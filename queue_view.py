@@ -66,6 +66,9 @@ def review_row(bot, row, evidence=None):
         if url:
             target_posts.append(url)
     hint = row.get('pause_reason') or ''
+    recovering = isinstance((row.get('manual_meta') or {}).get('tdl_attempt'), dict)
+    if recovering:
+        hint = '后台正在恢复手动转发回执，请等待核对完成，勿重复发送。'
     if row.get('boundary_review'):
         action = '启动监听' if row['boundary_review'] == 'bootstrap' else '停止任务'
         count = ' <相册实际项数>' if row.get('grouped_id') is not None else ''
@@ -74,7 +77,14 @@ def review_row(bot, row, evidence=None):
     job = row['job_id']
     active = any(task.job_id == job for task in bot.task_queue.active_tasks())
     ordered = bot.task_queue.journal.ordered and row.get('mode') == 'monitor_copy'
-    retry_edit = row.get('mode') == 'monitor_edit' and bool(row.get('retry_safe')) and not active
+    retry_edit = False
+    if row.get('mode') == 'monitor_edit' and row.get('retry_safe') and not active:
+        try:
+            bot.retryable_edit(row)
+        except ValueError as exc:
+            hint = str(exc)
+        else:
+            retry_edit = True
     can_retry = False
     progress = ''
     blocked_by = None
@@ -88,11 +98,13 @@ def review_row(bot, row, evidence=None):
         if row.get('retry_safe') and not active:
             can_retry = bot.delivery_review.can_retry(bot.review_copy_task(job))
     return dict(type='forward', id=row['job_id'], label=mode_label(row.get('mode')),
-                status='待核对', bucket='review', source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
+                status='后台核对中' if recovering else '待核对', bucket='review',
+                source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=row['link'],
                 target_posts=target_posts, confirmed=sum(mid > 0 for _, mid in members) if members else None,
                 count=len(members) if members else None, progress=progress,
-                can_resolve=not ordered and not active, can_retry=can_retry, can_retry_edit=retry_edit,
+                recovering_receipt=recovering, can_resolve=not (ordered or active or recovering),
+                can_retry=can_retry, can_retry_edit=retry_edit,
                 can_skip=ordered and not active,
                 resolution_hint=hint, blocked_by=blocked_by)
 
@@ -161,12 +173,15 @@ def download_row(record, paused, *, detail=False):
     row = dict(type='download', id=record.id, label=kind, status=status, bucket=bucket,
                state=state, source=source, link=links[0] if links else None, progress=progress,
                completed=record.completed, count=total)
-    remaining = math.ceil(getattr(record, 'ready', 0) - time.time())
+    ready = getattr(record, 'ready', 0)
+    tdl_ready = getattr(record, 'tdl_ready', 0)
+    remaining = math.ceil(max(ready, tdl_ready) - time.time())
     if remaining > 0 and state in ('pending', 'paused', 'failed'):
         if state == 'pending' and not paused:
             row['status'] = '限流等待'
-        wait = f'Telegram 限流，剩余 {remaining} 秒'
-        row.update(retry_in=remaining, wait_reason='Telegram 限流',
+        reason = 'TDL 账号限流' if tdl_ready > ready else 'Telegram 限流'
+        wait = f'{reason}，剩余 {remaining} 秒'
+        row.update(retry_in=remaining, wait_reason=reason,
                    progress=f'{progress} · {wait}' if progress else wait)
     if detail:
         row.update(links=links, result=record.result, created_at=record.created_at, finished_at=record.finished_at)

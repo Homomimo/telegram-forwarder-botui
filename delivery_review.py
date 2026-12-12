@@ -96,6 +96,7 @@ class DeliveryReview:
                 raise ValueError('目标帖与已有映射不一致，未覆盖原映射。')
         maps.remember(task.source_chat_id, task.target_chat_id, pending, role, source_keys, target_keys,
                       album_member=task.grouped_id is not None)
+        self.bot.forward_log.confirm_copy(task, pairs, '管理员核验')
         queue = self.bot.task_queue
         await queue.reconcile_early_edits(task, pairs)
         queue.journal.discard([task.job_id])
