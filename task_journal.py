@@ -14,7 +14,7 @@ FIELDS = ('link', 'status_msg_id', 'chat_id', 'target_chat_id', 'created_at', 'g
           'mode', 'origin', 'message_ids', 'source_chat_id', 'retries', 'store_retries', 'ready_at', 'observer',
           'verify_edit', 'edit_media_intent', 'refused_role', 'album_event_ids', 'manual_meta', 'copy_receipts',
           'flood_marker', 'edit_ready_at', 'rejected_route', 'retry_ready_at', 'sync_wait_forwarding', 'boundary_review',
-          'last_edit_at', 'manual_review_album', 'auto_tdl_attempt')
+          'last_edit_at', 'manual_review_album', 'auto_tdl_attempt', 'retry_reason')
 
 
 class SyncWriteDeferred(Exception):

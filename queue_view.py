@@ -23,21 +23,31 @@ def mode_label(mode):
     return MODE_LABELS.get(mode, mode or '转发')
 
 
+def forward_progress(category, task):
+    reason = task.get('wait_reason', '')
+    seconds = task['ready_in']
+    if category == 'retry':
+        retry = f'{seconds} 秒后重试' if seconds else '即将重试'
+        return f'{reason} · {retry}' if reason else retry
+    if category == 'albums':
+        return f"已收 {task['count']} 条 · {seconds} 秒后检查相册"
+    if category == 'peer' and task['waiting_for_album'] and seconds:
+        return f'{reason} · {seconds} 秒后重新核对'
+    if category == 'current_task':
+        return '已运行 ' + format_duration(task['elapsed'])
+    return reason
+
+
 def forward_row(category, task):
     state = '等待相册补齐' if category == 'peer' and task['waiting_for_album'] else FORWARD_STATES[category]
     active = category == 'current_task' or (category == 'tdl_steps' and task['tdl_running'])
     if category == 'tdl_steps' and active:
         state = 'TDL 执行中'
-    progress = f"{task['ready_in']} 秒后重试" if category == 'retry' else ''
-    if category == 'albums':
-        progress = f"已收 {task['count']} 条"
-    if category == 'current_task':
-        progress = '已运行 ' + format_duration(task['elapsed'])
     return dict(type='forward', id=task['job_id'], label=mode_label(task['mode']),
                 status=state, bucket='active' if active else 'waiting',
                 source=task['source_label'], target=task['target_label'], link=task['link'],
                 target_url=post_channel_url(task['target_chat_id']),
-                range=task['range'], count=task['count'], progress=progress)
+                range=task['range'], count=task['count'], progress=forward_progress(category, task))
 
 
 def review_row(bot, row, evidence=None, *, held):
@@ -247,22 +257,25 @@ def _task_label(task):
 
 def _task_row(category, task, index):
     text = _task_label(task)
+    progress = forward_progress(category, task)
     source = queue_excerpt(task['link']) + f" · {task['source_label']}"
     target = task['target_label']
     if category == 'queued':
-        return f"{index}. {text} · {source} → {target} · 已等 {format_duration(task['age'])}"
+        return f"{index}. {text} · {source} → {target} · 已等 {format_duration(task['age'])} · {progress}"
     if category == 'retry':
         attempts = []
         if task['retries']:
             attempts.append(f"第 {task['retries']} 次")
         if task['store_retries']:
             attempts.append(f"映射库第 {task['store_retries']} 次")
-        return ' · '.join([text, *attempts, f"{task['ready_in']} 秒后", f'{source} → {target}'])
+        return ' · '.join([text, *attempts, progress, f'{source} → {target}'])
     if category == 'albums':
-        return f"#{task['job_id']} 已收 {task['count']} 条 · {source} → {target}"
+        return f"#{task['job_id']} {progress} · {source} → {target}"
     if category == 'peer':
         reason = '等待相册补齐' if task['waiting_for_album'] else '等待频道实体'
         text += f' · {reason}'
+    if progress and category != 'store':
+        text += f' · {progress}'
     return f'{text} · {source} → {target}'
 
 
@@ -295,7 +308,7 @@ def render_queue_status(snapshot, review_text):
         sections.append(('tdl_steps', 'TDL 步骤', tdl_count, rows))
     for key, title in (
         ('queued', '⏳ 排队中'), ('retry', '🔁 定时重试'), ('albums', '📸 收集相册'),
-        ('peer', '🕓 等待频道实体 / 相册补齐（等相关源更新，不会自行出队；可用 /tdlstop 清除）'),
+        ('peer', '🕓 等待频道实体 / 相册补齐（等待相关源更新或定时核对；可用 /tdlstop 清除）'),
         ('store', '🔒 等待映射库解锁（不会自动出队；解锁后重启可恢复，也可用 /tdlstop 清除）'),
     ):
         if counts[key]:

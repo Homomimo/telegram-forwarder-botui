@@ -194,6 +194,7 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.queue._restore()
         resumed, = self.queue._retry_timers.values()
         self.assertEqual((resumed.job_id, resumed.ready_at), (delayed.job_id, self.now + 8))
+        self.assertEqual(resumed.wait_reason, '目标频道发送间隔 8 秒')
         await self.enqueue(self.event(3))
         self.assertEqual((await self.process()).ready_at, resumed.ready_at)
         self.bot.client.forward.assert_awaited_once()
@@ -274,7 +275,9 @@ class SyncPacingTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.queue.stop()
         self.queue._restore()
         await self.enqueue(self.event(7))
-        self.assertEqual((await self.process()).ready_at, server_until)
+        waiting = await self.process()
+        self.assertEqual(waiting.ready_at, server_until)
+        self.assertEqual(waiting.wait_reason, 'Telegram 限流')
         client.forward.assert_not_awaited()
 
     async def test_rejected_direct_retry_restores_only_original_account_and_nonce(self):

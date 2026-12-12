@@ -25,15 +25,18 @@ class TDLQueue:
     """Order TDL steps on the Bot loop and exclude a concurrent QR session commit."""
     def __init__(self):
         self.waiters = asyncio.Lock()
+        self.activity = None
 
     @asynccontextmanager
-    async def slot(self):
+    async def slot(self, activity='其他 TDL 操作'):
         async with self.waiters:
             while not runtime_lock.acquire(False):
                 await asyncio.sleep(0.05)
+            self.activity = activity
             try:
                 yield
             finally:
+                self.activity = None
                 runtime_lock.release()
 
 
