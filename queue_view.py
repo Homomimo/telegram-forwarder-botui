@@ -74,7 +74,14 @@ def review_row(bot, row, evidence=None):
     job = row['job_id']
     active = any(task.job_id == job for task in bot.task_queue.active_tasks())
     ordered = bot.task_queue.journal.ordered and row.get('mode') == 'monitor_copy'
-    retry_edit = row.get('mode') == 'monitor_edit' and bool(row.get('retry_safe')) and not active
+    retry_edit = False
+    if row.get('mode') == 'monitor_edit' and row.get('retry_safe') and not active:
+        try:
+            bot.retryable_edit(row)
+        except ValueError as exc:
+            hint = str(exc)
+        else:
+            retry_edit = True
     can_retry = False
     progress = ''
     blocked_by = None

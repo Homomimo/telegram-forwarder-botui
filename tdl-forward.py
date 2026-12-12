@@ -225,7 +225,6 @@ class ForwardTask:
     source_chat_id: Optional[int] = None
     retries: int = 0
     store_retries: int = 0  # Lock contention must not consume RPC/album retry budgets.
-    edit_dirty: bool = False
     # Only set while waiting after an explicit RPC rejection, never during an in-flight send.
     rejected_copy: Optional[RejectedCopy] = None
     rejected_route: Optional[tuple] = None  # Role, verified account ID and source ID/random ID pairs.
@@ -346,6 +345,20 @@ class TaskQueue:
         else:
             self.journal.discard([task.job_id])
         task.delivery_recorded = True
+
+    def _needs_edit_followup(self, task):
+        # During a status notification even a terminal task still owns its edit key.
+        if task.status != TaskStatus.PENDING:
+            return True
+        if not task.auto_tdl_attempt:
+            return False
+        # A restart may have queued a receipt check. Only a successful receipt or
+        # a proven preflight failure can be superseded before that check runs.
+        try:
+            relay_delivery.recover_automatic_clone(self.bot, task)
+        except (OSError, ValueError, KeyError, relay_delivery.Uncertain, relay_delivery.TDLRateLimited):
+            return True
+        return False
 
     def _restore(self):
         if self._loaded:
@@ -482,7 +495,10 @@ class TaskQueue:
                 if task.mode != 'monitor_edit':
                     self.journal.save(task, 'review')
                     continue
-                task.verify_edit = True  # Interrupted in-place edit: compare first, never copy.
+                # TDL checks its own intent and receipt before deciding whether the edit ran.
+                # Keep any earlier uncertainty, but a restart alone is not evidence of dispatch.
+                if not task.auto_tdl_attempt:
+                    task.verify_edit = True
                 self.journal.save(task)
             if state == 'early':
                 m = self.bot.monitor_message_map()
@@ -500,6 +516,10 @@ class TaskQueue:
             if task.mode == 'monitor_edit':
                 if task.edit_key in edits:
                     existing = edits[task.edit_key]
+                    if existing.followup is None and self._needs_edit_followup(existing):
+                        existing.followup = task
+                        continue
+                    existing = existing.followup or existing
                     if task.last_edit_at >= existing.last_edit_at:
                         existing.auto_tdl_attempt = task.auto_tdl_attempt
                     existing.edit_ready_at = max(existing.edit_ready_at, task.edit_ready_at)
@@ -910,12 +930,11 @@ class TaskQueue:
             pending.append(task)
         for task in self.active_tasks():
             task.followup = None
-            task.edit_dirty = False
         return pending, held
 
     async def _finish_pending(self, pending) -> int:
         for task in pending:
-            if task.mode == 'monitor_edit' and task.verify_edit:
+            if task.mode == 'monitor_edit' and (task.verify_edit or task.auto_tdl_attempt):
                 task.status, task.error_msg = TaskStatus.UNCONFIRMED, '已停止后续核验；此前编辑结果待核对'
             else:
                 task.status, task.error_msg = TaskStatus.FAILED, '已停止并清空等待队列'
@@ -1201,10 +1220,9 @@ class TaskQueue:
                 self.refresh_deadline(task)
             existing = self._edits.get(task.edit_key)
             if existing is not None:
-                if existing.status == TaskStatus.PROCESSING and not existing.edit_dirty:
+                if existing.followup is None and self._needs_edit_followup(existing):
                     self.journal.save(task)
                     existing.followup = task
-                    existing.edit_dirty = True
                 merged = existing.followup or existing
                 if task is not merged and task.last_edit_at > merged.last_edit_at:
                     updated = replace(merged, last_edit_at=task.last_edit_at, auto_tdl_attempt=None)
@@ -1394,7 +1412,6 @@ class TaskQueue:
                 self.defer_until(task)
                 return
             task.status = TaskStatus.PROCESSING
-            task.edit_dirty = False
             logger.info('开始执行频道编辑：任务=%s 来源=%s/%s 目标=%s',
                         task.job_id, task.source_chat_id, task.message_ids[0], task.target_chat_id)
             try:
@@ -1404,6 +1421,8 @@ class TaskQueue:
                     self._edits.pop(task.edit_key)
                 raise
             if task.status == TaskStatus.PENDING:  # The retry already reads the latest source.
+                if task.auto_tdl_attempt:
+                    return  # Deferred receipt check still owns its separate follow-up.
                 if task.followup:
                     if task.followup.last_edit_at > task.last_edit_at:
                         task.last_edit_at = task.followup.last_edit_at
@@ -2444,7 +2463,7 @@ class MonitorMessageMap:
                 'last_run=CASE WHEN ? THEN 0 ELSE last_run END', (days, reset_schedule),
             )
 
-    def cleanup_if_due(self, retention_days: int) -> int:
+    def cleanup_if_due(self, retention_days: int, *, protected_edits=()) -> int:
         """原子保留确切已投递 ID，仅删除过期的目标映射。"""
         if retention_days <= 0:
             return MONITOR_CLEANUP_INTERVAL
@@ -2455,16 +2474,20 @@ class MonitorMessageMap:
             last = self.db.execute("SELECT last_run FROM monitor_cleanup WHERE id=1").fetchone()
             if last and 0 <= now - last[0] < MONITOR_CLEANUP_INTERVAL:
                 return MONITOR_CLEANUP_INTERVAL - (now - last[0])
-            removed = self._prune_mappings(now - retention_days * 86400)
+            removed = self._prune_mappings(now - retention_days * 86400, protected_edits=protected_edits)
             self.db.execute("INSERT INTO monitor_cleanup(id,last_run) VALUES (1,?) "
                             "ON CONFLICT(id) DO UPDATE SET last_run=excluded.last_run", (now,))
         logger.info("monitor-data 清理完成：移除 %s 条已确认映射，保留期 %s 天，耗时 %.3f 秒",
                     removed, retention_days, time.monotonic() - started)
         return MONITOR_CLEANUP_INTERVAL
 
-    def _prune_mappings(self, cutoff=None) -> int:
+    def _prune_mappings(self, cutoff=None, *, protected_edits=()) -> int:
         # The caller holds a write transaction so deduplication and removal are committed together.
         where, args = ('', ()) if cutoff is None else (' WHERE confirmed_at <= ?', (cutoff,))
+        if cutoff is not None and protected_edits:
+            where += (' AND json_array(source_chat_id,source_message_id,target_chat_id) '
+                      'NOT IN (SELECT value FROM json_each(?))')
+            args += (json.dumps(protected_edits),)
         self.db.execute(
             'INSERT OR IGNORE INTO monitor_pruned_targets (target_chat_id, target_message_id) '
             'SELECT target_chat_id, target_message_id FROM monitor_messages' + where, args)
@@ -2999,24 +3022,27 @@ class TelegramBot:
             raise ValueError('找不到这个待核对的自动转发任务。')
         return ForwardTask(event=None, **record)
 
-    def retry_edit(self, job):
-        queue = self.task_queue
+    def retryable_edit(self, record):
         if self._stopping:
             raise ValueError('服务正在停止，请稍后重试。')
-        queue._restore()
-        record = queue.journal.review(job)
         if not record or record['mode'] != 'monitor_edit' or not record.get('retry_safe'):
             raise ValueError('找不到可安全重试的编辑任务，请刷新队列。')
         task = ForwardTask(event=None, **record)
         if task.auto_tdl_attempt or task.verify_edit or not task.retry_edit_binding:
             raise ValueError('上次编辑结果不明，请先核对目标帖。')
-        if task.edit_key in queue._edits:
+        if task.edit_key in self.task_queue._edits:
             raise ValueError('该原帖已有编辑任务，请等待处理。')
         maps = self.monitor_message_map()
         mapped, actor = task.retry_edit_binding
         sender = maps.sender_role(*task.edit_key) or ''
         if maps.get(*task.edit_key) != mapped or sender.partition(':')[2] != str(actor):
             raise ValueError('目标帖映射或原发送账号已变化，未重试编辑。')
+        return task
+
+    def retry_edit(self, job):
+        queue = self.task_queue
+        queue._restore()
+        task = self.retryable_edit(queue.journal.review(job))
         task.retries = task.store_retries = 0
         task.pause_reason = task.retry_reason = ''
         task.retry_safe = False
@@ -4226,7 +4252,8 @@ class TelegramBot:
         message_ids = task.message_ids
         original_link = task.link
         log_ids = message_ids
-        delivery = Delivery('自动复制', 'TDL Clone' if self.tdl_monitor is not None else '原生复制',
+        kind = '自动编辑' if task.mode == 'monitor_edit' else '自动复制'
+        delivery = Delivery(kind, 'TDL Clone' if self.tdl_monitor is not None else '原生复制',
                             album=task.grouped_id is not None)
         if self.console_data is not None:
             delivery.job_id = task.job_id
@@ -4241,10 +4268,14 @@ class TelegramBot:
                     cloned_keys = m.cloned_media_keys(*task.edit_key) if mapped is not None else (None, None)
                     if mapped is None and task.retry_edit_binding:
                         raise CopyOutcomeUnknown('重试前目标帖映射已移除，未编辑目标帖')
+                    if mapped is None and task.auto_tdl_attempt:
+                        raise CopyOutcomeUnknown('目标帖映射已移除，请核对上次编辑是否生效')
                     if mapped is None and task.verify_edit:
                         raise ValueError('无法确认上次编辑是否生效，也找不到对应的目标帖')
                     if mapped is None and m.can_await_mapping(*task.edit_key):
                         self.task_queue.note_early_edit(task)
+                    elif mapped is None and m.copy_state(*task.edit_key) == TaskStatus.COMPLETED:
+                        raise ValueError('目标帖映射已清理，本次编辑未同步')
                 if mapped is None:
                     logger.info('没有转发映射，未执行编辑：任务=%s %s → %s', task.job_id, task.link, target_id)
                     task.status = TaskStatus.COMPLETED
@@ -4521,12 +4552,18 @@ class TelegramBot:
         except CopyOutcomeUnknown as exc:
             task.status = TaskStatus.UNCONFIRMED
             task.error_msg = str(exc)
-            logger.error("自动复制待核对：%s -> %s: %s", task.link, target_id, exc)
+            if task.mode == 'monitor_edit':
+                # A newer edit can arrive, or the process can stop, while notifying the admin.
+                task.pause_reason = str(exc)
+                self.task_queue.journal.save(task, 'review')
+                task.delivery_recorded = True
+            logger.error("%s待核对：%s -> %s: %s", kind, task.link, target_id, exc)
             delivery.members = dict.fromkeys(log_ids, UNKNOWN) | exc.confirmed_pairs
             self.forward_log.add(original_link, target_id, False, UnconfirmedReceipt(str(exc)),
                                  delivery=delivery)
-            task.pause_reason = '发送结果不明，请先核对目标频道'
-            notice = f"⚠️ 自动复制结果待核对\n{self.monitor_context(task)}\n{exc}"
+            if task.mode == 'monitor_copy':
+                task.pause_reason = '发送结果不明，请先核对目标频道'
+            notice = f"⚠️ {kind}结果待核对\n{self.monitor_context(task, mapped, album_member=album_member)}\n{exc}"
             if exc.confirmed_pairs:
                 confirmed = (f'源消息 {mid}：\n{target_post_ref(target_id, dest, album_member=task.grouped_id is not None)}'
                              for mid, dest in exc.confirmed_pairs.items())
@@ -4600,6 +4637,9 @@ class TelegramBot:
                     notice += f'\n该目标频道已暂停，请在 /queue 中处理任务 #{task.job_id}。'
                 await self.report_monitor_status(notice, failed=True)
             else:
+                if uncertain_edit:
+                    self.task_queue.journal.save(task, 'review')
+                    task.delivery_recorded = True
                 await self.report_monitor_status(f"⚠️ 频道编辑\n{self.monitor_context(task, mapped, album_member=album_member)}\n{task.error_msg}", failed=True)
 
     def prepare_user_monitor(self, *, saved_credentials=...):
@@ -5367,9 +5407,9 @@ class TelegramBot:
             return self.monitor_message_map().clear_mappings(deadline=deadline)
 
     @staticmethod
-    def cleanup_monitor_db(path: str, retention_days: int) -> int:
+    def cleanup_monitor_db(path: str, retention_days: int, protected_edits=()) -> int:
         with closing(MonitorMessageMap(path)) as mappings:
-            return mappings.cleanup_if_due(retention_days)
+            return mappings.cleanup_if_due(retention_days, protected_edits=protected_edits)
 
     async def monitor_cleanup_loop(self) -> None:
         while True:
@@ -5383,7 +5423,9 @@ class TelegramBot:
                     elif any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
                         delay = 60
                     else:
-                        job = asyncio.create_task(asyncio.to_thread(self.cleanup_monitor_db, MONITOR_MAP_FILE, days))
+                        protected = self.task_queue.journal.edit_mapping_keys()
+                        job = asyncio.create_task(asyncio.to_thread(
+                            self.cleanup_monitor_db, MONITOR_MAP_FILE, days, protected))
                         try:
                             delay = await asyncio.shield(job)
                         except asyncio.CancelledError:

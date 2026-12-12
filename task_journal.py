@@ -429,6 +429,13 @@ class TaskJournal:
             f"json_extract(payload,'$.created_at')) FROM jobs WHERE state='early' AND ({HELD_EDIT_KEY})=(?,?,?)",
             key).fetchone()
 
+    def edit_mapping_keys(self):
+        """Keep the original destination while an edit can still be run or retried."""
+        return self.open().execute(
+            f"SELECT {HELD_EDIT_KEY} FROM jobs WHERE json_extract(payload,'$.mode')='monitor_edit' "
+            "AND (state!='review' OR json_extract(payload,'$.retry_safe')=1)"
+        ).fetchall()
+
     def hold_edit(self, task):
         with self.open() as db:
             previous = self.held_edit(task.edit_key)
@@ -467,7 +474,8 @@ class TaskJournal:
             protected = (current_id, json.dumps(protected_ids))
             # Cancel the future verification, not the evidence of an earlier in-flight edit.
             db.execute("UPDATE jobs SET state='review' WHERE state IN ('pending','wait_peer','wait_store') " + inactive +
-                       "AND json_extract(payload,'$.mode')='monitor_edit' AND json_extract(payload,'$.verify_edit')=1",
+                       "AND json_extract(payload,'$.mode')='monitor_edit' AND "
+                       "(json_extract(payload,'$.verify_edit')=1 OR json_type(payload,'$.auto_tdl_attempt')='object')",
                        protected)
             db.execute("UPDATE jobs SET state='review' WHERE state='retry_rejected' " + inactive +
                        "AND json_type(payload,'$.rejected_route')='array'", protected)

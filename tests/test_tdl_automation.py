@@ -662,7 +662,9 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await queue.stop()
         queue._restore()
         self.assertTrue(queue.queue.empty())
+        self.assertTrue(forward_task(self.bot, edit.job_id)['can_retry_edit'])
         with patch.object(maps, 'get', return_value=999):
+            self.assertFalse(forward_task(self.bot, edit.job_id)['can_retry_edit'])
             with self.assertRaises(ValueError):
                 self.bot.retry_edit(edit.job_id)
         self.bot.retry_edit(edit.job_id)
@@ -696,6 +698,99 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(queue.journal.review(unknown.job_id))
         self.assertEqual(queue.journal.resolve_reviews([unknown.job_id]), 1)
 
+    async def test_new_edit_during_failure_notification_survives_with_its_own_job(self):
+        self.use_kurigram()
+        queue = self.bot.task_queue
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {35: 835}, 'tdl:42')
+
+        async def during_notice(*args, **kwargs):
+            await self.enqueue(self.event(35), edited=True)
+            await self.enqueue(self.event(35), edited=True)
+
+        self.bot.report_monitor_status = AsyncMock(side_effect=during_notice)
+        run = self.bot.tdl._run_command
+        run.side_effect = [(0, '{"actor":42}', ''), (1, '', 'no intent')]
+        await self.enqueue(self.event(35), edited=True)
+        queue.queue._queue[0].retries = 2
+        failed = await self.process()
+        self.assertIsNone(queue.journal.review(failed.job_id))
+        self.assertEqual(queue.queue.qsize(), 1)
+        run.side_effect = lambda cmd: ((0, '{"actor":42}', '') if cmd[-1] == 'relay-identity'
+                                       else self.reply(cmd, receipt=False))
+        unknown = await self.process()
+        self.assertNotEqual(failed.job_id, unknown.job_id)
+        self.assertEqual(queue.queue.qsize(), 1)
+        review = queue.journal.review(unknown.job_id)
+        self.assertEqual(review['auto_tdl_attempt']['edit_target'], 835)
+        self.assertFalse(review['retry_safe'])
+        await queue.stop()
+        queue._restore()
+        run.side_effect = self.reply
+        latest = await self.process()
+        self.assertEqual(latest.status, app.TaskStatus.COMPLETED)
+        self.assertNotEqual(latest.job_id, unknown.job_id)
+        self.assertTrue(queue.queue.empty())
+        self.assertEqual(queue.journal.review(unknown.job_id), review)
+
+    async def test_restart_during_edit_preflight_preserves_only_prior_uncertainty(self):
+        queue = self.bot.task_queue
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {35: 835, 36: 836}, 'tdl:42')
+        self.bot.report_monitor_status = AsyncMock()
+        for mid in (35, 36):
+            task = self.task([mid])
+            task.mode = 'monitor_edit'
+            task.retries = 2
+            task.verify_edit = mid == 36
+            relay_delivery.prepare_automatic_clone(self.bot, task, 42, {mid: 0}, edit_target=800 + mid)
+            queue.journal.save(task, 'sending')
+        queue._restore()
+        failed = await self.process()
+        unknown = await self.process()
+        self.assertTrue(forward_task(self.bot, failed.job_id)['can_retry_edit'])
+        self.assertFalse(forward_task(self.bot, unknown.job_id)['can_retry_edit'])
+        self.assertTrue(queue.journal.review(unknown.job_id)['verify_edit'])
+        self.bot.retry_edit(failed.job_id)
+        self.bot.tdl._run_command = AsyncMock(side_effect=self.reply)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.bot.tdl._run_command.assert_awaited_once()
+
+    async def test_retention_keeps_pending_and_retryable_edit_targets_until_manual_clear(self):
+        self.use_kurigram()
+        queue = self.bot.task_queue
+        maps = self.bot.monitor_message_map()
+        maps.remember(SOURCE, TARGET, {35: 835, 36: 836, 37: 837}, 'tdl:42')
+        with maps.db:
+            maps.db.execute('UPDATE monitor_messages SET confirmed_at=1')
+        self.bot.report_monitor_status = AsyncMock()
+        run = self.bot.tdl._run_command
+        run.side_effect = [(0, '{"actor":42}', ''), (1, '', 'no intent')]
+        await self.enqueue(self.event(35), edited=True)
+        queue.queue._queue[0].retries = 2
+        failed = await self.process()
+        queue.set_sync_interval(0, 600)
+        await self.enqueue(self.event(36), edited=True)
+        maps.set_retention_days(7, reset_schedule=True)
+        cleanup = asyncio.create_task(self.bot.monitor_cleanup_loop())
+        try:
+            async with asyncio.timeout(5):
+                while maps.get(SOURCE, 37, TARGET) is not None:
+                    if cleanup.done():
+                        cleanup.result()
+                    await asyncio.sleep(0.01)
+        finally:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+        self.assertEqual(maps.get(SOURCE, 36, TARGET), 836)
+        self.assertTrue(forward_task(self.bot, failed.job_id)['can_retry_edit'])
+        self.assertEqual(await self.bot.clear_monitor_mappings(), 2)
+        self.assertFalse(forward_task(self.bot, failed.job_id)['can_retry_edit'])
+        with self.assertRaises(ValueError):
+            self.bot.retry_edit(failed.job_id)
+        queue.set_sync_interval(0, 0)
+        await asyncio.wait_for(queue.queue.available.wait(), 3)
+        self.assertEqual((await self.process()).status, app.TaskStatus.FAILED)
+        self.assertIn('未同步', self.bot.report_monitor_status.await_args.args[0])
+
     async def test_older_edit_receipt_cannot_complete_a_newer_edit_after_restart(self):
         queue = self.bot.task_queue
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {27: 808}, 'tdl:42')
@@ -714,6 +809,31 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.bot.process_monitor_task(current)
         self.bot.tdl._run_command.assert_awaited_once()
         self.assertEqual(current.status, app.TaskStatus.COMPLETED)
+
+    async def test_interrupted_edit_keeps_missing_receipt_when_superseded_or_cancelled(self):
+        queue = self.bot.task_queue
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {35: 835, 36: 836}, 'tdl:42')
+        self.bot.report_monitor_status = AsyncMock()
+        interrupted = []
+        for mid in (35, 36):
+            task = self.task([mid])
+            task.mode = 'monitor_edit'
+            task.last_edit_at = 100
+            command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, {mid: 0}, edit_target=800 + mid)
+            self.reply(command, receipt=False)
+            queue.journal.save(task, 'sending')
+            interrupted.append(task.job_id)
+        latest = self.task([35])
+        latest.mode, latest.last_edit_at = 'monitor_edit', 200
+        queue.journal.save(latest)
+        queue._restore()
+        await self.enqueue(self.event(35), edited=True)
+        self.assertEqual((await self.process()).status, app.TaskStatus.UNCONFIRMED)
+        self.assertEqual([task.job_id for task in queue.queue._queue], [interrupted[1], latest.job_id])
+        queue._cancel_pending()
+        self.assertIsNone(queue.journal.review(latest.job_id))
+        for job, mid in zip(interrupted, (35, 36)):
+            self.assertEqual(queue.journal.review(job)['auto_tdl_attempt']['edit_target'], 800 + mid)
 
     async def test_stop_invalidates_inflight_difference_and_keeps_post_stop_work(self):
         queue = self.bot.task_queue
