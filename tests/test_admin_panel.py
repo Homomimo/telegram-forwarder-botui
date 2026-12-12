@@ -894,6 +894,34 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('每次可提交 1–20 条', self.page.raw_text)
         self.assertFalse(staging.recent(UID))
 
+    async def test_download_shutdown_with_locked_checkpoint_preserves_the_partial(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = self.bot.file_staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        self.client.get_messages.return_value = photo(7)
+        job = staging.enqueue_download(UID, link, plan=await staging.plan(link=link))
+        self.client.get_messages.return_value = [photo(7)]
+        started = asyncio.Event()
+
+        async def transfer(url, path, *, on_progress):
+            Path(path).write_bytes(b'half')
+            started.set()
+            await asyncio.Future()
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=transfer)
+        staging.start()
+        await asyncio.wait_for(started.wait(), 3)
+        with closing(staging.connect()) as lock:
+            part = staging._work_directory(lock, job) / '.7.part'
+            lock.execute('BEGIN IMMEDIATE')
+            await asyncio.wait_for(staging.stop(), 3)
+        restarted = FileStaging(self.bot, root, root)
+        restarted._recover_jobs()
+        restarted.control(UID, job, 'pause')
+        with self.assertRaisesRegex(ValueError, '已保留'):
+            restarted.control(UID, job, 'discard')
+        self.assertEqual(part.read_bytes(), b'half')
+
     async def test_download_worker_recovers_after_sqlite_lock(self):
         root = Path(self.bot.task_queue.journal.path).parent
         staging = self.bot.file_staging = FileStaging(self.bot, root, root)
@@ -1200,6 +1228,68 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old_file.read_bytes(), b'old bytes')
         self.assertEqual((root / f'relay-job-{job}' / name).read_bytes(), b'new-data')
         self.assertEqual(reopened.job(UID, job).state, 'done')
+
+    async def test_download_only_removes_owned_partials_even_when_they_exceed_the_plan(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        original = photo(7)
+        replacement = photo(7, media_id=8)
+        replacement.media.photo.sizes[0].size = 12
+        self.client.get_messages.return_value = original
+        plan = await staging.plan(link=link)
+
+        async def transfer(url, path, *, on_progress):
+            self.client.get_messages.return_value = [replacement]
+            Path(path).write_bytes(b'abcdefghijkl')
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=transfer)
+        for action in ('restart', 'discard'):
+            with self.subTest(action=action):
+                self.client.get_messages.return_value = [original]
+                job = staging.enqueue_download(UID, link, plan=plan)
+                with self.assertRaisesRegex(ValueError, '下载文件不完整'):
+                    await staging.download(job, plan)
+                with closing(staging.connect()) as db, db:
+                    part = staging._work_directory(db, job) / '.7.part'
+                    staging.finish(db, job, 'failed', '下载文件不完整')
+                self.assertEqual(part.stat().st_size, 12)
+                self.assertEqual(staging.job(UID, job).completed, 0)
+                staging = FileStaging(self.bot, root, root)
+                staging.control(UID, job, action)
+                self.assertFalse(part.exists())
+                if action == 'restart':
+                    await staging.download(job, staging.job(UID, job).plan)
+                    record = staging.get(f'{job}-7')
+                    self.assertEqual((record['size'], record['media_key']), (12, 'photo:8:False'))
+
+    async def test_download_preserves_unregistered_partial_on_resume_restart_and_discard(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        self.client.get_messages.return_value = photo(7)
+        plan = await staging.plan(link=link)
+        job = staging.enqueue_download(UID, link, plan=plan)
+        staging.control(UID, job, 'pause')
+        with closing(staging.connect()) as db:
+            working = staging._work_directory(db, job)
+        working.mkdir()
+        foreign = working / '.7.part'
+        foreign.write_bytes(b'host')
+        for action in ('discard', 'restart'):
+            with self.assertRaisesRegex(ValueError, r'\.7\.part.*已保留'):
+                staging.control(UID, job, action)
+        staging.control(UID, job, 'resume')
+        self.client.get_messages.return_value = [photo(7)]
+        with patch.object(self.bot.tdl, 'download_media', new_callable=AsyncMock) as transfer:
+            with self.assertRaisesRegex(ValueError, r'\.7\.part.*已保留'):
+                await staging.download(job, staging.job(UID, job).plan)
+            transfer.assert_not_awaited()
+        self.assertEqual(foreign.read_bytes(), b'host')
+        staging.control(UID, job, 'pause')
+        foreign.rename(root / 'kept')
+        self.assertEqual(staging.control(UID, job, 'restart'), job)
+        self.assertEqual((root / 'kept').read_bytes(), b'host')
 
     async def test_discard_failed_download_cleans_checkpoints_after_bot_and_web_confirmation(self):
         from console_http import Console
