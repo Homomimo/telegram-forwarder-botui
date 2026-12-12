@@ -194,6 +194,16 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bot.task_queue.queue.empty())
         self.bot.do_forward.assert_not_awaited()
 
+    async def test_listener_switch_requires_confirmation(self):
+        self.bot.listener_engine = 'kurigram'
+        self.bot.switch_listener = AsyncMock()
+        await self.text('/syncpace')
+        self.assertIn('Kurigram', self.page.raw_text)
+        await self.click('切换到 TDL 监听…')
+        self.bot.switch_listener.assert_not_awaited()
+        await self.click('确认切换')
+        self.bot.switch_listener.assert_awaited_once_with('tdl', 'kurigram')
+
     async def test_sync_pacing_command_and_channel_menu_open_same_panel_and_save(self):
         journal = self.bot.task_queue.journal
         other = TARGET + 1
@@ -1414,8 +1424,8 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('buttons', user.respond.await_args.kwargs)
         await self.text('/help')
         self.assertEqual(self.page.raw_text, app.HELP_MESSAGE_ADMIN)
-        self.assertIn('TDL 账号用于自动监听、复制、编辑同步和下载。', self.page.raw_text)
-        self.assertIn('Kurigram 用户会话用于手动转发和人工核对。', self.page.raw_text)
+        self.assertIn('TDL 账号用于自动复制、编辑同步和下载。', self.page.raw_text)
+        self.assertIn('Kurigram 用户会话默认监听新帖和编辑，也可用于手动转发和人工核对。', self.page.raw_text)
         self.assertIn('文件暂存区 → 下载记录', self.page.raw_text)
         self.assertIn('9. 处理队列和限流', self.page.raw_text)
         self.assertLessEqual(len(self.page.raw_text.encode('utf-16-le')) // 2, 4000)

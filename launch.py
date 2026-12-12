@@ -220,9 +220,13 @@ async def serve(data):
     except ValueError as exc:
         raise SystemExit(f"[启动/WebUI] {exc}") from None
     bot = core.TelegramBot()
+    bot.console_data = data
+    preference = data / 'listener.json'
+    bot.listener_engine = json.loads(preference.read_text('utf-8')) if preference.exists() else 'kurigram'
+    if bot.listener_engine not in ('kurigram', 'tdl'):
+        raise ValueError('listener.json 中的监听引擎无效')
     bot.tdl_monitor = TDLMonitor(bot, data)
     bot.register_monitor_events(bot.tdl_monitor, tdl=True)
-    bot.console_data = data
     if downloads := mounted_downloads():
         if not os.access(downloads, os.R_OK | os.W_OK | os.X_OK):
             raise SystemExit("/downloads 必须是 Bot 可读写的独立挂载目录")

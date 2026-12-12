@@ -52,6 +52,26 @@ type listenReply struct {
 	Retry  int         `json:"retry,omitempty"`
 }
 
+// Resolve the publishing session without registering an update handler.
+func NewRelayIdentity() *cobra.Command {
+	return &cobra.Command{
+		Use:    "relay-identity",
+		Short:  "Report the signed-in relay publisher",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return tRun(cmd.Context(), func(ctx context.Context, client *telegram.Client, kv storage.Storage) error {
+				manager := peers.Options{Storage: storage.NewPeers(kv)}.Build(client.API())
+				self, err := manager.Self(ctx)
+				if err != nil {
+					return err
+				}
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]int64{"actor": self.ID()})
+			})
+		},
+	}
+}
+
 func NewRelayListen() *cobra.Command {
 	return &cobra.Command{
 		Use:    "relay-listen",

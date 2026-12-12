@@ -45,7 +45,7 @@ def edit(file, before, after, count=1):
     path.write_text(text.replace(before, after), encoding='utf-8')
 
 
-edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayListen(),')
+edit('cmd/root.go', 'NewDownload(), NewForward(),', 'NewDownload(), NewForward(), NewRelayListen(), NewRelayIdentity(),')
 for file in ('pkg/tclient/tclient.go', 'core/tclient/tclient.go'):
     edit(file, '\tUpdateHandler    telegram.UpdateHandler\n',
          '\tUpdateHandler    telegram.UpdateHandler\n\tReportFloodWait bool\n')

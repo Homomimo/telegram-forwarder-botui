@@ -97,7 +97,7 @@ function accountCards() {
         i ? "kurigramLogin" : "tdlLogin",
         saved ? "重新扫码登录" : "扫码登录",
       );
-      return `<div class="authcard"><div class="cardhead"><span class="authmark">${i ? "KG" : "TD"}</span>${tag(saved ? "on" : "off", saved ? "会话已保存" : "未配置")}</div><h3>${i ? "Kurigram 用户会话" : "TDL 转发账号"}</h3><p class="hint">${i ? "用于手动任务的频道访问和发布。" : "用于自动监听、频道转发、编辑同步和文件下载。"}</p>${i ? "" : `<p class="note">监听状态：${esc(s.listener_status)}</p>`}${saved ? "<small>会话已保存不代表授权有效；失效后可重新扫码。</small>" : ""}<div class="card-actions">${action}</div></div>`;
+      return `<div class="authcard"><div class="cardhead"><span class="authmark">${i ? "KG" : "TD"}</span>${tag(saved ? "on" : "off", saved ? "会话已保存" : "未配置")}</div><h3>${i ? "Kurigram 用户会话" : "TDL 转发账号"}</h3><p class="hint">${i ? "默认监听新帖和编辑，也可用于手动转发。" : "负责自动发布、编辑同步和下载，也可切换为监听账号。"}</p>${s.listener_engine === (i ? "kurigram" : "tdl") ? `<p class="note">监听状态：${esc(s.listener_status)}</p>` : ""}${saved ? "<small>会话已保存不代表授权有效；失效后可重新扫码。</small>" : ""}<div class="card-actions">${action}</div></div>`;
     })
     .join("")}</div></section>`;
 }
@@ -371,7 +371,10 @@ function draw() {
     const intervals = Object.entries(config.sync_intervals).map(([target, seconds]) =>
       `<tr><td>${esc(channelLabel(target))}</td><td>${secondsLabel(seconds)}</td><td>${btn("syncInterval", "设置间隔", "", target)}</td></tr>`
     );
+    const nextListener = s.listener_engine === "kurigram" ? "TDL" : "Kurigram";
     body += card("自动同步",
+      (s.listener_engine ? `<div class="pair channel"><span>监听状态</span><div class="actions"><span>${esc(s.listener_status)}</span>${btn("switchListener", `切换到 ${nextListener} 监听`)}</div></div>` +
+        pair("发布与编辑", "TDL Clone") : "") +
       `<h3>频道发送间隔</h3><p class="hint">${syncSendHint}</p>` +
       table(["目标频道", "发送间隔", "操作"], intervals, "还没有设置目标频道。配置默认目标或频道配对后，就可以在这里设置发送间隔。") +
       `<h3>编辑等待时间</h3><div class="pair channel"><span>所有频道</span><div class="actions"><span>${secondsLabel(config.edit_window)}</span>${btn("editWindow", "设置编辑等待时间")}</div></div>` +
@@ -939,6 +942,16 @@ const handlers = {
   },
   addPair: () => editPair(),
   editPair,
+  switchListener: () => {
+    const previous = s.listener_engine;
+    const engine = previous === "kurigram" ? "tdl" : "kurigram";
+    const name = engine === "tdl" ? "TDL" : "Kurigram";
+    modal(`切换到 ${name} 监听`, "<p>新帖、编辑和断线补拉将由该账号监听，请确认它能读取所有源频道。已入队任务保留，发布与编辑仍由 TDL Clone 执行。</p>",
+      "确认切换", async () => {
+        await act("listener-engine", { engine, previous, confirmed: true });
+        notify("已切换监听引擎。");
+      });
+  },
   syncInterval: (id) => editSyncPacing(id),
   editWindow: () => editSyncPacing(),
   togglePair: (id) => confirmPair(id, "toggle"),
@@ -1153,7 +1166,7 @@ async function pollLogin(my, flow, title) {
         loginTicket = null;
         modal(
           title,
-          `<p>${esc(v.error || { done: title.includes("Kurigram") ? "会话已保存。" : "已授权。可在工作台设置中查看 TDL 监听状态。", expired: "登录已超时，请重新开始。", cancelled: "登录已取消。" }[v.phase])}</p>`,
+          `<p>${esc(v.error || { done: title.includes("Kurigram") ? "会话已保存。" : "已授权。可在自动同步设置中查看监听状态。", expired: "登录已超时，请重新开始。", cancelled: "登录已取消。" }[v.phase])}</p>`,
           null,
           null,
         );

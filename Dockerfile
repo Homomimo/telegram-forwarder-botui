@@ -14,7 +14,7 @@ COPY --from=tdl-source /build/tdl-source/ ./
 ENV CGO_ENABLED=0
 RUN go test ./cmd ./core/forwarder ./core/tclient \
     && GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false \
-        -ldflags '-s -w -X github.com/iyear/tdl/pkg/consts.Version=0.20.4-relay4' -o /out/tdl .
+        -ldflags '-s -w -X github.com/iyear/tdl/pkg/consts.Version=0.20.4-relay5' -o /out/tdl .
 
 FROM ${RELAY_RUNTIME}
 USER 0:0

@@ -50,6 +50,22 @@ test("a delayed channel preview cannot replace another setting", async () => {
   assert.equal(select("#fields").innerHTML, "user input");
 });
 
+test("listener switch confirms the displayed engine even if state refreshes", async () => {
+  const calls = [];
+  const { select, context } = loadWorkbench(async (url, options) => {
+    if (url !== "/api/listener-engine") return new Promise(() => {});
+    calls.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ ok: true }) };
+  });
+  vm.runInContext('notify = () => {}; refresh = async () => {}; s = { listener_engine: "kurigram" }; handlers.switchListener();', context);
+  assert.equal(select("#mt").textContent, "切换到 TDL 监听");
+  assert.match(select("#fields").innerHTML, /TDL Clone/);
+  assert.equal(calls.length, 0);
+  vm.runInContext('s.listener_engine = "tdl";', context);
+  await select("#form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls, [{ engine: "tdl", previous: "kurigram", confirmed: true }]);
+});
+
 test("queue cleanup previews selected counts before sending confirmation", async () => {
   const calls = [];
   const { select, context } = loadWorkbench(async (url, options) => {

@@ -237,6 +237,9 @@ class _PendingAlbum:
     expires_at: float = 0
 
 
+AUTOMATIC_CURSOR = 'automatic:shared'
+
+
 class RelayClient:
     def __init__(self, name, api_id, api_hash, *, session_string=None, workdir=None):
         self._client = _UpdateClient(
@@ -277,12 +280,22 @@ class RelayClient:
     def _watches_channel(self, channel):
         return not self._closing and self._watch_channel is not None and self._watch_channel(channel)
 
+    @property
+    def channel_listener(self):
+        if self._listener_role == 'automatic':
+            return AUTOMATIC_CURSOR
+        return f'{self._listener_role}:{self.account_id}' if self.account_id is not None else None
+
+    def album_caught_up(self, channel):
+        state = self._channel_updates.get((self.channel_listener, channel))
+        return self.is_connected() and state is not None and state.caught_up
+
     def resume_channel_updates(self, *, since=None):
         if self._closing or self._update_journal is None or self.account_id is None:
             return
         if self._cursor_restore is not None and not self._cursor_restore.done():
             return
-        listener = f'{self._listener_role}:{self.account_id}'
+        listener = self.channel_listener
         if since is None:
             since = self._startup_since
         if since is None:
@@ -322,7 +335,7 @@ class RelayClient:
         delay = 1
         while not self._closing:
             await asyncio.sleep(delay)
-            if self._closing or listener != f'{self._listener_role}:{self.account_id}':
+            if self._closing or listener != self.channel_listener:
                 return
             try:
                 self._resume_channel_updates(listener, since)
@@ -339,6 +352,8 @@ class RelayClient:
             state.recovery = asyncio.create_task(self._recover_channel(listener, channel, state))
 
     def _recovery_stop_date(self, channel):
+        if self._listener_role == 'automatic':
+            return self._update_journal.tdl_stop_date(channel)
         return None
 
     def _save_channel_pts(self, listener, channel, state, pts, post_id=0, *, finish_bootstrap=False):
@@ -410,8 +425,7 @@ class RelayClient:
     async def _receive_channel_update(self, channel, update, chats):
         if not self._watches_channel(channel):
             return
-        account = self.account_id
-        listener = f'{self._listener_role}:{account}' if account is not None else None
+        listener = self.channel_listener
         state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(None, cursor_loaded=listener is None))
         pts = update.pts
         if pts:
@@ -467,6 +481,8 @@ class RelayClient:
                     else:
                         applied = await self._dispatch_message(EventKind.NEW_MESSAGE, update.message, chats,
                                                                bootstrap_since=cutoff)
+                    if self._channel_updates.get((listener, channel)) is not state or not self._watches_channel(channel):
+                        return False
                     if applied is not False:
                         if pts <= state.stopped_through:
                             return False
@@ -650,7 +666,7 @@ class RelayClient:
                         after = await self._history_start_at_date(peer, state, top, history_since, stop_cursor)
                         if after is None:
                             continue
-                    review_gap = not after and history_since is None and self._listener_role == 'tdl'
+                    review_gap = not after and history_since is None and self._listener_role in ('tdl', 'automatic')
                     if after or history_since is not None or review_gap:
                         logger.info('补扫频道历史：监听=%s 来源=%s 消息=%s→%s', self._listener_role, channel, after, top)
                         if not await self._recover_channel_history(channel, state, peer, after, top, next_pts, stop_cursor,
@@ -762,8 +778,7 @@ class RelayClient:
                     or message.grouped_id is None or not message.post):
                 continue
             channel = message.peer_id.channel_id
-            account = self.account_id
-            listener = f'{self._listener_role}:{account}' if account is not None else None
+            listener = self.channel_listener
             state = self._channel_updates.get((listener, channel))
             if self._watch_channel is not None:
                 if not self._watches_channel(channel) or state is None or not state.cursor_loaded:
@@ -841,8 +856,14 @@ class RelayClient:
 
     async def _stop_channel_monitor(self):
         self._closing = True
+        await self.pause_channel_updates()
+
+    async def pause_channel_updates(self):
+        # Keep the user session available for manual work while the other listener runs.
         self._startup_since = None
-        recoveries = [state.recovery for state in self._channel_updates.values() if state.recovery is not None]
+        self._albums.clear()
+        recoveries = list(self._album_tasks)
+        recoveries.extend(state.recovery for state in self._channel_updates.values() if state.recovery is not None)
         if self._cursor_restore is not None:
             recoveries.append(self._cursor_restore)
             self._cursor_restore = None
