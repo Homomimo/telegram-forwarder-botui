@@ -151,6 +151,7 @@ class Console:
                 sources=bot.monitor_chat_ids,
                 pairing=bot.pairing_state(),
                 accounts=accounts.summary(self.data),
+                listener_engine=bot.listener_engine,
                 listener_status=bot.automatic_listener_status(),
             )
         if op in ('download-history', 'clear-download-history'):
@@ -218,6 +219,10 @@ class Console:
             return {'id': int(identifier) if action == 'pause' else result,
                     'state': result if action == 'pause' else 'pending'}
         check(queue.running and not bot._stopping, "Bot 队列尚未就绪")
+        if op == "listener-engine":
+            check(p.get("confirmed") is True, "请确认切换监听引擎")
+            await bot.switch_listener(p.get("engine"), p.get("previous"))
+            return {"ok": True}
         if op == "sync-pacing":
             target = numeric_channel(str(p["target"])) if "target" in p else 0
             check(type(p.get("previous")) is int, "请重新打开自动同步设置，核对当前值后再保存。")
@@ -617,7 +622,7 @@ class Handler(BaseHTTPRequestHandler):
                       else self.server.console.dispatch(self.path[5:], p))
             self.reply(200, result if self.path in HISTORY_WRITE_ERRORS or self.path in (
                 "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control",
-                "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/dismiss-placeholder-review",
+                "/api/listener-engine", "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/dismiss-placeholder-review",
                 "/api/queue-cleanup")
                        else {"id": result})
         except TimeoutError:

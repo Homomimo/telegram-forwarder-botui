@@ -40,7 +40,7 @@ from admin_panel import (
 from file_staging import size_label, tdl_transfer_bytes
 from queue_view import QUEUE_CLEANUP_LABELS, queue_excerpt, render_queue_status
 from task_journal import SyncWriteDeferred, TaskJournal
-from telegram_client import EventKind, FLOOD_WAIT, SERVER_ERRORS, MessageEvent, RelayClient, input_media
+from telegram_client import AUTOMATIC_CURSOR, EventKind, FLOOD_WAIT, SERVER_ERRORS, MessageEvent, RelayClient, input_media
 from monitor_clone import AlbumNotReady, read_members, media_key, source_posts, upload_batch, uploaded_media_key, publish_request, receipt_pairs
 
 # ─────────────────────────── Logging ───────────────────────────
@@ -774,7 +774,7 @@ class TaskQueue:
 
     async def read_album_snapshot(self, task, client, peer, *, expected=(), confirm_extra=False, reader=read_members):
         observed = self.observed_album_ids(task).union(expected)
-        if len(observed) < 2 and client is not self.bot.tdl_monitor:
+        if len(observed) < 2 and client is not self.bot.automatic_listener():
             raise AlbumNotReady('等待更多已观察的相册成员')
         posts = await reader(client, peer, sorted(observed), task.grouped_id)
         ids = [post.id for post in posts]
@@ -1770,8 +1770,8 @@ HELP_MESSAGE_ADMIN = """消息转发助手使用向导
 
 进入 WebUI 后，可在「工作台设置」扫码登录所需账号。
 
-• TDL 账号用于自动监听、复制、编辑同步和下载。请先确认这个账号已加入源频道，并有目标频道发帖权限。
-• Kurigram 用户会话用于手动转发和人工核对。
+• TDL 账号用于自动复制、编辑同步和下载。请先确认这个账号已加入源频道，并有目标频道发帖权限。
+• Kurigram 用户会话默认监听新帖和编辑，也可用于手动转发和人工核对。可在「频道管理 → 自动同步设置」切换到 TDL 监听。
 
 WebUI 和 Bot 共用设置，配置保存在 /data 数据卷中。
 
@@ -2859,6 +2859,10 @@ class TelegramBot:
         self.tdl = TDLDownloader()
         self.tdl_monitor = None
         self._tdl_monitor_task = None
+        self.listener_engine = None  # Standalone deployments retain the native Bot/user route.
+        self._listener_change = None
+        self._publisher_session = None
+        self._publisher_id = None
         self.target_chat_id: Optional[int] = TARGET_CHAT_ID
         self.monitor_chat_ids: list[int] = MONITOR_CHAT_IDS.copy()
         self.channel_pairs: dict[int, tuple[int, bool, int]] = {}  # source -> (target, enabled, since)
@@ -3188,7 +3192,12 @@ class TelegramBot:
         self.legacy_resumed_at = resumed_at
         self.legacy_source_since = legacy_since
         if newly_watched:
-            if self.tdl_monitor is not None:
+            if self.listener_engine:
+                self.prepare_listener_cursors(now)
+                listener = self.automatic_listener()
+                if listener is not None:
+                    listener.resume_channel_updates(since=now)
+            elif self.tdl_monitor is not None:
                 self.tdl_monitor.resume_channel_updates(since=now)
             else:
                 self.client.resume_channel_updates(since=now)
@@ -3219,7 +3228,9 @@ class TelegramBot:
             shown += 1
         if total > shown:
             lines.append(f"… 另有 {total - shown} 个；可在管理面板的「点选移除」中翻页查看。\n")
-        if self.is_user_monitor_active():
+        if self.listener_engine:
+            lines.append(f"\n监听客户端：{self.automatic_listener_status()}，发布与编辑：TDL Clone\n")
+        elif self.is_user_monitor_active():
             lines.append("\n监听客户端：用户账号与 Bot 同时接收，各自使用本账号的频道权限。\n")
         elif self.user_client:
             lines.append("\n监听客户端：Bot 回退监听（用户账号当前不可用）\n")
@@ -3275,7 +3286,67 @@ class TelegramBot:
     def is_user_monitor_active(self) -> bool:
         return self.user_monitor_running and self.user_client is not None and self.user_client.is_connected()
 
+    def automatic_listener(self):
+        if self._listener_change is not None:
+            return None
+        if self.listener_engine == 'kurigram':
+            return self.user_client if self.is_user_monitor_active() else None
+        return self.tdl_monitor
+
+    def prepare_listener_cursors(self, now):
+        journal = self.task_queue.journal
+        # Both engines consume the same channel PTS. Seed once from pre-upgrade listeners.
+        journal.seed_tdl_channel_cursors(AUTOMATIC_CURSOR)
+        routes = self._configured_monitor_routes(
+            self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs)
+        for source, (_, _, since) in routes.items():
+            if not self.strict_pairs:
+                since = max(self.legacy_resumed_at, self.legacy_source_since.get(source, 0))
+            journal.begin_channel_bootstrap(AUTOMATIC_CURSOR, source, min(now, since or now))
+
+    async def switch_listener(self, engine, previous):
+        if self.listener_engine is None or engine not in ('kurigram', 'tdl'):
+            raise ValueError('监听引擎无效。')
+        if previous != self.listener_engine or self._listener_change is not None:
+            raise ValueError('监听设置已变化，请刷新后重新确认。')
+        if self._stopping or not self.task_queue.running:
+            raise ValueError('队列尚未就绪，请稍后重试。')
+        if engine == self.listener_engine:
+            return
+        if engine == 'kurigram' and not self.is_user_monitor_active():
+            raise ValueError('请先在工作台登录 Kurigram 用户会话，等待连接成功后再切换。')
+        if engine == 'tdl' and not self.tdl_monitor.session.is_file():
+            raise ValueError('请先在工作台登录 TDL 转发账号。')
+        self.prepare_listener_cursors(int(time.time()))
+        accounts.private_write(self.console_data / 'listener.json', engine)
+        old = self.user_client if self.listener_engine == 'kurigram' else self.tdl_monitor
+        self.listener_engine = engine
+        # A WebUI timeout must not interrupt the handoff after the setting is saved.
+        self._listener_change = asyncio.create_task(self._replace_listener(old))
+        await asyncio.shield(self._listener_change)
+
+    async def _replace_listener(self, old):
+        try:
+            if self._tdl_monitor_task is not None:
+                self._tdl_monitor_task.cancel()
+                await asyncio.gather(self._tdl_monitor_task, return_exceptions=True)
+                self._tdl_monitor_task = None
+            elif old is not None:
+                await old.pause_channel_updates()
+        finally:
+            self._listener_change = None
+        if self._stopping:
+            return
+        if self.listener_engine == 'tdl':
+            self._tdl_monitor_task = asyncio.create_task(self.tdl_monitor.run())
+        elif self.is_user_monitor_active():
+            self.user_client.resume_channel_updates()
+
     def automatic_listener_status(self):
+        if self._listener_change is not None:
+            return '正在切换监听引擎'
+        if self.listener_engine == 'kurigram':
+            return 'Kurigram 已连接' if self.is_user_monitor_active() else 'Kurigram 等待授权或重连'
         if self.tdl_monitor is not None:
             return 'TDL 已连接' if self.tdl_monitor.is_connected() else 'TDL 等待授权或重连'
         return '用户会话已连接' if self.is_user_monitor_active() else '仅 Bot / 用户会话未连接'
@@ -3409,10 +3480,12 @@ class TelegramBot:
     def register_monitor_events(self, client: RelayClient, *, fallback: bool = False, tdl: bool = False) -> None:
         def selected():
             if self.tdl_monitor is not None:
-                return tdl and client.is_connected()
+                return client is self.automatic_listener() and client.is_connected()
             return fallback or (client is self.user_client and self.is_user_monitor_active())
 
         role = 'tdl' if tdl else 'bot' if fallback else 'user'
+        if self.listener_engine and not fallback:
+            role = 'automatic'
         client.watch_channels(lambda channel: not self._stopping and selected() and self.has_monitor_chat_id(channel),
                               self.task_queue.journal, role,
                               sources=lambda: self._configured_monitor_routes(
@@ -3502,7 +3575,10 @@ class TelegramBot:
 
     async def monitor_album_reader(self, task):
         if self.tdl_monitor is not None:
-            return self.tdl_monitor, await self.get_monitor_channel_peer(self.tdl_monitor, task.source_chat_id)
+            listener = self.automatic_listener()
+            if listener is None or not listener.is_connected():
+                raise MonitorPeerMissing('监听账号尚未连接')
+            return listener, await self.get_monitor_channel_peer(listener, task.source_chat_id)
         client, source, _ = await self.monitor_route(task)
         return client, source
 
@@ -3887,12 +3963,35 @@ class TelegramBot:
             delivery = Delivery('自动复制', '限流占位补齐', album=record['album'], job_id=task.job_id)
             await self.report_copy_success(task, delivery, pairs)
 
+    async def automatic_publisher_id(self):
+        """Called inside tdl_step, which also serializes session replacement."""
+        if self.listener_engine != 'kurigram':
+            return self.tdl_monitor.account_id
+        try:
+            session = self.tdl_monitor.session.stat()
+            identity = (session.st_dev, session.st_ino)
+            if identity == self._publisher_session:
+                return self._publisher_id
+            command = [self.tdl.tdl_path, '--reconnect-timeout', '0', 'relay-identity']
+            code, output, _ = await asyncio.wait_for(self.tdl._run_command(command), 20)
+            if code:
+                return None
+            payload = json.loads(output)
+            actor = payload.get('actor') if isinstance(payload, dict) else None
+            if type(actor) is not int or actor <= 0:
+                return None
+        except (OSError, ValueError, TDLNotStarted):
+            self._publisher_session = None
+            return None
+        self._publisher_session = identity
+        self._publisher_id = actor
+        return actor
+
     async def process_tdl_monitor_copy(self, task, delivery):
         queue = self.task_queue
         source, target = task.source_chat_id, task.target_chat_id
         whole_album = task.grouped_id is not None
-        actor = self.tdl_monitor.account_id
-        if actor is None:
+        if self.listener_engine != 'kurigram' and self.tdl_monitor.account_id is None:
             queue.defer_until(task, time.time() + 5, forwarding=True, reason='TDL 监听账号尚未连接')
             return
         if active := queue.active_copy(task):
@@ -3902,8 +4001,12 @@ class TelegramBot:
                 queue.defer_until(task, time.time() + 1, reason='同一源帖已有转发任务在处理')
             return
         if whole_album:
-            if not self.tdl_monitor.album_caught_up(source):
-                queue.defer_until(task, time.time() + 1, reason='TDL 正在补拉源频道更新，等待确认完整相册')
+            listener = self.automatic_listener()
+            if listener is None:
+                queue.defer_until(task, time.time() + 5, reason=self.automatic_listener_status())
+                return
+            if not listener.album_caught_up(source):
+                queue.defer_until(task, time.time() + 1, reason='正在补拉源频道更新，等待确认完整相册')
                 return
             client, peer = await self.monitor_album_reader(task)
             try:
@@ -3918,9 +4021,13 @@ class TelegramBot:
         else:
             ids = task.message_ids
         async with queue.tdl_step(task):
+            actor = await self.automatic_publisher_id()
+            if actor is None:
+                queue.defer_until(task, time.time() + 5, forwarding=True, reason='TDL 转发账号未就绪，等待授权或重连')
+                return
             async with self._monitor_db_lock:
-                if whole_album and not self.tdl_monitor.album_caught_up(source):
-                    queue.defer_until(task, time.time() + 1, reason='TDL 正在补拉源频道更新，等待确认完整相册')
+                if whole_album and (listener is not self.automatic_listener() or not listener.album_caught_up(source)):
+                    queue.defer_until(task, time.time() + 1, reason='正在补拉源频道更新，等待确认完整相册')
                     return
                 queue.check_sync_write(target, forwarding=True)
                 if queue.journal.boundary_review_for(source, target, ids, task.grouped_id):
@@ -3979,6 +4086,7 @@ class TelegramBot:
         except (OSError, relay_delivery.Uncertain) as exc:
             raise CopyOutcomeUnknown(str(exc)) from exc
         if pairs is None:
+            self._publisher_session = None
             async with self._monitor_db_lock:
                 self.monitor_message_map().release_rejected(source, target, reserved)
                 task.auto_tdl_attempt = None
@@ -4003,17 +4111,24 @@ class TelegramBot:
         await self.report_copy_success(task, delivery, pairs)
         task.status = TaskStatus.COMPLETED
 
-    async def process_tdl_monitor_edit(self, task, mapped, actor):
+    async def process_tdl_monitor_edit(self, task, mapped, sender_role):
         queue = self.task_queue
         if not task.auto_tdl_attempt:
             async with queue.tdl_step(task):
+                actor = await self.automatic_publisher_id()
+                if actor is None:
+                    queue.defer_until(task, time.time() + 5, forwarding=False, reason='TDL 转发账号未就绪，等待授权或重连')
+                    return
+                if not sender_role or sender_role.partition(':')[2] != str(actor):
+                    raise CopyOutcomeUnknown('历史目标帖由其他账号发布，需使用原账号核对编辑')
                 with queue.sync_edit(task):
                     command = relay_delivery.prepare_automatic_clone(
                         self, task, actor, dict.fromkeys(task.message_ids, 0), edit_target=mapped,
                     )
                     queue.journal.save(task, 'sending')
                     await self.tdl._run_command(command)
-        elif task.auto_tdl_attempt.get('edit_target') != mapped:
+        elif (task.auto_tdl_attempt.get('edit_target') != mapped or not sender_role
+              or sender_role.partition(':')[2] != str(task.auto_tdl_attempt.get('actor'))):
             raise CopyOutcomeUnknown('TDL 编辑对应的目标帖已变化')
         try:
             pairs = relay_delivery.recover_automatic_clone(self, task)
@@ -4026,6 +4141,7 @@ class TelegramBot:
         except (OSError, relay_delivery.Uncertain) as exc:
             raise CopyOutcomeUnknown('TDL 原地编辑未获确认，不另发新帖') from exc
         if pairs is None:
+            self._publisher_session = None
             task.auto_tdl_attempt = None
             task.send_started = False
             if task.retries < 2:
@@ -4078,17 +4194,9 @@ class TelegramBot:
                 # 出队后取源帖最新版本，避免较旧的编辑事件覆盖新的正文或媒体。
                 if self.tdl_monitor is not None or (sender_role and sender_role.startswith('tdl:')):
                     if self.tdl_monitor is not None:
-                        actor = self.tdl_monitor.account_id
-                        if actor is None:
-                            self.task_queue.defer_until(task, time.time() + 5, forwarding=False,
-                                                        reason='TDL 监听账号尚未连接')
-                            return
-                        if not sender_role or sender_role.partition(':')[2] != str(actor):
-                            raise CopyOutcomeUnknown('历史目标帖由其他账号发布，需使用原账号核对编辑')
-                        await self.process_tdl_monitor_edit(task, mapped, actor)
+                        await self.process_tdl_monitor_edit(task, mapped, sender_role)
                         return
-                    else:
-                        actor = sender_role[4:]
+                    actor = sender_role[4:]
                     try:
                         async with self.task_queue.tdl_step(task):
                             with self.task_queue.sync_edit(task):
@@ -4439,7 +4547,7 @@ class TelegramBot:
 
     def prepare_user_monitor(self, *, saved_credentials=...):
         if not USER_MONITOR_ENABLED:
-            logger.info('[启动/用户监听] USER_MONITOR_ENABLED 已关闭，使用 Bot 监听')
+            logger.info('[启动/用户监听] USER_MONITOR_ENABLED 已关闭')
             return
         saved = self.console_data / 'accounts' / 'kurigram.json' if self.console_data else None
         api_id, api_hash = API_ID, API_HASH
@@ -4454,7 +4562,7 @@ class TelegramBot:
             logger.info('[启动/用户监听] 使用文件会话；正在验证登录状态')
             session = None
         else:
-            logger.info('[启动/用户监听] 未配置用户会话，使用 Bot 监听')
+            logger.info('[启动/用户监听] 未配置用户会话')
             return
         name, workdir = 'relay-user', None
         if session is None:
@@ -4467,7 +4575,9 @@ class TelegramBot:
         @client.on(EventKind.NEW_MESSAGE)
         async def user_monitor_handler(event):
             try:
-                if self.tdl_monitor is None and event.client is self.user_client and self.is_user_monitor_active():
+                if self.tdl_monitor is not None and client is not self.automatic_listener():
+                    return
+                if event.client is self.user_client and self.is_user_monitor_active():
                     return await self.enqueue_monitor_post(event, [event.message], album_member=event.message.grouped_id is not None)
             except Exception as e:
                 logger.error(f"用户账号监听消息处理异常: {e}", exc_info=True)
@@ -4480,10 +4590,12 @@ class TelegramBot:
         try:
             client = self.prepare_user_monitor()
         except Exception as exc:
-            logger.warning("用户 session 初始化失败（%s），回退到 Bot 监听", type(exc).__name__)
-            await self.notify_admins("⚠️ 用户 session 无效或无法读取，已回退到 Bot 监听。")
+            logger.warning("用户 session 初始化失败（%s）", type(exc).__name__)
+            await self.notify_admins("⚠️ 用户 session 无效或无法读取，请检查 Kurigram 用户会话。")
             return
         if client is None:
+            if self.listener_engine == 'kurigram':
+                await self.notify_admins('⚠️ 自动监听尚未启动。请启用并登录 Kurigram 用户会话，或在自动同步设置中切换到 TDL 监听。')
             return
         self.user_client = client
         retry_after = await self._connect_user_monitor(client, initial=True)
@@ -4502,25 +4614,25 @@ class TelegramBot:
             me = await self.user_monitor_identity(client)
             if me is not None and me.is_bot:
                 logger.warning('用户监听会话属于 Bot，未作为用户账号启用')
-                await self.notify_admins('⚠️ 用户监听会话属于 Bot，请使用用户账号重新生成；继续使用 Bot 监听。')
+                await self.notify_admins('⚠️ 用户监听会话属于 Bot，请使用用户账号重新生成。')
             elif me is not None:
                 self.user_monitor_running = True
                 client.resume_channel_updates()
-                logger.info("用户账号监听已启动：会话已授权")
+                logger.info("Kurigram 用户会话已授权并连接")
                 if not initial:
-                    await self.notify_admins("✅ 用户账号监听已恢复，已从仅 Bot 监听切回双账号监听。")
+                    await self.notify_admins("✅ Kurigram 用户会话已恢复。")
                 return None
             else:
-                logger.warning('用户会话未授权或已失效；继续使用 Bot 监听')
-                await self.notify_admins("⚠️ 用户 session 未授权或已失效，请更换并重启；继续使用 Bot 监听。")
+                logger.warning('用户会话未授权或已失效')
+                await self.notify_admins("⚠️ Kurigram 用户会话未授权或已失效，请重新登录。")
         except (ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror, *SERVER_ERRORS, *FLOOD_WAIT) as exc:
             retry_after = max(USER_MONITOR_RETRY_SECONDS, (getattr(exc, 'seconds', None) or 0))
             logger.warning("用户监听连接暂时失败（%s），%d 秒后重试", type(exc).__name__, retry_after)
             if initial:
-                await self.notify_admins("⚠️ 用户账号监听暂时无法连接，已回退到 Bot 监听，将自动重试。")
+                await self.notify_admins("⚠️ Kurigram 用户会话暂时无法连接，将自动重试。")
         except Exception as exc:
-            logger.error("用户账号监听连接失败（%s），继续使用 Bot 监听", type(exc).__name__)
-            await self.notify_admins("⚠️ 用户账号监听失败，请检查 session 并重启；继续使用 Bot 监听。")
+            logger.error("用户账号监听连接失败（%s）", type(exc).__name__)
+            await self.notify_admins("⚠️ Kurigram 用户会话连接失败，请检查 session 并重启。")
         await self._disconnect_user_monitor(client)
         return retry_after
 
@@ -4539,7 +4651,7 @@ class TelegramBot:
                 except Exception as exc:
                     logger.warning("用户监听连接终止：%s", type(exc).__name__)
                 self.user_monitor_running = False
-                await self.notify_admins("⚠️ 用户账号监听已断开，已回退到 Bot 监听。")
+                await self.notify_admins("⚠️ Kurigram 用户会话已断开，将自动重试。")
                 await self._disconnect_user_monitor(client)
                 delay = USER_MONITOR_RETRY_SECONDS
             elif retry_after is None:
@@ -5348,6 +5460,8 @@ class TelegramBot:
         started = time.monotonic()
         self._stopping = False
         self._startup_phase = '配置'
+        if self.listener_engine:
+            self.prepare_listener_cursors(int(time.time()))
         self._log_startup_settings()
         self._startup_phase = 'Bot 登录'
         if not self._bot_handlers_registered:
@@ -5362,7 +5476,7 @@ class TelegramBot:
         self._startup_phase = '队列恢复'
         logger.info('[启动/队列] 正在恢复持久化任务')
         await self.task_queue.start()
-        if self.tdl_monitor is not None:
+        if self.tdl_monitor is not None and self.listener_engine != 'kurigram':
             self._tdl_monitor_task = asyncio.create_task(self.tdl_monitor.run())
         if self._monitor_cleanup_task is None:
             self._monitor_cleanup_task = asyncio.create_task(self.monitor_cleanup_loop())
@@ -5394,7 +5508,7 @@ class TelegramBot:
             sync = '源频道与目标相同，跳过复制'
         else:
             sync = '等待源频道更新'
-        listener = 'TDL' if self.tdl_monitor is not None else 'Bot + 用户账号' if self.is_user_monitor_active() else '仅 Bot'
+        listener = self.automatic_listener_status()
         logger.info('[启动/就绪] Bot 已启动，开始接收更新；监听客户端=%s；自动同步=%s；管理员面板成功 %d/%d；启动耗时 %.2f 秒',
                     listener, sync, notified, len(ADMIN_IDS), time.monotonic() - started)
 
@@ -5403,6 +5517,8 @@ class TelegramBot:
 
     async def stop(self) -> None:
         self.begin_shutdown()
+        if self._listener_change is not None:
+            await asyncio.gather(self._listener_change, return_exceptions=True)
         if self._tdl_monitor_task is not None:
             self._tdl_monitor_task.cancel()
             await asyncio.gather(self._tdl_monitor_task, return_exceptions=True)

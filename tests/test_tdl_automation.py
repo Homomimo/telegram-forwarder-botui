@@ -13,7 +13,8 @@ import relay_delivery
 from bot_fixture import MonitorHarness, SOURCE, TARGET, app
 from queue_view import forward_task, render_queue_status, unified_queue
 from tdl_monitor import TDLMonitor
-from telegram_client import _ChannelUpdates
+from console_http import Console
+from telegram_client import AUTOMATIC_CURSOR, RelayClient, _ChannelUpdates
 
 
 class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
@@ -56,6 +57,115 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                             "operation": "edit" if edit_target else "send"}) + "\n"
                 for mid in ids), "ascii")
         return 0, "", ""
+
+    def use_kurigram(self):
+        self.bot.listener_engine = 'kurigram'
+        self.monitor._actor = None
+        self.bot.register_monitor_events(self.monitor, tdl=True)
+        self.monitor.session.parent.mkdir(parents=True)
+        self.monitor.session.touch()
+        user = RelayClient.__new__(RelayClient)
+        user._init_channel_monitor()
+        user._client = SimpleNamespace(me=SimpleNamespace(id=77), is_connected=True)
+        user.disconnect = AsyncMock()
+        with patch.multiple(app, USER_MONITOR_ENABLED=True, RelayClient=lambda *a, **kw: user):
+            self.bot.user_client = self.bot.prepare_user_monitor(saved_credentials=(1, 'hash', 'session'))
+        self.bot.user_monitor_running = True
+        self.bot.task_queue._restore()
+
+        def run(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            return self.reply(command)
+
+        self.bot.tdl._run_command = AsyncMock(side_effect=run)
+        return user
+
+    async def test_kurigram_post_and_edit_use_the_tdl_publisher(self):
+        user = self.use_kurigram()
+        journal = self.bot.task_queue.journal
+        journal.save_channel_pts(AUTOMATIC_CURSOR, SOURCE, 10, 20)
+        message = app.types.Message(id=21, peer_id=app.types.PeerChannel(channel_id=SOURCE),
+                                    post=True, message='original', date=40)
+        new = app.types.UpdateNewChannelMessage(message=message, pts=11, pts_count=1)
+        await user._receive_channel_update(SOURCE, new, {})
+        await user._receive_channel_update(SOURCE, new, {})
+        self.assertEqual(self.bot.task_queue.queue.qsize(), 1)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.bot.monitor_message_map().sender_role(SOURCE, 21, TARGET), 'tdl:42')
+        message.edit_date = 42
+        message.message = 'updated'
+        edit = app.types.UpdateEditChannelMessage(message=message, pts=12, pts_count=1)
+        await user._receive_channel_update(SOURCE, edit, {})
+        self.assertEqual(journal.channel_pts(AUTOMATIC_CURSOR, SOURCE), 12)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(self.bot.tdl._run_command.await_count, 3)
+        command = self.bot.tdl._run_command.await_args.args[0]
+        self.assertEqual(command[command.index('--relay-edit-target') + 1], '721')
+
+        replacement = self.monitor.session.with_suffix('.new')
+        replacement.touch()
+        replacement.replace(self.monitor.session)
+        self.bot.tdl._run_command = AsyncMock(return_value=(0, '{"actor":77}', ''))
+        edit.pts = 13
+        await user._receive_channel_update(SOURCE, edit, {})
+        self.assertEqual((await self.process()).status, app.TaskStatus.UNCONFIRMED)
+        self.bot.tdl._run_command.assert_awaited_once()
+        self.assertEqual(self.bot.tdl._run_command.await_args.args[0][-1], 'relay-identity')
+
+    async def test_unavailable_tdl_publisher_defers_before_reserving_a_copy(self):
+        self.use_kurigram()
+        self.bot.tdl._run_command = AsyncMock(return_value=(0, '{}', ''))
+        task = self.task([28])
+        await self.bot.process_monitor_task(task)
+        self.assertIsNone(task.auto_tdl_attempt)
+        self.assertIn('TDL 转发账号未就绪', forward_task(self.bot, task.job_id)['progress'])
+        self.assertEqual(self.bot.monitor_message_map().copy_state(SOURCE, 28, TARGET), app.TaskStatus.PENDING)
+
+    async def test_kurigram_reads_album_without_tdl_listener(self):
+        user = self.use_kurigram()
+        event = self.event(21, 22, album=99)
+        user.get_input_entity = event.get_input_chat
+        user.get_messages = AsyncMock(return_value=event.messages)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        task = self.task([21, 22], album=99)
+        await self.bot.process_monitor_task(task)
+        self.assertEqual(task.status, app.TaskStatus.COMPLETED)
+        user.get_messages.assert_awaited()
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 22, TARGET), 722)
+
+    async def test_listener_switch_keeps_progress_and_rejects_stale_confirmation(self):
+        user = self.use_kurigram()
+        queue = self.bot.task_queue
+        queue.running = True
+        queue.journal.save_channel_pts('tdl:42', SOURCE, 10, 20)
+        self.bot.prepare_listener_cursors(100)
+        self.assertEqual(queue.journal.channel_pts(user.channel_listener, SOURCE), 10)
+        queue.journal.save_channel_pts(user.channel_listener, SOURCE, 11, 21)
+        self.monitor.run = asyncio.Event().wait
+        console = Console(self.bot, app, self.bot.console_data)
+        request = dict(engine='tdl', previous='kurigram', confirmed=True)
+        with self.assertRaises(ValueError):
+            await console.command('listener-engine', dict(request, confirmed=False))
+        with patch.object(self.monitor, 'session', self.monitor.session.with_suffix('.missing')):
+            with self.assertRaisesRegex(ValueError, '登录 TDL'):
+                await console.command('listener-engine', request)
+        self.assertTrue(user._watches_channel(SOURCE))
+        await console.command('listener-engine', request)
+        self.monitor._actor = 42
+        self.assertFalse(user._watches_channel(SOURCE))
+        self.assertTrue(self.monitor._watches_channel(SOURCE))
+        self.assertEqual(queue.journal.channel_pts(self.monitor.channel_listener, SOURCE), 11)
+        self.assertEqual(json.loads((self.bot.console_data / 'listener.json').read_text()), 'tdl')
+        with self.assertRaises(ValueError):
+            await console.command('listener-engine', request)
+        queue.journal.save_channel_pts(self.monitor.channel_listener, SOURCE, 12, 22)
+        with patch.object(user, 'resume_channel_updates') as resume:
+            await self.bot.switch_listener('kurigram', 'tdl')
+            resume.assert_called_once()
+        self.assertTrue(user._watches_channel(SOURCE))
+        self.assertFalse(self.monitor._watches_channel(SOURCE))
+        self.assertEqual(queue.journal.channel_pts(user.channel_listener, SOURCE), 12)
 
     async def test_catchup_queues_new_post_and_edit_from_tdl_pages(self):
         queue = self.bot.task_queue

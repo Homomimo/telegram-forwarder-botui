@@ -42,10 +42,6 @@ class TDLMonitor(RelayClient):
     def watched_sources(self):
         return tuple(self._watch_sources())
 
-    def album_caught_up(self, source):
-        state = self._channel_updates.get((f'tdl:{self.account_id}', source))
-        return self.is_connected() and state is not None and state.caught_up
-
     def resume_channel_updates(self, *, since=None):
         if since is not None:
             for source in self.watched_sources():
@@ -53,7 +49,8 @@ class TDLMonitor(RelayClient):
                     configured = self.bot.channel_pairs[source][2]
                 else:
                     configured = max(self.bot.legacy_resumed_at, self.bot.legacy_source_since.get(source, 0))
-                self._update_journal.begin_channel_bootstrap('tdl:pending', source, min(since, configured or since))
+                listener = self.channel_listener if self._listener_role == 'automatic' else 'tdl:pending'
+                self._update_journal.begin_channel_bootstrap(listener, source, min(since, configured or since))
         super().resume_channel_updates(since=since)
 
     def cancel_channel_updates(self, stops):
@@ -170,7 +167,7 @@ class TDLMonitor(RelayClient):
             if "ready" in message:
                 self._actor = int(message["ready"])
                 self._closing = False
-                self._update_journal.seed_tdl_channel_cursors(f"tdl:{self._actor}")
+                self._update_journal.seed_tdl_channel_cursors(self.channel_listener)
                 self.resume_channel_updates()
                 logger.info("[TDL 监听] TDL 会话已就绪")
             elif "wake" in message:
@@ -178,7 +175,7 @@ class TDLMonitor(RelayClient):
                 if not source:
                     self.resume_channel_updates()
                 elif self._watches_channel(source):
-                    listener = f"tdl:{self._actor}"
+                    listener = self.channel_listener
                     if state := self._channel_updates.get((listener, source)):
                         self._start_channel_recovery(listener, source, state)
                     else:

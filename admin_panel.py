@@ -502,7 +502,7 @@ class AdminPanel:
             action = 'channels'
         s.in_channels = (action in ('channels', 'monitor', 'input:target', 'input:add', 'syncpace')
                          or action.startswith(('pairs:', 'pair:', 'remove:', 'del:', 'syncpace:',
-                                               'syncpace-targets:', 'syncpace-edit:')))
+                                               'syncpace-targets:', 'syncpace-edit:', 'listener:')))
         if action in ('home', 'cancel'):
             s.start_link = ''
             await self._screen(s, *self.home_view(), replace=s.result_receipt)
@@ -551,6 +551,14 @@ class AdminPanel:
             await self._mapping_retention_input(s, int(action.split(':')[1]))
         elif action == 'channels':
             await self._channels_view(s)
+        elif action in ('listener:tdl', 'listener:kurigram'):
+            engine = action.partition(':')[2]
+            name = 'TDL' if engine == 'tdl' else 'Kurigram'
+            await self._confirm(
+                s, ('listener', engine, self.bot.listener_engine),
+                f'切换到 {name} 监听新帖、编辑和补拉更新？已入队任务保留，发布与编辑仍由 TDL Clone 执行。',
+                ok_label='确认切换', cancel_action='syncpace',
+            )
         elif action == 'syncpace' or action.startswith('syncpace:'):
             await self._sync_pacing_settings(s, int(action.partition(':')[2] or 0))
         elif action.startswith('syncpace-targets:'):
@@ -620,7 +628,15 @@ class AdminPanel:
             name = self.bot.channel_label(target, name_limit=28)
             seconds = sync_pacing_value(self.journal.sync_pacing(target)[0])
             intervals.append(f'• {name}　{seconds}')
-        lines = ['自动同步设置', '', '频道发送间隔', *(intervals or ['还没有设置目标频道'])]
+        lines = ['自动同步设置']
+        listener_rows = []
+        if self.bot.listener_engine:
+            lines.extend(('', f'监听状态：{self.bot.automatic_listener_status()}', '发布与编辑：TDL Clone'))
+            if self.bot.listener_engine == 'kurigram':
+                listener_rows.append([('切换到 TDL 监听…', 'listener:tdl')])
+            else:
+                listener_rows.append([('切换到 Kurigram 监听…', 'listener:kurigram')])
+        lines.extend(('', '频道发送间隔', *(intervals or ['还没有设置目标频道'])))
         nav = []
         if page > 0:
             nav.append(('上一页', f'syncpace:{page - 1}'))
@@ -635,6 +651,7 @@ class AdminPanel:
             lines.extend(('', notice))
         await self._screen(s, '\n'.join(lines), [
             *([nav] if nav else []),
+            *listener_rows,
             [('设置频道发送间隔', 'syncpace-targets:0')],
             [('设置编辑等待时间', f'syncpace-edit:0:{page}')],
             [('返回频道管理', 'channels')],
@@ -1812,6 +1829,16 @@ class AdminPanel:
             await result('配置已改变或操作已失效。未执行，请重新开始。')
             return
         s.command, s.expires = (), 0
+        if cmd[0] == 'listener':
+            try:
+                await self.bot.switch_listener(cmd[1], cmd[2])
+                notice = '已切换监听引擎。'
+            except ValueError as exc:
+                notice = str(exc)
+            except (OSError, sqlite3.Error):
+                notice = '监听设置保存失败，请检查数据卷。'
+            await self._sync_pacing_settings(s, notice=notice)
+            return
         if cmd[0] == 'placeholder-config':
             target, enabled = map(int, cmd[1:])
             if target not in self.bot.placeholder_targets():

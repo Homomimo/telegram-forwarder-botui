@@ -415,9 +415,6 @@ class ReviewPlaceholders:
         queue = self.bot.task_queue
         attempt = record.get('auto_tdl_attempt')
         if not attempt:
-            actor = self.bot.tdl_monitor.account_id
-            if actor is None:
-                raise SyncWriteDeferred(time.time() + 5)
             client, target = await self.original_publisher(record)
             current = await client.get_messages(target, ids=record['mid'])
             if not current or current.raw_text != marker_text(record['job']) or media_key(current) != 'text':
@@ -425,7 +422,8 @@ class ReviewPlaceholders:
             ids = record['members']
             observed = None
             if record['album']:
-                if not self.bot.tdl_monitor.album_caught_up(record['source']):
+                listener = self.bot.automatic_listener()
+                if listener is None or not listener.album_caught_up(record['source']):
                     raise SyncWriteDeferred(time.time() + 1)
                 queue.require_album_boundary_confirmation(task, ids)
                 reader, peer = await self.bot.monitor_album_reader(task)
@@ -441,8 +439,11 @@ class ReviewPlaceholders:
                 if state == 'completed' or (mid not in record['members'] and state != 'pending'):
                     raise ValueError('已有送达或待核对成员，请核对目标频道。')
             async with queue.tdl_step(task):
+                actor = await self.bot.automatic_publisher_id()
+                if actor is None:
+                    raise SyncWriteDeferred(time.time() + 5)
                 if record['album']:
-                    if not self.bot.tdl_monitor.album_caught_up(record['source']):
+                    if listener is not self.bot.automatic_listener() or not listener.album_caught_up(record['source']):
                         raise SyncWriteDeferred(time.time() + 1)
                     queue.require_album_boundary_confirmation(task, ids)
                     if queue.observed_album_ids(task).union(record['members']) != observed:
