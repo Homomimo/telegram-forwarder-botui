@@ -508,7 +508,10 @@ class TaskJournal:
 
     def resolve_reviews(self, ids=None, *, current_id=None, missing=None) -> int:
         """Acknowledge review rows only; never change delivery intents or mappings."""
-        delete = "DELETE FROM jobs WHERE state='review' AND id IS NOT ? "
+        # A temporary read/flush failure still has a background receipt reader.
+        # Keep its only durable evidence, even for /queue done all.
+        delete = ("DELETE FROM jobs WHERE state='review' AND id IS NOT ? "
+                  "AND json_type(payload,'$.manual_meta.tdl_attempt') IS NOT 'object' ")
         if self.ordered:
             delete += "AND json_extract(payload,'$.mode')!='monitor_copy' "
         skipped = []

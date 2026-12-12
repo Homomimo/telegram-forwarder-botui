@@ -16,6 +16,8 @@ from tdl_monitor import TDLMonitor
 from console_http import Console
 from telegram_client import AUTOMATIC_CURSOR, RelayClient, _ChannelUpdates
 
+ForwardLog = app.ForwardLog
+
 
 class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -474,6 +476,7 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.bot.tdl._run_command.assert_awaited_once()
 
     async def test_restart_recovers_confirmed_target_ids_from_disk(self):
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
         task = self.task([26])
         reserved = {26: 123}
         command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, reserved)
@@ -485,6 +488,42 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         queue._restore()
         self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 26, TARGET), 726)
         self.bot.tdl._run_command.assert_not_awaited()
+        history, count = log.dashboard_history(0)
+        self.assertEqual(count, 1)
+        self.assertEqual(dict(history[0]['members']), {26: 726})
+        log.confirm_copy(task, {26: 726}, '回执恢复', received_at=time.time())
+        self.assertTrue(await asyncio.to_thread(log.flush))
+        self.assertEqual(len(ForwardLog(log.log_file).get_all()), 1)
+
+    async def test_bound_copy_reconciles_original_history_and_never_revives_cleared_rows(self):
+        self.use_kurigram()
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        self.bot.report_monitor_status = AsyncMock()
+        run = self.bot.tdl._run_command
+        run.side_effect = lambda cmd: ((0, '{"actor":42}', '') if cmd[-1] == 'relay-identity'
+                                       else self.reply(cmd, receipt=False))
+        await self.enqueue(self.event(45))
+        failed = await self.process()
+        review = self.bot.review_copy_task(failed.job_id)
+        before, total = log.dashboard_history(0)
+        self.assertEqual(total, 0)
+        self.assertTrue(before[0]['unconfirmed'])
+        verified = dict(actor=42, group=0, source=45, target=745, date=int(time.time()),
+                        source_key='text', target_key='text', to=TARGET, **{'from': SOURCE})
+        run.side_effect = None
+        run.return_value = (0, json.dumps(verified), '')
+        await self.bot.delivery_review.bind(review, 745)
+        after, total = log.dashboard_history(0)
+        self.assertEqual(total, 1)
+        confirmed, = after
+        self.assertNotIn('unconfirmed', confirmed)
+        self.assertEqual((confirmed['id'], confirmed['timestamp']), (before[0]['id'], before[0]['timestamp']))
+        self.assertEqual(dict(confirmed['members']), {45: 745})
+        self.assertIn('管理员核验', confirmed['route'])
+        self.assertEqual(log.dashboard_history(int(confirmed['timestamp']) + 1)[1], 0)
+        self.assertTrue(await asyncio.to_thread(log.clear))
+        log.confirm_copy(review, {45: 745}, '管理员核验')
+        self.assertEqual(log.get_all(), [])
 
     async def test_edit_uses_original_target_and_tdl_account(self):
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {27: 808}, 'tdl:42')

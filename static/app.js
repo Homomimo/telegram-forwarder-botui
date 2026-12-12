@@ -533,9 +533,9 @@ function telegramTaskLink(value) {
 const downloadTimestamp = (value) => value ? new Date(value * 1000).toLocaleString() : "未记录";
 
 async function queueDetail(key, inHistory = false, background = false) {
-  if (background && (!liveDetail || liveDetail.busy || !$("#dlg").open)) return;
-  if (background) liveDetail.busy = true;
-  else liveDetail = null;
+  if (background && (liveDetail?.key !== key || liveDetail.busy || !$("#dlg").open)) return;
+  // Keep polling the visible drawer if a request for its replacement fails.
+  if (liveDetail) liveDetail.busy = true;
   const [type, id] = key.split(":");
   const epoch = authEpoch, request = ++queueDetailRequest;
   const origin = page, revision = modalRevision;
@@ -565,7 +565,7 @@ async function queueDetail(key, inHistory = false, background = false) {
       } else if (item.bucket === "review") {
         if (item.confirmed != null) content += pair("已确认送达", `${item.confirmed}/${item.count} 条`);
         if (item.target_url) content += pair("核对位置", "打开目标频道", telegramTaskLink(item.target_url));
-        if (!item.can_retry_edit) content += "<p>请到目标频道核对投递结果。</p>";
+        if (!item.can_retry_edit && !item.recovering_receipt) content += "<p>请到目标频道核对投递结果。</p>";
         content += (item.target_posts || []).map((url) => pair("已确认目标帖", url, telegramTaskLink(url))).join("");
         if (item.resolution_hint) content += `<p>${esc(item.resolution_hint)}</p>`;
         const controls = [];
@@ -611,7 +611,7 @@ async function queueDetail(key, inHistory = false, background = false) {
     if (!inHistory) liveDetail = { key, content, state: item.state, busy: false };
   } catch (error) {
     if (!isCurrent()) return;
-    if (background && liveDetail) liveDetail.busy = false;
+    if (liveDetail) liveDetail.busy = false;
     const message = error.message || "任务详情暂不可用";
     if ($("#dlg").open) $("#error").textContent = message;
     else notify(message);
@@ -1305,9 +1305,16 @@ const handlers = {
     const ownsDrawer = () => request === queueDetailRequest && revision === modalRevision && epoch === authEpoch &&
       page === origin && $("#dlg").open;
     // An in-flight poll belongs to the state before this action.
-    if (liveDetail) liveDetail.busy = true;
+    if (liveDetail) {
+      liveDetail.busy = true;
+      // A failed follow-up read must not leave stale controls actionable.
+      liveDetail.content = null;
+      for (const button of $("#fields").querySelectorAll('[data-act="queueDownload"]')) button.disabled = true;
+    }
     return act("download-control", { action, id }).then(() => {
-      if (ownsDrawer()) return queueDetail("download:" + id);
+      if (!ownsDrawer() || !liveDetail) return;
+      liveDetail.busy = false;
+      return queueDetail(liveDetail.key, false, true);
     }).catch((error) => {
       if (!ownsDrawer()) return;
       if (liveDetail) liveDetail.busy = false;

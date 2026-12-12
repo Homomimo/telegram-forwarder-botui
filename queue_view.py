@@ -66,6 +66,9 @@ def review_row(bot, row, evidence=None):
         if url:
             target_posts.append(url)
     hint = row.get('pause_reason') or ''
+    recovering = isinstance((row.get('manual_meta') or {}).get('tdl_attempt'), dict)
+    if recovering:
+        hint = '后台正在恢复手动转发回执，请等待核对完成，勿重复发送。'
     if row.get('boundary_review'):
         action = '启动监听' if row['boundary_review'] == 'bootstrap' else '停止任务'
         count = ' <相册实际项数>' if row.get('grouped_id') is not None else ''
@@ -95,11 +98,13 @@ def review_row(bot, row, evidence=None):
         if row.get('retry_safe') and not active:
             can_retry = bot.delivery_review.can_retry(bot.review_copy_task(job))
     return dict(type='forward', id=row['job_id'], label=mode_label(row.get('mode')),
-                status='待核对', bucket='review', source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
+                status='后台核对中' if recovering else '待核对', bucket='review',
+                source=bot.source_channel_label(row['link'], row.get('source_chat_id')),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=row['link'],
                 target_posts=target_posts, confirmed=sum(mid > 0 for _, mid in members) if members else None,
                 count=len(members) if members else None, progress=progress,
-                can_resolve=not ordered and not active, can_retry=can_retry, can_retry_edit=retry_edit,
+                recovering_receipt=recovering, can_resolve=not (ordered or active or recovering),
+                can_retry=can_retry, can_retry_edit=retry_edit,
                 can_skip=ordered and not active,
                 resolution_hint=hint, blocked_by=blocked_by)
 

@@ -1255,7 +1255,7 @@ class AdminPanel:
             review = self.journal.review(job)
             if task['count'] is not None:
                 lines.append(f'已确认送达 {task["confirmed"]}/{task["count"]} 条。')
-            if not task.get('can_retry_edit'):
+            if not task.get('can_retry_edit') and not task.get('recovering_receipt'):
                 lines.append('请到目标频道核对投递结果。')
             if task['target_url']:
                 controls.append(Button.url('打开目标频道', task['target_url']))

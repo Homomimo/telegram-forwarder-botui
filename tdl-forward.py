@@ -24,6 +24,7 @@ from pyrogram import __version__ as KURIGRAM_VERSION, errors, utils
 from pyrogram.raw import functions, types
 from typing import Awaitable, Callable, Optional
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum
 from functools import partial
 
@@ -421,6 +422,7 @@ class TaskQueue:
             if state in ('sending', 'review', 'retry_rejected'):
                 if task.mode == 'monitor_copy':
                     m = self.bot.monitor_message_map()
+                    received_at = None
                     if task.auto_tdl_attempt and state in ('sending', 'review'):
                         try:
                             reserved = list(dict(task.auto_tdl_attempt['reserved']))
@@ -446,6 +448,7 @@ class TaskQueue:
                                 m.remember(task.source_chat_id, task.target_chat_id, new, f'tdl:{pairs.actor}',
                                            album_member=task.grouped_id is not None)
                                 self.save_copy_receipts(task, pairs, state=state)
+                                received_at = pairs.received_at
                         except relay_delivery.TDLRateLimited as exc:
                             if state == 'sending':
                                 m.release_rejected(task.source_chat_id, task.target_chat_id,
@@ -482,6 +485,15 @@ class TaskQueue:
                     unresolved = [mid for mid in task.message_ids if m.copy_state(
                         task.source_chat_id, mid, task.target_chat_id) in unresolved_states or (
                             mid in receipts and m.get(task.source_chat_id, mid, task.target_chat_id) is None)]
+                    if not unresolved and receipts and all(
+                            mid in receipts and receipts[mid] == m.get(task.source_chat_id, mid, task.target_chat_id)
+                            for mid in self.bot.delivery_review.members(task)):
+                        # A sending row may have crashed before its first log write. A review
+                        # already had its chance to log, so never recreate a cleared review.
+                        self.bot.forward_log.confirm_copy(
+                            task, receipts, '回执恢复',
+                            received_at=(received_at or task.created_at) if state == 'sending' else None,
+                        )
                     # Rows are ordered by job ID, so legacy overlaps retain the first record.
                     scope = (task.source_chat_id, task.target_chat_id)
                     self.record_copy_result(task, unresolved, represented=reviewed_members.setdefault(scope, set()),
@@ -1032,6 +1044,8 @@ class TaskQueue:
         if 'review' in candidates:
             for row in self.journal.reviews(limit=-1)[1]:
                 if row['job_id'] in active or (self.journal.ordered and row['mode'] == 'monitor_copy'):
+                    continue
+                if isinstance((row.get('manual_meta') or {}).get('tdl_attempt'), dict):
                     continue
                 # Late album members can change a review without changing its job ID.
                 digest.update(json.dumps(row, sort_keys=True).encode('ascii'))
@@ -2145,13 +2159,40 @@ class ForwardLog:
         self._counter_durable = True
         return True
 
+    def confirm_copy(self, task, pairs, reason, *, received_at=None):
+        """Reconcile a fully verified automatic post, never an in-place edit."""
+        members = dict(sorted(pairs.items()))
+        first = next(iter(members))
+        delivery = Delivery('自动复制', reason, members, album=task.grouped_id is not None,
+                            source_channel=task.source_chat_id, job_id=task.job_id)
+        self.add(f'https://t.me/c/{task.source_chat_id}/{first}', task.target_chat_id, True,
+                 target_message_id=members[first], delivery=delivery, replay=True, received_at=received_at)
+
     def add(self, from_link: str, to_chat_id: int, success: bool, error_msg: str = "", *,
             target_message_id: Optional[int] = None, delivery: Optional[Delivery] = None,
-            operation_key: Optional[str] = None, replay: bool = False, job_id=None, origin=None) -> str:
+            operation_key: Optional[str] = None, replay: bool = False, job_id=None, origin=None,
+            received_at=None) -> Optional[str]:
         with self._state_lock:
             index = None
             row = None
-            if operation_key and replay:
+            if replay and delivery and delivery.job_id is not None and delivery.kind == '自动复制':
+                for position in range(len(self.logs) - 1, -1, -1):
+                    existing = self.logs[position]
+                    if (existing.get('origin') != 'monitor' or existing.get('job_id') != delivery.job_id
+                            or existing['to'] != to_chat_id or existing.get('kind') != delivery.kind):
+                        continue
+                    # Older automatic records only carry the channel in their source link.
+                    if not existing['from'].startswith(f'https://t.me/c/{delivery.source_channel}/'):
+                        continue
+                    if existing['success']:
+                        return str(existing['id'])
+                    if existing.get('unconfirmed'):
+                        index, row = position, dict(existing)
+                        delivery.route = f"{existing['route']} · {delivery.route}"
+                    break
+                if row is None and not received_at:
+                    return None
+            elif operation_key and replay:
                 for position in range(len(self.logs) - 1, -1, -1):
                     existing = self.logs[position]
                     if existing.get('operation_key') == operation_key:
@@ -2163,8 +2204,9 @@ class ForwardLog:
                         break
             if row is None:
                 self._last_id += 1
-                row = dict(id=str(self._last_id), to=to_chat_id, timestamp=time.time(),
-                           date=time.strftime('%Y-%m-%d %H:%M:%S'), **{'from': from_link})
+                timestamp = received_at or time.time()
+                date = datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
+                row = dict(id=str(self._last_id), to=to_chat_id, timestamp=timestamp, date=date, **{'from': from_link})
             record_id = str(row['id'])
             row.update(success=success, error=error_msg)
             if isinstance(error_msg, UnconfirmedReceipt):
