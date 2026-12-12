@@ -90,6 +90,36 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.bot.tdl._run_command.assert_awaited_once()
         self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 23, TARGET), 723)
 
+    async def test_stop_cancels_only_automatic_tasks_waiting_for_tdl(self):
+        queue = self.bot.task_queue
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def publish(command):
+            started.set()
+            await release.wait()
+            return self.reply(command)
+
+        self.bot.tdl._run_command = AsyncMock(side_effect=publish)
+        await queue.start()
+        first = self.task([21])
+        second = self.task([22])
+        queue.queue.put_nowait(first)
+        queue.queue.put_nowait(second)
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+                while second.job_id not in queue._tdl_steps:
+                    await asyncio.sleep(0.01)
+                self.assertEqual(await queue.stop_tdl_tasks(), (False, 1))
+                self.assertEqual(queue._tdl_running, {first.job_id})
+        finally:
+            release.set()
+        await asyncio.wait_for(queue.queue.join(), 5)
+        self.bot.tdl._run_command.assert_awaited_once()
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 21, TARGET), 721)
+        self.assertEqual(self.bot.monitor_message_map().copy_state(SOURCE, 22, TARGET), app.TaskStatus.PENDING)
+        self.assertEqual(queue.journal.restore(), [])
+
     async def test_rate_limit_releases_only_the_rejected_intent(self):
         self.bot.tdl._run_command = AsyncMock(side_effect=lambda c: self.reply(c, rate=120, receipt=False))
         task = self.task([24])

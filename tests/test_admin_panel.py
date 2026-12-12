@@ -1093,11 +1093,30 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((record['name'], record['mime'], record['size']), ('素材库_99_新.txt', 'text/plain', 4))
             self.assertEqual(staging.job(UID, original).plan, old_plan)
 
+            for state in ('paused', 'failed'):
+                with self.subTest(state=state):
+                    retry = staging.enqueue_download(UID, link, plan=old_plan)
+                    old_name = staged_name('素材库', '旧.pdf', 99)
+                    part = dict(id=f'{retry}-99', storage_name=old_name, size=3)
+                    with closing(staging.connect()) as db, db:
+                        working = staging._work_directory(db, retry)
+                        working.mkdir()
+                        (working / old_name).write_bytes(b'old')
+                        db.execute('INSERT INTO download_parts VALUES(?,?,?)', (retry, 99, json.dumps(part)))
+                        staging.finish(db, retry, state, '')
+                    self.assertEqual(staging.control(UID, retry, 'restart'), retry)
+                    await staging.download(retry, staging.job(UID, retry).plan)
+                    refreshed = staging.get(part['id'])
+                    self.assertEqual((refreshed['name'], refreshed['mime'], refreshed['size']),
+                                     ('素材库_99_新.txt', 'text/plain', 4))
+                    self.assertFalse((root / f'relay-job-{retry}' / old_name).exists())
+
+            download.reset_mock()
             next_job = staging.control(UID, original, 'restart')
             post.grouped_id = 8
             with self.assertRaisesRegex(ValueError, '相册归属已变化'):
                 await staging.download(next_job, staging.job(UID, next_job).plan)
-            download.assert_awaited_once()
+            download.assert_not_awaited()
 
     async def test_download_directory_conflict_logs_both_paths_and_preserves_contents(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

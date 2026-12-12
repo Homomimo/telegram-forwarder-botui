@@ -316,11 +316,12 @@ class FileStaging:
                 db.execute('DELETE FROM jobs WHERE id=? AND owner=?', (job, owner))
             self.wake.set()
             return job
-        if action == 'restart' and row.state == 'done':
+        if action == 'restart':
             if not row.link and not row.plan.get('items'):
                 raise ValueError('此记录缺少下载来源，无法重新下载。')
             plan = dict(row.plan, refresh_items=True) if row.plan.get('items') else row.plan
-            return self.enqueue_download(owner, row.link, plan=plan)
+            if row.state == 'done':
+                return self.enqueue_download(owner, row.link, plan=plan)
         if action == 'pause':
             if row.state not in ('pending', 'working'):
                 raise ValueError('任务当前不能暂停。')
@@ -334,13 +335,21 @@ class FileStaging:
             raise ValueError('任务当前不能恢复或重新下载。')
         with closing(self.connect()) as db, db:
             if action == 'restart':
+                db.execute('BEGIN IMMEDIATE')
                 working = self._work_directory(db, job)
-                if destination.exists() or destination.is_symlink():
-                    if (working.exists() or working.is_symlink()
-                            or not self._matches_checkpoints(destination, self._download_checkpoints(db, job))):
+                checkpoints = self._download_checkpoints(db, job)
+                if working.is_symlink() or destination.is_symlink():
+                    raise ValueError('下载目录不可用，请先核对暂存区。')
+                if destination.exists():
+                    if working.exists() or not self._matches_checkpoints(destination, checkpoints):
                         raise ValueError('暂存目录与任务记录不匹配，请先核对暂存区。')
                     destination.rename(working)
+                # A replacement attachment can have a new name. Do not publish stale parts alongside it.
+                for item in checkpoints.values():
+                    name = self.media_path(item).name
+                    (working / name).unlink(missing_ok=True)
                 db.execute('DELETE FROM download_parts WHERE job=?', (job,))
+                db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps(plan), job))
             db.execute("UPDATE jobs SET state='pending',result=CASE WHEN ready>? THEN result ELSE '' END,"
                        "attempts=CASE WHEN ? THEN 0 ELSE attempts END,finished_at=NULL WHERE id=?",
                        (time.time(), action == 'restart', job))
