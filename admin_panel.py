@@ -1444,7 +1444,8 @@ class AdminPanel:
             lines.append(f'进度：{task["progress"]}')
         if record.state == 'paused' and record.completed < task['count']:
             lines.append(f'恢复后将从第 {record.completed + 1} 项继续。')
-        if record.result and record.result not in (task['progress'], notice) and not task.get('retry_in'):
+        if (record.result and record.result not in (task['progress'], notice)
+                and (record.state == 'failed' or not task.get('retry_in'))):
             lines.append(record.result)
         return '\n'.join(lines)
 

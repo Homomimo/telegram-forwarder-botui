@@ -262,6 +262,15 @@ class ForwardTask:
     def edit_key(self):
         return (self.source_chat_id, self.message_ids[0], self.target_chat_id)
 
+    def update_album(self, posts):
+        """Keep the queue's sorting keys and link tied to the verified first member."""
+        self.message_ids = [post.id for post in posts]
+        self.album_event_ids = self.message_ids
+        self.link = f'https://t.me/c/{self.source_chat_id}/{self.message_ids[0]}'
+        date = getattr(posts[0], 'date', None)
+        if date is not None:
+            self.source_date = int(date.timestamp())
+
 
 @dataclass(frozen=True)
 class HeldEdit:
@@ -332,7 +341,13 @@ class TaskQueue:
         self._manual_receipt_timer = None
         self.admission_epoch = 0
 
-    def record_copy_result(self, task, unresolved, *, represented=None, already_review=False):
+    def record_copy_result(self, task, unresolved, *, represented=None, already_review=False,
+                           delivery=None, pairs=None):
+        if not unresolved and delivery is not None and pairs:
+            # Persist the history update while the sending job still owns the receipts.
+            delivery.members = pairs
+            self.bot.forward_log.add(task.link, task.target_chat_id, True,
+                                     target_message_id=pairs[min(pairs)], delivery=delivery)
         if unresolved:
             if represented is None:
                 represented = self.journal.reviewed_copy_ids(task)
@@ -419,24 +434,42 @@ class TaskQueue:
                     self.save_copy_receipts(task, receipts, state=state)
             if state == 'wait_store':
                 task.store_retries = 0
+            if task.mode == 'monitor_edit' and task.auto_tdl_attempt:
+                self._restore_tdl_edit(task, state)
             if state in ('sending', 'review', 'retry_rejected'):
                 if task.mode == 'monitor_copy':
                     m = self.bot.monitor_message_map()
                     received_at = None
                     if task.auto_tdl_attempt and state in ('sending', 'review'):
                         try:
-                            reserved = list(dict(task.auto_tdl_attempt['reserved']))
+                            reserved = dict(task.auto_tdl_attempt['reserved'])
                             if not set(task.message_ids).issubset(reserved):
                                 raise CopyOutcomeUnknown('TDL 回执与待核对任务不一致')
-                            pairs = relay_delivery.recover_automatic_clone(
-                                self.bot, replace(task, message_ids=reserved))
-                            if pairs is None and state == 'sending':
-                                m.release_rejected(task.source_chat_id, task.target_chat_id,
-                                                   dict(task.auto_tdl_attempt['reserved']))
+                            try:
+                                pairs = relay_delivery.recover_automatic_clone(
+                                    self.bot, replace(task, message_ids=list(reserved)))
+                            except relay_delivery.TDLRateLimited as exc:
+                                self.save_tdl_wait(task.target_chat_id, exc)
+                                task.retry_ready_at = max(task.retry_ready_at or 0, exc.ready_at)
+                                task.retry_reason = 'Telegram 限流' if exc.forwarding else '目标频道慢速模式'
+                                task.sync_wait_forwarding = exc.forwarding
+                                pairs = None
+                            if pairs is None:
+                                if task.copy_receipts or task.message_ids != list(reserved):
+                                    raise CopyOutcomeUnknown('已保存的成员回执或投递范围与本次预检不一致')
+                                if state == 'review' and not m.owns_rejected_copy(
+                                        task.source_chat_id, task.target_chat_id, reserved):
+                                    raise CopyOutcomeUnknown('待核对任务的投递记录已变化')
+                                m.release_rejected(task.source_chat_id, task.target_chat_id, reserved)
                                 task.auto_tdl_attempt = None
-                                self.journal.save(task)
-                                ready.append(task)
-                                continue
+                                if state == 'sending':
+                                    self.journal.save(task)
+                                    ready.append(task)
+                                    continue
+                                # Older command timeouts could create a review even before dispatch.
+                                task.retry_safe = True
+                                task.pause_reason = '已核实目标帖未发送，可手动重试。'
+                                self.journal.save(task, 'review')
                             new = {}
                             for src, dst in (pairs or {}).items():
                                 existing = m.get(task.source_chat_id, src, task.target_chat_id)
@@ -449,19 +482,7 @@ class TaskQueue:
                                            album_member=task.grouped_id is not None)
                                 self.save_copy_receipts(task, pairs, state=state)
                                 received_at = pairs.received_at
-                        except relay_delivery.TDLRateLimited as exc:
-                            if state == 'sending':
-                                m.release_rejected(task.source_chat_id, task.target_chat_id,
-                                                   dict(task.auto_tdl_attempt['reserved']))
-                                self.save_tdl_wait(task.target_chat_id, exc)
-                                task.auto_tdl_attempt = None
-                                task.retry_ready_at = max(task.retry_ready_at or 0, exc.ready_at)
-                                task.retry_reason = 'Telegram 限流'
-                                task.ready_at = max(task.ready_at, task.retry_ready_at)
-                                self.journal.save(task)
-                                ready.append(task)
-                                continue
-                        except (OSError, ValueError, KeyError, relay_delivery.Uncertain, CopyOutcomeUnknown):
+                        except (OSError, ValueError, KeyError, TypeError, relay_delivery.Uncertain, CopyOutcomeUnknown):
                             logger.warning('未能恢复 TDL 自动投递回执，保留待核对：任务=%s', task.job_id)
                     if state == 'retry_rejected' and task.rejected_route:
                         reserved = dict(task.rejected_route[2])
@@ -562,6 +583,34 @@ class TaskQueue:
         self._loaded = True
         logger.info('[启动/队列] 读取 %d 条持久化记录：立即入队 %d，定时重试 %d，等待编辑映射 %d，待核对 %d（不重发）',
                     len(rows), len(ready) - delayed, delayed, len(early), count)
+
+    def _restore_tdl_edit(self, task, state):
+        # Install every publisher wait before any earlier job can take the TDL slot.
+        try:
+            pairs = relay_delivery.recover_automatic_clone(self.bot, task)
+        except relay_delivery.TDLRateLimited as exc:
+            self.save_tdl_wait(task.target_chat_id, exc, editing=True)
+            pairs = None
+        except (OSError, relay_delivery.Uncertain):
+            return  # Keep the attempt for the worker or an existing review.
+        if state != 'review':
+            return
+        # Legacy timeouts could leave a proven outcome in review. Never replay
+        # a reviewed edit or apply its evidence to a changed binding.
+        maps = self.bot.monitor_message_map()
+        actor = task.auto_tdl_attempt['actor']
+        mapped = task.auto_tdl_attempt['edit_target']
+        sender = maps.sender_role(*task.edit_key) or ''
+        if maps.get(*task.edit_key) != mapped or sender.partition(':')[2] != str(actor):
+            return
+        if pairs:
+            self.journal.discard([task.job_id])
+        elif not task.verify_edit:
+            task.auto_tdl_attempt = None
+            task.retry_safe = True
+            task.retry_edit_binding = [mapped, actor]
+            task.pause_reason = '已核实目标帖未编辑，可手动重试。'
+            self.journal.save(task, 'review')
 
     def save_tdl_wait(self, target, exc, *, editing=False):
         # Slow mode is chat-local. Treat other publisher flood waits as shared across TDL steps.
@@ -815,6 +864,25 @@ class TaskQueue:
             timer.cancel()
         task.waiting_for_album = False
 
+    def expanded_album_boundary(self, task, listener, posts):
+        """A member count verifies completeness. Only /queue confirm approves a time boundary."""
+        source, target = task.source_chat_id, task.target_chat_id
+        ids = [post.id for post in posts]
+        if self.bot.tdl_monitor is None or self.journal.boundary_approved(source, target, ids):
+            return None
+        _, stop_id, _ = self.journal.channel_stop_boundary(source)
+        if ids[0] <= stop_id:
+            return 'history'
+        cutoff, reason = listener.post_boundary(source)
+        since = self.bot.route_since(source) if self.bot.automatic_target(source) == target else 0
+        if since or cutoff is not None:
+            earliest = min(int(post.date.timestamp()) for post in posts)
+            if self.bot.before_post_boundary(earliest, since, cutoff, reason):
+                return 'history'
+            if earliest == cutoff:
+                return reason
+        return None
+
     async def recover_album(self, job_id, expected_count):
         task = self._peer_wait.get(job_id)
         if task is None or not task.waiting_for_album:
@@ -830,8 +898,21 @@ class TaskQueue:
             raise ValueError(f'源频道回读到 {len(ids)} 项，与确认的 {expected_count} 项不符；本次未入队。')
         if not self.observed_album_ids(task).issubset(ids):
             raise ValueError('回读结果未包含全部已观察成员，本次未入队。')
-        ready = replace(task, message_ids=ids, album_event_ids=ids, waiting_for_album=False,
-                        link=f'https://t.me/c/{task.source_chat_id}/{ids[0]}')
+        ready = replace(task, waiting_for_album=False)
+        ready.update_album(posts)
+        boundary = self.expanded_album_boundary(ready, client, posts)
+        if boundary == 'history':
+            self.journal.discard([job_id])
+            self._leave_album_wait(task)
+            if not self.queue.empty():
+                self.queue.available.set()
+            return f'任务 #{job_id} 的相册含监听或停止边界之前的成员，已跳过整组。'
+        if boundary:
+            ready.boundary_review = boundary
+            self.record_copy_result(ready, ids)
+            self._leave_album_wait(task)
+            return (f'任务 #{job_id} 的相册与监听或停止时间同秒，已留待核对。'
+                    f'确认整组属于之后的时段，再使用 /queue confirm {job_id} {expected_count}。')
         self.journal.save(ready)  # Same job ID; publish to the worker only after the durable write.
         self._leave_album_wait(task)
         self.queue.put_nowait(ready)
@@ -842,23 +923,20 @@ class TaskQueue:
         if not row or not row.get('boundary_review'):
             raise ValueError('找不到这个待核对的边界任务。')
         task = ForwardTask(event=None, **row)
-        ids = task.message_ids
         epoch = self.admission_epoch
         if task.grouped_id is not None:
             if expected_count is None:
                 raise ValueError('请填写源相册的实际项数。')
             client, peer = await self.bot.monitor_album_reader(task)
-            posts = await read_members(client, peer, ids, task.grouped_id)
-            ids = [post.id for post in posts]
-            if len(ids) != expected_count:
-                raise ValueError(f'源频道回读到 {len(ids)} 项，与确认的 {expected_count} 项不符。')
+            posts = await read_members(client, peer, task.message_ids, task.grouped_id)
+            if len(posts) != expected_count:
+                raise ValueError(f'源频道回读到 {len(posts)} 项，与确认的 {expected_count} 项不符。')
+            task.update_album(posts)
         elif expected_count is not None:
             raise ValueError('单帖核对无需填写相册项数。')
         if self.bot._stopping or epoch != self.admission_epoch or self.journal.review(job_id) != row:
             raise ValueError('任务状态已改变，请刷新后重试。')
-        ready = replace(task, boundary_review=None, message_ids=ids,
-                        album_event_ids=ids if task.grouped_id is not None else None,
-                        link=f'https://t.me/c/{task.source_chat_id}/{ids[0]}')
+        ready = replace(task, boundary_review=None)
         self.journal.confirm_boundary_copy(ready)
         self.queue.put_nowait(ready)
 
@@ -1150,7 +1228,11 @@ class TaskQueue:
             observer = 'bot' if event.client is self.bot.client else 'user'
         source_date = 0
         if mode == 'monitor_copy':
-            date = getattr(getattr(event, 'message', None), 'date', None)
+            first = getattr(event, 'message', None)
+            if grouped_id is not None:
+                # Recovery may have expanded event.messages after constructing event.message.
+                first = next((post for post in getattr(event, 'messages', ()) if post.id == message_ids[0]), first)
+            date = getattr(first, 'date', None)
             if date is not None:
                 source_date = int(date.timestamp())
             if self.bot.monitor_message_map().dismissed_copy(source_chat_id, target_chat_id, message_ids, grouped_id):
@@ -1163,6 +1245,8 @@ class TaskQueue:
                     held = ForwardTask(event=None, **review)
                     held.message_ids = sorted(set(held.message_ids).union(message_ids))
                     held.link = f'https://t.me/c/{source_chat_id}/{held.message_ids[0]}'
+                    if message_ids[0] == held.message_ids[0] and source_date:
+                        held.source_date = source_date
                 else:
                     mappings = self.bot.monitor_message_map()
                     if mappings.batch_copy_state(source_chat_id, target_chat_id, message_ids,
@@ -1186,8 +1270,12 @@ class TaskQueue:
                     snapshot = waiting.album_event_ids
                     if not album_member and len(message_ids) >= 2 and set(snapshot or ()).issubset(message_ids):
                         snapshot = list(message_ids)
-                    self.journal.save(replace(waiting, message_ids=observed, album_event_ids=snapshot, observer=observer))
+                    first_date = source_date if message_ids[0] == observed[0] and source_date else waiting.source_date
+                    first_link = f'https://t.me/c/{source_chat_id}/{observed[0]}'
+                    self.journal.save(replace(waiting, message_ids=observed, album_event_ids=snapshot, observer=observer,
+                                              source_date=first_date, link=first_link))
                     waiting.message_ids, waiting.album_event_ids = observed, snapshot
+                    waiting.source_date, waiting.link = first_date, first_link
                     waiting.event, waiting.observer = event, observer
                     self._leave_album_wait(waiting)
                     self.queue.put_nowait(waiting)
@@ -1613,9 +1701,11 @@ class TaskQueue:
         task.error_msg = UnconfirmedReceipt(output) if pending else '' if ok else output
         if task.manual_meta:
             task.manual_meta.update(pending=pending, ok=ok, diagnostic=str(task.error_msg))
-            self.journal.save(task, 'review' if retry_receipt else 'sending')
         record_id = self._log_manual(task, d, ok)
         if task.manual_meta:
+            if isinstance(record_id, str):
+                task.manual_meta['history_id'] = record_id
+            self.journal.save(task, 'review' if retry_receipt else 'sending')
             # Do not throw away the only durable receipts before JSON is on disk.
             flushed = await asyncio.to_thread(self.bot.forward_log.flush)
             if retry_receipt:
@@ -1642,8 +1732,10 @@ class TaskQueue:
         link = task.link
         if task.mode == 'export_range':
             link += ' · 范围 ' + '–'.join(map(str, task.message_ids))
+        meta = task.manual_meta or {}
         return self.bot.forward_log.add(link, task.target_chat_id, ok, task.error_msg, delivery=d,
-                                        operation_key=(task.manual_meta or {}).get('key'), replay=replay, job_id=task.job_id, origin=task.origin)
+                                        operation_key=meta.get('key'), replay=replay, job_id=task.job_id,
+                                        origin=task.origin, previous_id=meta.get('history_id'))
 
     def _finish_manual(self, task, review):
         meta, task.manual_meta = task.manual_meta, None
@@ -1694,7 +1786,10 @@ class TaskQueue:
         if retry_receipt:
             self.journal.save(task, 'review')
             self._schedule_manual_receipt_retry()
-        self._log_manual(task, d, ok, replay=True)
+        record_id = self._log_manual(task, d, ok, replay=True)
+        if isinstance(record_id, str) and meta.get('history_id') != record_id:
+            meta['history_id'] = record_id
+            self.journal.save(task, 'review' if retry_receipt else 'sending')
         flushed = self.bot.forward_log.flush()
         if not retry_receipt and flushed:
             self._finish_manual(task, pending)
@@ -2066,6 +2161,42 @@ class ForwardLog:
         # Recovery can load a visible replacement from a process that exited before syncing it.
         self._sync_pending = bool(self.logs)
         self._scheduled = self.write_failed = False
+        # The JSON history is an asynchronous snapshot. Keep confirmed deliveries
+        # separately until that snapshot is durable, without creating sendable jobs.
+        self._pending_file = self.log_file.with_name(self.log_file.name + '.pending.sqlite3')
+        self._cleared_through = 0
+        self._pending_seq = 0
+        if self._pending_file.exists():
+            self._recover_history()
+
+    @contextmanager
+    def _history_db(self):
+        self._pending_file.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self._pending_file)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS pending('
+                       'seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT UNIQUE, payload TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS cleared(through_id INTEGER NOT NULL)')
+            yield db
+
+    def _recover_history(self):
+        with self._history_db() as db:
+            self._cleared_through = db.execute('SELECT coalesce(max(through_id),0) FROM cleared').fetchone()[0]
+            pending = db.execute('SELECT seq,record_id,payload FROM pending ORDER BY seq').fetchall()
+        self._last_id = max(self._last_id, self._cleared_through)
+        positions = {str(row['id']): i for i, row in enumerate(self.logs)}
+        for seq, record_id, payload in pending:
+            row = json.loads(payload)
+            if not self._valid_row(row) or str(row['id']) != record_id:
+                raise ValueError('待补写的转发记录不完整，请核对历史数据库。')
+            self._pending_seq = seq
+            if record_id in positions:
+                self.logs[positions[record_id]] = row
+            else:
+                self.logs.append(row)
+            self._last_id = max(self._last_id, int(record_id))
+        if pending:
+            self._version += 1
+            self.flush()
 
     @staticmethod
     def _valid_row(row) -> bool:
@@ -2171,8 +2302,10 @@ class ForwardLog:
     def add(self, from_link: str, to_chat_id: int, success: bool, error_msg: str = "", *,
             target_message_id: Optional[int] = None, delivery: Optional[Delivery] = None,
             operation_key: Optional[str] = None, replay: bool = False, job_id=None, origin=None,
-            received_at=None) -> Optional[str]:
+            received_at=None, previous_id=None) -> Optional[str]:
         with self._state_lock:
+            if replay and previous_id and int(previous_id) <= self._cleared_through:
+                return None  # Reconcile the journal, but respect an explicit history clear.
             index = None
             row = None
             if replay and delivery and delivery.job_id is not None and delivery.kind == '自动复制':
@@ -2223,6 +2356,12 @@ class ForwardLog:
                 row['job_id'] = job_id
             if operation_key:
                 row['operation_key'] = operation_key
+            if success and delivery is not None and delivery.kind == '自动复制':
+                with self._history_db() as db:
+                    self._pending_seq = db.execute(
+                        'INSERT OR REPLACE INTO pending(record_id,payload) VALUES(?,?)',
+                        (record_id, json.dumps(row, ensure_ascii=False)),
+                    ).lastrowid
             if index is None:
                 self.logs.append(row)
             else:
@@ -2251,8 +2390,19 @@ class ForwardLog:
                         self._scheduled = False
                         return True
                     version = self._version
+                    pending_seq = self._pending_seq
                 visible = self._saved == version or self._save(snapshot)
                 durable = visible and self._sync_directory()
+                if durable and pending_seq:
+                    try:
+                        with self._history_db() as db:
+                            db.execute('DELETE FROM pending WHERE seq<=?', (pending_seq,))
+                    except (OSError, sqlite3.Error):
+                        logger.warning('转发历史已保存，暂时无法清除待补写记录', exc_info=True)
+                    else:
+                        with self._state_lock:
+                            if self._pending_seq == pending_seq:
+                                self._pending_seq = 0
                 with self._state_lock:
                     if visible:
                         self._saved = version
@@ -2300,10 +2450,18 @@ class ForwardLog:
                     raise TimeoutError
                 boundary = self._version
                 old_count = len(self.logs)
+                through = self._last_id
             if not self._save([]):
                 return False
             durable = self._sync_directory()
             with self._state_lock:
+                # Only retire IDs present at the start of this clear. New additions
+                # may have arrived while the empty JSON snapshot was being written.
+                with self._history_db() as db:
+                    db.execute('DELETE FROM pending WHERE cast(record_id AS INTEGER)<=?', (through,))
+                    db.execute('DELETE FROM cleared')
+                    db.execute('INSERT INTO cleared VALUES(?)', (through,))
+                self._cleared_through = through
                 # Keep additions accepted during the clear. A later writer takes a fresh snapshot.
                 # With the disk lock held, reconciliation can replace rows but only new IDs append.
                 self.logs = self.logs[old_count:]
@@ -3858,9 +4016,7 @@ class TelegramBot:
 
     async def report_copy_success(self, task, delivery, pairs):
         # Only called after the per-member receipts and mappings have been confirmed.
-        delivery.members = pairs
         targets = [pairs[mid] for mid in sorted(pairs)]
-        self.forward_log.add(task.link, task.target_chat_id, True, target_message_id=targets[0], delivery=delivery)
         links = '\n'.join(target_post_ref(task.target_chat_id, mid, album_member=delivery.album) for mid in targets)
         await self.report_monitor_status(f'✅ 自动复制成功 · 已发布 {len(targets)} 条消息\n{self.monitor_context(task)}\n目标帖：\n{links}')
 
@@ -3910,7 +4066,7 @@ class TelegramBot:
                     async with self._monitor_db_lock:
                         self.monitor_message_map().remember(source_id, target_id, pairs, 'tdl:' + pairs.actor,
                                                             album_member=task.grouped_id is not None)
-                    self.task_queue.record_copy_result(task, [])
+                    self.task_queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
                 except Exception as exc:
                     if not publishing:
                         raise
@@ -3969,7 +4125,7 @@ class TelegramBot:
                             {mid: uploaded_media_key(media[mid]) for mid in pairs}, album_member=task.grouped_id is not None)
                         unknown = [mid for mid in ids if mappings.copy_state(source_id, mid, target_id)
                                    != TaskStatus.COMPLETED]
-                    self.task_queue.record_copy_result(task, unknown)
+                    self.task_queue.record_copy_result(task, unknown, delivery=delivery, pairs=pairs)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -4078,6 +4234,16 @@ class TelegramBot:
         self._publisher_id = actor
         return actor
 
+    async def _run_automatic_tdl(self, task, command):
+        # _run_command reaps the child before returning or raising. A timeout can
+        # follow a successful RPC, so the caller still needs to inspect the receipt.
+        try:
+            await self.tdl._run_command(command)
+        except Exception as exc:
+            if any(process.returncode is None for process in self.tdl.active_processes):
+                raise CopyOutcomeUnknown('TDL 进程尚未退出，请核对目标帖') from exc
+            logger.warning('TDL 命令异常退出，按投递凭据核对：任务=%s 异常=%s', task.job_id, type(exc).__name__)
+
     async def process_tdl_monitor_copy(self, task, delivery):
         queue = self.task_queue
         source, target = task.source_chat_id, task.target_chat_id
@@ -4114,28 +4280,30 @@ class TelegramBot:
             except FLOOD_WAIT as exc:
                 queue.defer_until(task, time.time() + max(1, exc.seconds), reason='读取源相册时遇到 Telegram 限流')
                 return
-            ids = [post.id for post in posts]
-            if set(ids) != observed and not queue.journal.boundary_approved(source, target, ids):
-                # A second read may reveal earlier members that never passed live admission.
-                # Apply the same boundary to the entire album before reserving any member.
-                _, stop_id, _ = queue.journal.channel_stop_boundary(source)
-                cutoff, reason = listener.post_boundary(source)
-                since = self.route_since(source) if self.automatic_target(source) == target else 0
-                if ids[0] <= stop_id:
+            if queue.observed_album_ids(task) != observed:
+                queue.defer_album(task, AlbumNotReady('相册回读期间收到新成员'))
+                return
+            # Do not turn a newly discovered member into an observed one if the
+            # boundary lookup fails and the queue has to persist a retry.
+            boundary = None
+            if {post.id for post in posts} != observed:
+                boundary = queue.expanded_album_boundary(task, listener, posts)
+                if boundary == 'history':
                     task.status = TaskStatus.COMPLETED
                     return
-                if since or cutoff is not None:
-                    earliest = min(int(post.date.timestamp()) for post in posts)
-                    if self.before_post_boundary(earliest, since, cutoff, reason):
-                        task.status = TaskStatus.COMPLETED
-                        return
-                    if earliest == cutoff:
-                        task.source_date = earliest
-                        task.boundary_review = reason
-                        task.album_event_ids = ids
-                        task.status = TaskStatus.UNCONFIRMED
-                        queue.record_copy_result(task, ids)
-                        return
+            previous_ids, previous_date = task.message_ids, task.source_date
+            task.update_album(posts)
+            ids = task.message_ids
+            if boundary:
+                task.boundary_review = boundary
+                task.status = TaskStatus.UNCONFIRMED
+                queue.record_copy_result(task, ids)
+                return
+            if ids != previous_ids or task.source_date != previous_date:
+                # The second order check must see the verified first member, including
+                # after a restart or a wait for the shared TDL session.
+                queue.journal.save(task, 'retry_rejected' if task.rejected_route else 'pending')
+            observed = set(ids)
         else:
             ids = task.message_ids
         async with queue.tdl_step(task):
@@ -4168,10 +4336,6 @@ class TelegramBot:
                 if whole_album and queue.observed_album_ids(task) != observed:
                     queue.defer_album(task, AlbumNotReady('相册回读期间收到新成员'))
                     return
-                task.message_ids = ids
-                if whole_album:
-                    task.album_event_ids = ids
-                    task.link = f'https://t.me/c/{source}/{ids[0]}'
                 reserved = {mid: secrets.randbits(63) or 1 for mid in ids}
                 command = relay_delivery.prepare_automatic_clone(self, task, actor, reserved)
                 queue.journal.save(task, 'sending')
@@ -4181,7 +4345,7 @@ class TelegramBot:
             try:
                 with queue.sync_write(task, forwarding=True):
                     task.send_started = True
-                    await self.tdl._run_command(command)
+                    await self._run_automatic_tdl(task, command)
             except SyncWriteDeferred:
                 async with self._monitor_db_lock:
                     self.monitor_message_map().release_rejected(source, target, reserved)
@@ -4217,7 +4381,7 @@ class TelegramBot:
             async with self._monitor_db_lock:
                 self.monitor_message_map().remember(source, target, pairs, f'tdl:{pairs.actor}',
                                                     album_member=whole_album)
-            queue.record_copy_result(task, [])
+            queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
         except sqlite3.Error as exc:
             raise CopyOutcomeUnknown('TDL 投递已确认，但未能保存映射', confirmed_pairs=pairs) from exc
         await queue.reconcile_early_edits(task, pairs)
@@ -4238,6 +4402,7 @@ class TelegramBot:
 
         try:
             if not task.auto_tdl_attempt:
+                queue.check_sync_write(task.target_chat_id)
                 async with queue.tdl_step(task):
                     actor = await self.automatic_publisher_id()
                     if actor is None:
@@ -4255,7 +4420,7 @@ class TelegramBot:
                             self, task, actor, dict.fromkeys(task.message_ids, 0), edit_target=mapped,
                         )
                         queue.journal.save(task, 'sending')
-                        await self.tdl._run_command(command)
+                        await self._run_automatic_tdl(task, command)
                     pairs = recover_edit()
             elif (task.auto_tdl_attempt.get('edit_target') != mapped or not sender_role
                   or sender_role.partition(':')[2] != str(task.auto_tdl_attempt.get('actor'))):
@@ -4265,7 +4430,8 @@ class TelegramBot:
         except relay_delivery.TDLRateLimited as exc:
             task.auto_tdl_attempt = None
             task.send_started = False
-            queue.defer_until(task, exc.ready_at, forwarding=False, reason='Telegram 限流')
+            reason = 'Telegram 限流' if exc.forwarding else '目标频道慢速模式'
+            queue.defer_until(task, exc.ready_at, forwarding=False, reason=reason)
             return
         except (OSError, relay_delivery.Uncertain) as exc:
             raise CopyOutcomeUnknown('TDL 原地编辑未获确认，不另发新帖') from exc
@@ -4570,7 +4736,7 @@ class TelegramBot:
                 except sqlite3.Error as exc:
                     raise CopyOutcomeUnknown('目标 ID 未能持久化，请核对后处理', confirmed_pairs=pairs) from exc
                 try:
-                    self.task_queue.record_copy_result(task, unknown)
+                    self.task_queue.record_copy_result(task, unknown, delivery=delivery, pairs=pairs)
                 except sqlite3.Error as exc:
                     raise CopyOutcomeUnknown('队列状态未能更新，将按已保存的消息映射逐条核对', confirmed_pairs=pairs) from exc
                 await self.task_queue.reconcile_early_edits(task, pairs)
@@ -5182,7 +5348,7 @@ class TelegramBot:
                     await respond('用法：/queue album <任务ID> <源相册实际项数（2–10）>。请先核对源相册和目标频道，不要猜数。')
                     return True
                 try:
-                    await asyncio.wait_for(queue.recover_album(int(parts[2]), int(parts[3])), timeout=30)
+                    notice = await asyncio.wait_for(queue.recover_album(int(parts[2]), int(parts[3])), timeout=30)
                 except ValueError as exc:
                     await respond(str(exc), parse_mode=None)
                 except FLOOD_WAIT as exc:
@@ -5190,7 +5356,7 @@ class TelegramBot:
                 except (TimeoutError, OSError, errors.RPCError, sqlite3.Error):
                     await respond('暂时无法核对源相册或保存任务，请稍后用 /queue 核对后重试。')
                 else:
-                    await respond(f'任务 #{parts[2]} 已核对 {parts[3]} 项并重新入队；发送前仍会检查投递记录。')
+                    await respond(notice or f'任务 #{parts[2]} 已核对 {parts[3]} 项并重新入队；发送前仍会检查投递记录。')
                 return True
 
             if len(parts) > 1 and parts[1].lower() == 'confirm':

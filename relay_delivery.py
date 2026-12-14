@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import stat
 from collections import defaultdict
 from types import SimpleNamespace
 
@@ -205,29 +206,55 @@ class TDLRateLimited(Exception):
 
 def recover_automatic_clone(bot, task):
     attempt = task.auto_tdl_attempt
-    if not attempt or not bot.console_data:
+    if not isinstance(attempt, dict) or not bot.console_data:
         raise Uncertain("缺少 TDL 投递记录，请核对目标频道")
     directory = attempt.get("directory", "")
-    if (not re.fullmatch(rf"{task.job_id}-[a-z0-9_]+", directory)
-            or set(dict(attempt["reserved"])) != set(task.message_ids)):
+    token = attempt.get("token")
+    actor = attempt.get("actor")
+    target = attempt.get("edit_target")
+    try:
+        reserved = dict(attempt["reserved"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Uncertain("TDL 投递成员记录不完整，请核对目标频道") from exc
+    if (not isinstance(directory, str) or not re.fullmatch(rf"{task.job_id}-[a-z0-9_]+", directory)
+            or not isinstance(token, str) or not token or type(actor) is not int or actor <= 0
+            or (task.mode == 'monitor_edit') != (target is not None)
+            or (target is not None and (type(target) is not int or target <= 0))
+            or set(reserved) != set(task.message_ids)):
         raise Uncertain("TDL 投递记录不匹配，请核对目标频道")
     base = Path(bot.console_data) / "receipts" / directory
+    receipt = base / "result.jsonl"
+    intent = base / "intent"
+    rejected_path = base / "intent.rejected"
     try:
-        return read_receipts(base / "result.jsonl", attempt["token"], task.source_chat_id,
+        return read_receipts(receipt, token, task.source_chat_id,
                              bot.tdl.normalize_chat_id(task.target_chat_id), task.message_ids,
-                             target=attempt.get("edit_target"), actor=attempt["actor"])
+                             target=target, actor=actor)
     except ReceiptUnavailable:
         raise
-    except Uncertain:
-        # An invalid or missing receipt is retryable only if publication never started.
-        base.stat()
+    except Uncertain as error:
+        # TDL can create an empty result before preflight. A nonempty invalid
+        # result is conflicting evidence, even when the intent file is missing.
         try:
-            (base / "intent").stat()
+            info = receipt.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size:
+                raise error
         except FileNotFoundError:
-            return None
+            pass
         try:
-            rejected = json.loads((base / "intent.rejected").read_text("utf-8"))
-            if (rejected["token"] == attempt["token"] and type(rejected["at"]) is int
+            marker = intent.lstat()
+        except FileNotFoundError:
+            try:
+                rejected_path.lstat()
+            except FileNotFoundError:
+                if stat.S_ISDIR(base.lstat().st_mode):
+                    return None
+            raise error
+        if not stat.S_ISREG(marker.st_mode) or marker.st_size != len(token) or intent.read_bytes() != token.encode():
+            raise error
+        try:
+            rejected = json.loads(rejected_path.read_text("utf-8"))
+            if (rejected["token"] == token and type(rejected["at"]) is int
                     and rejected["at"] > 0 and type(rejected["wait"]) is int and rejected["wait"] > 0
                     and type(rejected["slow"]) is bool):
                 raise TDLRateLimited(rejected["at"], rejected["wait"], rejected["slow"])

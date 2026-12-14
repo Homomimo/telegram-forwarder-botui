@@ -203,11 +203,20 @@ const pages = {
   settings: "工作台设置",
 };
 function go(k) {
+  const destination = Object.hasOwn(pages, k) ? k : "home";
+  if (destination !== page) {
+    // Browser history can change pages even while a modal request is in flight.
+    queueDetailRequest++;
+    if (liveDetail) {
+      liveDetail = null;
+      $("#dlg").close();
+    }
+  }
   const queueChanged = (k === "home" || k === "jobs") && page !== k;
   const enteringMappings = k === "mappings" && page !== k;
   const enteringStaged = k === "staged" && page !== k;
   if (enteringStaged) stagedView = "files";
-  page = Object.hasOwn(pages, k) ? k : "home";
+  page = destination;
   location.hash = page;
   setNavigation(false);
   draw();
@@ -580,7 +589,9 @@ async function queueDetail(key, inHistory = false, background = false) {
       if (inHistory || item.created_at) content += pair("提交时间", downloadTimestamp(item.created_at));
       if (inHistory || item.finished_at) content += pair(inHistory ? "完成时间" : "结束时间", downloadTimestamp(item.finished_at));
       content += (item.links || []).map((url) => pair("原帖链接", url, telegramTaskLink(url))).join("");
-      if (item.result && !item.retry_in && item.result !== item.progress) content += `<p>${esc(item.result)}</p>`;
+      if (item.result && (item.state === "failed" || !item.retry_in) && item.result !== item.progress) {
+        content += `<p>${esc(item.result)}</p>`;
+      }
       const controls = [];
       if (inHistory) {
         if (item.state === "done") controls.push(btn("clearDownloadRecord", "清理这条记录…", "", id));

@@ -733,9 +733,6 @@ class RelayClient:
                     for message in candidates.values():
                         if stop_cursor != state.stopped_through:
                             break
-                        stopped_at = self._recovery_stop_date(channel)
-                        if stopped_at is not None and (message.edit_date or 0) < stopped_at:
-                            continue
                         if await self._dispatch_message(EventKind.EDITED_MESSAGE, message, chats, recovered=True,
                                                         bootstrap_since=since) is False:
                             raise OSError('补拉的编辑未持久化')
@@ -791,6 +788,12 @@ class RelayClient:
                                 boundary_reason='bootstrap'):
         handler = self._handlers.get(kind)
         if handler and isinstance(message, types.Message):
+            if isinstance(message.peer_id, types.PeerChannel) and (kind == EventKind.EDITED_MESSAGE or message.edit_date):
+                # An edited snapshot can also arrive as a new-message update.
+                # Consume the PTS without replaying an edit from before the stop.
+                stopped_at = self._recovery_stop_date(message.peer_id.channel_id)
+                if stopped_at is not None and (message.edit_date or 0) < stopped_at:
+                    return True
             event = MessageEvent(self, [message], chats)
             event.recovered = recovered
             event.bootstrap_since = bootstrap_since

@@ -194,6 +194,26 @@ test("a temporary error reading the paused task keeps polling and disables stale
   assert.match(select("#fields").innerHTML, /恢复下载/);
 });
 
+test("leaving the queue during a pause closes the old drawer and retires its request", async () => {
+  let finish;
+  const { select, context } = loadWorkbench(async (url) => {
+    if (url === "/api/download-control") return new Promise(resolve => { finish = resolve; });
+    if (!url.startsWith("/api/queue-task?")) return new Promise(() => {});
+    return { ok: true, json: async () => ({
+      id: 8, type: "download", label: "原帖下载", status: "执行中", state: "working",
+    }) };
+  });
+  context.URLSearchParams = URLSearchParams;
+  vm.runInContext('page = "jobs"; draw = () => {}; setNavigation = () => {};', context);
+  await vm.runInContext('queueDetail("download:8")', context);
+  const pending = vm.runInContext('handlers.queueDownload("pause:8")', context);
+  vm.runInContext('go("home")', context);
+  finish({ ok: true, json: async () => ({ state: "paused" }) });
+  await pending;
+  assert.equal(select("#dlg").open, false);
+  assert.equal(vm.runInContext("liveDetail", context), null);
+});
+
 test("a late pause response cannot replace a newer form", async () => {
   let finish;
   const { select, context, modal } = loadWorkbench((url) => {

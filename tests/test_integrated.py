@@ -1620,6 +1620,115 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(staging.job(61, job).completed, 0)
         self.assertEqual(staging.files()[2], 0)
 
+    async def test_download_verification_wait_survives_restart_without_repeating_the_transfer(self):
+        from file_staging import FileStaging
+
+        root = self.bot.console_data
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        staging.source = AsyncMock(return_value=(self.bot.client, SimpleNamespace(channel_id=SOURCE), photo(7)))
+        job = staging.enqueue_download(61, link, plan=await staging.plan(link=link))
+        source = (None, None, [photo(7)])
+        read = staging._read_source = AsyncMock(side_effect=[source, app.errors.FloodWait(60), source])
+        waiting = asyncio.Event()
+
+        async def transfer(url, path, *, on_progress):
+            Path(path).write_bytes(b'original')
+
+        async def report(owner, job_id, status):
+            if '限流' in status:
+                waiting.set()
+            return True
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=transfer)
+        with (patch.object(self.bot.admin_panel, 'allowed', return_value=True),
+              patch.object(self.bot.admin_panel, 'file_download_progress', side_effect=report)):
+            staging.start()
+            try:
+                await asyncio.wait_for(waiting.wait(), 3)
+            finally:
+                await staging.stop()
+        record = staging.job(61, job)
+        self.assertEqual((record.state, record.completed, staging.files()[2]), ('pending', 0, 0))
+        self.assertGreater(record.ready, time.time())
+        restarted = FileStaging(self.bot, root, root)
+        restarted._read_source = read
+        restarted._recover_jobs()
+        self.assertEqual(restarted._claim_download(), (None, record.ready))
+        with closing(restarted.connect()) as db, db:
+            db.execute('UPDATE jobs SET ready=0 WHERE id=?', (job,))
+        row, _ = restarted._claim_download()
+        await restarted.download(job, json.loads(row[2]))
+        self.bot.tdl.download_media.assert_awaited_once()
+        self.assertEqual(read.await_count, 3)
+        saved, = restarted.files()[0]
+        self.assertEqual(restarted.media_path(saved).read_bytes(), b'original')
+        self.assertNotIn('pending', saved)
+
+    async def test_download_verification_rejects_replaced_local_bytes_on_resume(self):
+        from file_staging import FileStaging
+
+        root = self.bot.console_data
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        staging.source = AsyncMock(return_value=(self.bot.client, SimpleNamespace(channel_id=SOURCE), photo(7)))
+        plan = await staging.plan(link=link)
+        job = staging.enqueue_download(61, link, plan=plan)
+        source = (None, None, [photo(7)])
+        staging._read_source = AsyncMock(side_effect=[source, app.errors.FloodWait(1), source])
+
+        async def transfer(url, path, *, on_progress):
+            Path(path).write_bytes(b'original')
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=transfer)
+        with self.assertRaises(app.errors.FloodWait):
+            await staging.download(job, plan)
+        part = Path(self.bot.tdl.download_media.await_args.args[1])
+        replacement = root / 'replacement'
+        replacement.write_bytes(b'replaced')
+        replacement.replace(part)
+        with self.assertRaisesRegex(ValueError, '已保留'):
+            await staging.download(job, plan)
+        staging.control(61, job, 'pause')
+        with self.assertRaisesRegex(ValueError, '已保留'):
+            staging.control(61, job, 'discard')
+        self.bot.tdl.download_media.assert_awaited_once()
+        self.assertEqual(part.read_bytes(), b'replaced')
+        self.assertEqual((staging.job(61, job).completed, staging.files()[2]), (0, 0))
+
+    async def test_legacy_download_pins_media_key_before_transfer_until_explicit_restart(self):
+        from file_staging import FileStaging
+
+        root = self.bot.console_data
+        staging = FileStaging(self.bot, root, root)
+        link = f'https://t.me/c/{SOURCE}/7'
+        plan = dict(link=link, channel=SOURCE, title='资料', items=[
+            dict(mid=7, group=None, name='照片.jpg', mime='image/jpeg', expected=8)])
+        job = staging.enqueue_download(61, link, plan=plan)
+        staging._read_source = AsyncMock(return_value=(None, None, [photo(7, media_id=10)]))
+        observed = []
+
+        async def transfer(url, path, *, on_progress):
+            observed.append(staging.job(61, job).plan['items'][0]['media_key'])
+            staging._read_source.return_value = (None, None, [photo(7, media_id=11)])
+            Path(path).write_bytes(b'new_data')
+
+        self.bot.tdl.download_media = AsyncMock(side_effect=transfer)
+        staging._recover_jobs()
+        with self.assertRaisesRegex(ValueError, '附件已变化'):
+            await staging.download(job, staging.job(61, job).plan)
+        staging.control(61, job, 'pause')
+        staging.control(61, job, 'resume')
+        with self.assertRaisesRegex(ValueError, '附件已变化'):
+            await staging.download(job, staging.job(61, job).plan)
+        self.assertEqual(observed, ['photo:10:False'])
+        self.assertEqual(staging.files()[2], 0)
+        staging.control(61, job, 'pause')
+        staging.control(61, job, 'restart')
+        await staging.download(job, staging.job(61, job).plan)
+        self.assertEqual(observed, ['photo:10:False', 'photo:11:False'])
+        self.assertEqual(staging.get(f'{job}-7')['media_key'], 'photo:11:False')
+
     async def test_resuming_a_download_rechecks_only_unfinished_media_even_at_the_same_size(self):
         from file_staging import FileStaging
 
@@ -1791,6 +1900,13 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
         global_pause = download_row(record, True)
         self.assertIn('全局暂停', global_pause['status'])
         self.assertIn('剩余', global_pause['progress'])
+        with closing(staging.connect()) as db, db:
+            staging.finish(db, job, 'failed', '任务重试次数已用尽')
+        self.bot.tdl_queue.blocked_until = deadline + 120
+        failed = download_row(staging.job(61, job), False, detail=True)
+        self.assertEqual((failed['state'], failed['wait_reason']), ('failed', 'TDL 账号限流'))
+        self.assertGreater(failed['retry_in'], waiting['retry_in'])
+        self.assertEqual(failed['result'], '任务重试次数已用尽')
 
     async def test_bot_and_webui_start_while_download_database_is_readonly(self):
         from console_http import Console
