@@ -131,6 +131,16 @@ class TaskJournal:
             self._heads_version = db.total_changes
         return self._heads
 
+    def monitor_states(self, source, target, ids, mode, edit_at):
+        rows = self.open().execute("""
+            SELECT DISTINCT state FROM jobs WHERE json_extract(payload,'$.mode')=?
+            AND json_extract(payload,'$.source_chat_id')=? AND json_extract(payload,'$.target_chat_id')=?
+            AND coalesce(json_extract(payload,'$.last_edit_at'),0)>=?
+            AND EXISTS (SELECT 1 FROM json_each(payload,'$.message_ids')
+                        WHERE value IN (SELECT value FROM json_each(?)))
+        """, (mode, source, target, edit_at, json.dumps(ids))).fetchall()
+        return {state for state, in rows}
+
     def pending_copy(self, source, target, mid):
         return self.open().execute(
             "SELECT 1 FROM jobs WHERE json_extract(payload,'$.mode')='monitor_copy' "

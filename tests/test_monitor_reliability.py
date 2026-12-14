@@ -193,15 +193,68 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         with patch.object(app, 'MONITOR_ADMISSION_DELAYS', (0, 0)), self.assertLogs(app.logger, 'ERROR'):
             with patch.object(q.journal, 'save', side_effect=unstable):
                 await self.enqueue(self.event(4)); await self.process()
-            self.bot.notify_admins = AsyncMock()
+            self.bot.notify_admins = AsyncMock(return_value={10: 123})
             with patch.object(q.journal, 'save', side_effect=sqlite3.OperationalError('full')), \
+                    patch.object(app, 'ADMIN_IDS', [10]), \
                     patch.object(app, 'MONITOR_ALERT_WINDOW', 0):
                 await asyncio.gather(self.enqueue(self.event(5)), self.enqueue(self.event(8), edited=True))
                 await self.bot._admission_alert
             self.bot.notify_admins.assert_awaited_once()
             alert = self.bot.notify_admins.await_args.args[0]
             self.assertIn(f'{SOURCE}/5', alert); self.assertIn(f'{SOURCE}/8', alert)
+            self.assertIn('OperationalError：full', alert)
             self.assertTrue(q.queue.empty())
+        await self.reopen()
+        alerts = self.bot.admission_alerts
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {5: 505, 8: 808})
+        await alerts.refresh([10], 1)
+        self.assertEqual(alerts.snapshot()['pending'], 1)
+        args = self.bot.client.edit_message.await_args.args
+        self.assertEqual(args[:2], (10, 123))
+        self.assertIn('仍待核对', args[2])
+        self.assertIn(f'{TARGET}/505', args[2])
+        await self.enqueue(self.event(8), edited=True)
+        await self.process()
+        await alerts.refresh([10], 1)
+        self.assertEqual(alerts.snapshot()['pending'], 0)
+        self.assertIn('已恢复', self.bot.client.edit_message.await_args.args[2])
+
+    async def test_duplicate_copy_requires_every_receipt_at_matching_target(self):
+        maps = self.bot.monitor_message_map()
+        maps.remember(SOURCE, TARGET, {5: 505})
+        maps.remember(SOURCE, TARGET + 1, {6: 606})
+        with patch.object(app, 'MONITOR_ADMISSION_DELAYS', ()), patch.object(
+                self.bot.task_queue, 'add_task', return_value=None):
+            await self.enqueue(self.event(5))
+            self.assertIsNone(self.bot._admission_alert)
+            await self.enqueue(self.event(5, 6, album=12))
+        alerts = self.bot.admission_alerts
+        await alerts.refresh([], 1)
+        self.assertEqual(alerts.snapshot()['pending'], 1)
+        self.assertIn('1/2', alerts.snapshot()['rows'][0]['status'])
+        maps.remember(SOURCE, TARGET, {6: 607})
+        await alerts.refresh([], 1)
+        self.assertEqual(alerts.snapshot()['pending'], 0)
+
+    async def test_queue_and_cursor_do_not_clear_alert_when_storage_recovers(self):
+        alerts = self.bot.admission_alerts
+        journal = self.bot.task_queue.journal
+        with patch.object(app.accounts, 'private_write', side_effect=OSError('full')), self.assertLogs(level='ERROR'):
+            alerts.record('monitor_copy', SOURCE, TARGET, [5], 'full')
+        self.assertTrue(alerts.snapshot()['warning'])
+        journal.save_channel_pts(app.AUTOMATIC_CURSOR, SOURCE, 100, post_id=10)
+        await self.enqueue(self.event(5))
+        self.bot.client.send_message.return_value = NS(id=321)
+        await alerts.refresh([12], 1)
+        self.assertFalse(alerts.snapshot()['warning'])
+        self.assertIn('队列任务', alerts.snapshot()['rows'][0]['status'])
+        self.assertEqual(alerts.snapshot()['pending'], 1)
+        await self.process()
+        self.bot.client.edit_message.side_effect = app.errors.MessageIdInvalid(None)
+        await alerts.refresh([12], 1)
+        self.assertEqual(alerts.snapshot()['pending'], 0)
+        self.assertEqual(self.bot.client.send_message.await_count, 2)
+        self.assertIn('已恢复', self.bot.client.send_message.await_args.args[1])
 
     async def test_stop_during_failed_admission_does_not_revive_an_old_post(self):
         q = self.bot.task_queue

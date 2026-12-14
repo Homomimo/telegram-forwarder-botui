@@ -141,6 +141,7 @@ class Console:
             state = dict(
                 mode="live",
                 version=VERSION,
+                admission=bot.admission_alerts.snapshot(),
                 config={
                     "target": str(bot.target_chat_id or ""),
                     "edit_window": intervals.get(0, 0),
