@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import unittest
 from datetime import datetime, timezone
@@ -256,6 +257,47 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(alerts.snapshot()['warning'])
         restored = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
         self.assertEqual([row['ids'] for row in restored.pending()], [[5], [8]])
+
+    async def test_damaged_row_is_quarantined_without_blocking_other_notifications(self):
+        old = self.bot.admission_alerts
+        old.record('monitor_edit', SOURCE, TARGET, [7], 'busy', 90)
+        old.record('monitor_copy', SOURCE, TARGET, [8], 'full')
+        data = json.loads(old.path.read_text(encoding='utf-8'))
+        data[0]['rows'][0]['edit_at'] = None
+        original = json.dumps(data)
+        old.path.write_text(original, encoding='utf-8')
+        with self.assertLogs(level='ERROR'):
+            alerts = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+        self.bot.client.send_message.return_value = NS(id=123)
+        await alerts.refresh([10], 1)
+        self.assertIn('隔离', alerts.snapshot()['warning'])
+        backup, = old.path.parent.glob('*.damaged-*')
+        self.assertEqual(backup.read_text(encoding='utf-8'), original)
+        self.assertIn(f'{SOURCE}/8', self.bot.client.send_message.await_args.args[1])
+        self.assertEqual(alerts.snapshot()['pending'], 1)
+
+    async def test_late_alert_load_reconciles_only_proven_versions_and_updates_both_messages(self):
+        old = self.bot.admission_alerts
+        old.record('monitor_edit', SOURCE, TARGET, [7], 'busy', 90)
+        old.record('listener_cursor', SOURCE, TARGET, [], 'locked')
+        old.record('monitor_copy', SOURCE, TARGET, [8], 'full')
+        self.bot.client.send_message.return_value = NS(id=123)
+        await old.refresh([10], 1)
+        with patch.object(Path, 'read_text', side_effect=PermissionError('busy')), self.assertLogs(level='ERROR'):
+            alerts = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+            alerts.record('monitor_copy', SOURCE, TARGET, [8], 'full')
+            self.bot.client.send_message.return_value = NS(id=124)
+            await alerts.refresh([10], 1)
+            alerts.confirm_edit(NS(edit_key=(SOURCE, 7, TARGET), last_edit_at=100), 807)
+            alerts.cursor_recovered(SOURCE, TARGET)
+            alerts.record('monitor_edit', SOURCE, TARGET, [7], 'busy', 101)
+        await alerts.refresh([10], 1)
+        self.assertEqual(alerts.snapshot()['pending'], 2)
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {8: 808})
+        await alerts.refresh([10], 1)
+        remaining, = alerts.pending()
+        self.assertEqual(remaining['edit_at'], 101)
+        self.assertEqual({call.args[1] for call in self.bot.client.edit_message.await_args_list}, {123, 124})
 
     async def test_pre_admission_read_failure_does_not_advance_or_clear_with_cursor(self):
         self.bot.legacy_resumed_at = 100

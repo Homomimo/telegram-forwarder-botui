@@ -485,7 +485,7 @@ class TaskQueue:
                             if pairs:
                                 m.remember(task.source_chat_id, task.target_chat_id, new, f'tdl:{pairs.actor}',
                                            album_member=task.grouped_id is not None)
-                                self.bot.admission_alerts.confirm_clone(task, pairs)
+                                self.bot.confirm_alert_delivery(task, pairs)
                                 self.save_copy_receipts(task, pairs, state=state)
                                 received_at = pairs.received_at
                         except (OSError, ValueError, KeyError, TypeError, relay_delivery.Uncertain, CopyOutcomeUnknown):
@@ -613,7 +613,7 @@ class TaskQueue:
         if maps.get(*task.edit_key) != mapped or sender.partition(':')[2] != str(actor):
             return
         if pairs:
-            self.bot.admission_alerts.confirm_edit(task, mapped)
+            self.bot.confirm_alert_delivery(task, mapped)
             self.journal.discard([task.job_id])
         elif not task.verify_edit:
             task.auto_tdl_attempt = None
@@ -3805,6 +3805,16 @@ class TelegramBot:
         self._record_monitor_failure(mode, source, target, ids, '保存队列 · ' + reason, last_edit_at)
         return False
 
+    def confirm_alert_delivery(self, task, receipt):
+        # A notification failure cannot change a verified Telegram outcome.
+        try:
+            if task.mode == 'monitor_edit':
+                self.admission_alerts.confirm_edit(task, receipt)
+            else:
+                self.admission_alerts.confirm_clone(task, receipt)
+        except Exception:
+            logger.exception('投递已确认，更新告警失败：任务 #%s', task.job_id)
+
     def _record_monitor_failure(self, mode, source, target, ids, reason, edit_at=0):
         self.admission_alerts.record(mode, source, target, ids, reason, edit_at)
         if self._admission_alert is None or self._admission_alert.done():
@@ -4494,7 +4504,7 @@ class TelegramBot:
             async with self._monitor_db_lock:
                 self.monitor_message_map().remember(source, target, pairs, f'tdl:{pairs.actor}',
                                                     album_member=whole_album)
-                self.admission_alerts.confirm_clone(task, pairs)
+                self.confirm_alert_delivery(task, pairs)
             queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
         except sqlite3.Error as exc:
             raise CopyOutcomeUnknown('TDL 投递已确认，但未能保存映射', confirmed_pairs=pairs) from exc
@@ -4567,7 +4577,7 @@ class TelegramBot:
             raise ValueError('TDL 发布前检查失败，未编辑目标帖')
         logger.info("已同步 TDL 频道编辑：任务=%s %s → %s/%s",
                     task.job_id, task.link, task.target_chat_id, mapped)
-        self.admission_alerts.confirm_edit(task, mapped)
+        self.confirm_alert_delivery(task, mapped)
         task.status = TaskStatus.COMPLETED
 
     async def process_monitor_task(self, task: ForwardTask) -> None:
@@ -4636,7 +4646,7 @@ class TelegramBot:
                         client, source_peer, target_peer = await self.monitor_route(task, sender_role)
                         await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
                 logger.info("已同步频道编辑：任务=%s %s -> %s/%s", task.job_id, task.link, target_id, mapped)
-                self.admission_alerts.confirm_edit(task, mapped)
+                self.confirm_alert_delivery(task, mapped)
             else:
                 if self.monitor_message_map().dismissed_copy(source_id, target_id, message_ids, task.grouped_id):
                     task.status = TaskStatus.COMPLETED
