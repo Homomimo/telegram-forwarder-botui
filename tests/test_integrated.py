@@ -431,6 +431,25 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
 
         with patch('console_http.SESSIONS', sessions), patch.object(app, 'ADMIN_IDS', [61, 72]):
             token, csrf = sessions.redeem(sessions.issue_link(61), bot.admin_panel.allowed)
+            status, _ = await asyncio.to_thread(request, '/api/storage', session=False)
+            self.assertEqual(status, 401)
+            bot.monitor_message_map()
+            db = queue.journal.open()
+            original_timeout = db.execute('PRAGMA busy_timeout').fetchone()[0]
+            db.execute('PRAGMA busy_timeout=20')
+            try:
+                with closing(sqlite3.connect(queue.journal.path)) as lock:
+                    lock.execute('BEGIN EXCLUSIVE')
+                    status, _ = await asyncio.to_thread(request, '/api/state')
+                    self.assertEqual(status, 503)
+                    status, info = await asyncio.to_thread(request, '/api/storage')
+                    self.assertEqual(status, 200)
+                    self.assertIn('SQLITE_BUSY', info['health']['queue'])
+                    self.assertEqual(info['health']['mapping'], '可读取')
+            finally:
+                db.execute(f'PRAGMA busy_timeout={original_timeout}')
+            status, info = await asyncio.to_thread(request, '/api/storage')
+            self.assertEqual(info['health']['queue'], '可读取')
             status, payload = await asyncio.to_thread(request, '/api/state')
             self.assertEqual(status, 200)
             rows = payload['tasks']['items']

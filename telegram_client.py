@@ -1,6 +1,7 @@
 """Kurigram transport for the relay's account, message and callback operations."""
 
 import asyncio
+from contextlib import contextmanager
 from copy import copy
 import logging
 import sqlite3
@@ -271,6 +272,7 @@ class RelayClient:
         self._listener_role = ''
         self._channel_updates = {}
         self._cursor_restore = None
+        self.cursor_status = None
         self._startup_since = None
         self._difference_requests = asyncio.Semaphore(3)
         self._closing = False
@@ -326,22 +328,37 @@ class RelayClient:
         else:
             self._startup_since = None
 
+    @contextmanager
+    def _cursor_io(self, channel=None):
+        # Restrict reporting to storage operations. Network errors use the normal recovery path.
+        try:
+            yield
+        except (OSError, sqlite3.Error) as exc:
+            if self.cursor_status:
+                channels = [channel] if channel is not None else self._watch_sources()
+                for source in channels:
+                    if self._watches_channel(source):
+                        self.cursor_status(source, exc)
+            raise
+
     def _resume_channel_updates(self, listener, since):
-        saved = {channel: (pts, stopped, post_id, bootstrap, first_since)
-                 for channel, pts, stopped, post_id, bootstrap, first_since
-                 in self._update_journal.channel_cursors(listener)}
+        with self._cursor_io():
+            saved = {channel: (pts, stopped, post_id, bootstrap, first_since)
+                     for channel, pts, stopped, post_id, bootstrap, first_since
+                     in self._update_journal.channel_cursors(listener)}
         for channel in sorted(self._watch_sources()):
             if not self._watches_channel(channel):
                 continue
             pts, stopped, post_id, bootstrap, first_since = saved.get(channel, (None, 0, 0, None, None))
             if pts is None:
-                stopped = self._update_journal.channel_stop_pts(listener, channel)
-                if stopped:
-                    self._update_journal.save_channel_pts(listener, channel, stopped)
-                    pts = stopped
-                else:
-                    self._update_journal.begin_channel_bootstrap(listener, channel, since)
-                    pts, bootstrap, first_since = 0, since, since
+                with self._cursor_io(channel):
+                    stopped = self._update_journal.channel_stop_pts(listener, channel)
+                    if stopped:
+                        self._update_journal.save_channel_pts(listener, channel, stopped)
+                        pts = stopped
+                    else:
+                        self._update_journal.begin_channel_bootstrap(listener, channel, since)
+                        pts, bootstrap, first_since = 0, since, since
             state = self._channel_updates.setdefault((listener, channel), _ChannelUpdates(
                 None if pts == 0 and bootstrap is not None else pts, post_id=post_id,
                 stopped_through=stopped, bootstrap_since=bootstrap, first_since=first_since,
@@ -371,7 +388,8 @@ class RelayClient:
 
     def _recovery_stop_date(self, channel):
         if self._listener_role == 'automatic':
-            return self._update_journal.tdl_stop_date(channel)
+            with self._cursor_io(channel):
+                return self._update_journal.tdl_stop_date(channel)
         return None
 
     def post_boundary(self, channel, *, history_stop_date=None):
@@ -391,7 +409,8 @@ class RelayClient:
         covered_posts = (mid for mid, seen in state.ahead_posts.items() if seen <= pts)
         post_id = max(state.post_id, post_id, max(covered_posts, default=0))
         if listener is not None:
-            self._update_journal.save_channel_pts(listener, channel, pts, post_id, finish_bootstrap=finish_bootstrap)
+            with self._cursor_io(channel):
+                self._update_journal.save_channel_pts(listener, channel, pts, post_id, finish_bootstrap=finish_bootstrap)
         if finish_bootstrap:
             state.bootstrap_since = None
         state.post_id = post_id
@@ -472,7 +491,8 @@ class RelayClient:
                 if state.recovery is not None and not state.recovery.done():
                     return False
                 try:
-                    self._load_channel_pts(listener, channel, state)
+                    with self._cursor_io(channel):
+                        self._load_channel_pts(listener, channel, state)
                 except (sqlite3.Error, OSError):
                     logger.exception('读取频道更新游标失败，将重试：监听=%s 来源=%s', self._listener_role, channel)
                     if state.initial_pts is not None:
@@ -651,7 +671,8 @@ class RelayClient:
             try:
                 if not state.cursor_loaded:
                     async with state.lock:
-                        self._load_channel_pts(listener, channel, state)
+                        with self._cursor_io(channel):
+                            self._load_channel_pts(listener, channel, state)
                 async with self._difference_requests:
                     if not self._watches_channel(channel):
                         return
@@ -689,7 +710,8 @@ class RelayClient:
                 if top > after:
                     stop_post_id, stop_date = 0, self._recovery_stop_date(channel)
                     if listener is not None and stop_cursor:
-                        _, stop_post_id, observed_stop_date = self._update_journal.channel_stop_boundary(channel)
+                        with self._cursor_io(channel):
+                            _, stop_post_id, observed_stop_date = self._update_journal.channel_stop_boundary(channel)
                         if stop_post_id:
                             after = max(after, stop_post_id)
                         elif observed_stop_date is not None:
@@ -749,6 +771,8 @@ class RelayClient:
                         logger.info('已补拉频道差异：监听=%s 来源=%s pts=%s→%s 新帖组=%s 编辑=%s',
                                     self._listener_role, channel, cursor, state.pts, group_count, len(candidates))
                         state.recovery = None
+                        if self.cursor_status:
+                            self.cursor_status(channel, None)
                         return
                     if state.pts > before:
                         delay = 1

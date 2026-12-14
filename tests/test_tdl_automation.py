@@ -1122,6 +1122,45 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.process()).status, app.TaskStatus.FAILED)
         self.assertIn('未同步', self.bot.report_monitor_status.await_args.args[0])
 
+    async def test_reviewed_edit_receipt_updates_alert_before_discard(self):
+        alerts = self.bot.admission_alerts
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {27: 808}, 'tdl:42')
+        edit = self.task([27])
+        edit.mode, edit.last_edit_at = 'monitor_edit', 100
+        command = relay_delivery.prepare_automatic_clone(self.bot, edit, 42, {27: 0}, edit_target=808)
+        self.reply(command)
+        alerts.record('monitor_edit', SOURCE, TARGET, [27], 'full', 90)
+        queue = self.bot.task_queue
+        queue.journal.save(edit, 'review')
+        queue._restore()
+        self.assertIsNone(queue.journal.review(edit.job_id))
+        self.assertEqual(alerts.snapshot()['pending'], 0)
+        self.assertEqual(alerts.snapshot()['rows'][0]['destinations'], [808])
+
+    async def test_verified_clone_covers_only_edits_merged_before_this_attempt(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        alerts = self.bot.admission_alerts
+        for mid in (45, 46):
+            await self.enqueue(self.event(mid))
+            alerts.record('monitor_edit', SOURCE, TARGET, [mid], 'locked', 90)
+            await self.enqueue(self.event(mid), edited=True)
+        self.assertEqual(self.bot.task_queue.queue.qsize(), 2)
+        self.assertEqual(alerts.snapshot()['pending'], 2)
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        self.assertEqual(alerts.snapshot()['pending'], 1)
+
+        def during_clone(cmd):
+            alerts.record('monitor_edit', SOURCE, TARGET, [46], 'locked', time.time())
+            return self.reply(cmd)
+
+        self.bot.tdl._run_command.side_effect = during_clone
+        self.assertEqual((await self.process()).status, app.TaskStatus.COMPLETED)
+        await alerts.refresh([], 1)
+        remaining, = alerts.pending()
+        self.assertEqual(remaining['ids'], [46])
+
     async def test_older_edit_receipt_cannot_complete_a_newer_edit_after_restart(self):
         queue = self.bot.task_queue
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {27: 808}, 'tdl:42')

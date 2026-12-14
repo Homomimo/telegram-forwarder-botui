@@ -628,6 +628,12 @@ async function queueDetail(key, inHistory = false, background = false) {
     else notify(message);
   }
 }
+function table(names, rows, empty) {
+  return rows.length
+    ? `<div class="tablebox"><table><thead><tr>${names.map((n) => `<th>${n}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`
+    : `<p class="hint">${empty}</p>`;
+}
+
 function draw() {
   if (!s) return;
   drawSidebar();
@@ -636,11 +642,6 @@ function draw() {
   const card = (title, body, extra = "") =>
     `<section class="card">${head(title, extra)}${body}</section>`;
   const sourceCell = (label, link) => `${esc(label)}<small class="cellSub">${esc(link)}</small>`;
-  function table(names, rows, empty) {
-    return rows.length
-      ? `<div class="tablebox"><table><thead><tr>${names.map((n) => `<th>${n}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`
-      : `<p class="hint">${empty}</p>`;
-  }
   const records = (rows) =>
     table(
       ["任务 / 记录", "源频道", "目标频道", "发送路径", "结果", ""],
@@ -654,7 +655,7 @@ function draw() {
   if (page === "home") {
     body = metrics(tasks) + renderQueue(tasks, "compact");
     if (s.admission?.pending || s.admission?.warning || s.admission?.health.failed) {
-      body = card("监听与存储", renderAdmission(s.admission, table, true),
+      body = card("监听与存储", renderAdmission(s.admission, true),
         btn("settings", "查看详情")) + body;
     }
   } else if (page === "jobs") {
@@ -694,7 +695,7 @@ function draw() {
     }
     body += card("源帖与目标帖", content, btn("mappingPage", "刷新", "", mappings?.page || 1) + clear);
   } else if (page === "staged") {
-    body = stagedView === "history" ? renderDownloadHistory(table) : renderStaged();
+    body = stagedView === "history" ? renderDownloadHistory() : renderStaged();
   } else if (page === "pairs") {
     const { strict, rows, missing } = s.pairing;
     const status = strict ? "严格一对一已启用" : "准备切换 · 自动复制仍使用默认目标频道";
@@ -707,7 +708,7 @@ function draw() {
       `<tr><td>${esc(channelLabel(row.source))}</td><td>${esc(channelLabel(row.target))}</td><td>${row.enabled ? "启用" : "暂停"}</td><td><div class="actions">${btn("editPair", "更改目标", "", row.source)}${btn("togglePair", row.enabled ? "暂停" : "恢复", "", row.source)}${btn("deletePair", "删除", "", row.source)}</div></td></tr>`
     ), "尚未配置频道配对。"), `<div class="actions">${btn("addPair", "新增配对")}${modeAction}</div>`);
   } else {
-    if (s.admission) body += card("监听与存储", renderAdmission(s.admission, table));
+    if (s.admission) body += card("监听与存储", renderAdmission(s.admission));
     const intervals = Object.entries(config.sync_intervals).map(([target, seconds]) =>
       `<tr><td>${esc(channelLabel(target))}</td><td>${secondsLabel(seconds)}</td><td>${btn("syncInterval", "设置间隔", "", target)}</td></tr>`
     );
@@ -770,19 +771,26 @@ function draw() {
   stopStagedThumbnails();
   if (page === "staged" && !mediaDialog.open) loadStagedThumbnails();
 }
-function renderAdmission({ health, warning, pending, rows }, table, compact = false) {
+function renderAdmission({ health, warning, persistence, pending, rows }, compact = false) {
   const space = health.free == null ? "" : " · 可用 " + stagedSize(health.free);
   const checked = health.at ? " · " + downloadTimestamp(health.at) : "";
   let html = pair("数据卷", health.status + space + checked);
+  if (!compact || health.failed) {
+    if (health.queue) html += pair("队列数据库", health.queue);
+    if (health.mapping) html += pair("映射数据库", health.mapping);
+    if (!warning && persistence) html += pair("告警记录", persistence);
+  }
   if (warning) html += `<p role="alert">${esc(warning)}</p>`;
-  if (pending) html += `<p role="alert">${esc(pending)} 项入队异常尚未确认送达，请核对目标帖。</p>`;
+  if (pending) html += `<p role="alert">${esc(pending)} 项监听异常待核对，请检查监听进度和目标帖。</p>`;
   if (compact) return html;
   if (rows.length === 20) html += '<p class="hint">显示最近 20 项，未恢复的异常优先。</p>';
   return html + table(["时间 / 类型", "源帖 → 目标频道", "异常原因", "核对结果"], rows.map((row) => {
-    const mode = row.mode === "monitor_edit" ? "编辑" : "复制";
-    const route = row.source + "/" + row.ids.join(", ") + " → " + row.target;
+    const mode = {monitor_edit: "编辑", monitor_copy: "复制", listener_cursor: "监听游标"}[row.mode];
+    const posts = row.ids.length ? "/" + row.ids.join(", ") : "";
+    const route = row.source + posts + " → " + row.target;
     const result = tag(row.confirmed ? "done" : "review", row.confirmed ? "已恢复" : "待核对");
-    const detail = row.confirmed ? downloadTimestamp(row.confirmed) + " · 目标帖 " + row.destinations.join(", ") : "";
+    const links = row.destinations.length ? " · 目标帖 " + row.destinations.join(", ") : "";
+    const detail = row.confirmed ? downloadTimestamp(row.confirmed) + links : "";
     return `<tr><td>${esc(downloadTimestamp(row.at))}<small class="cellSub">${mode}</small></td>
       <td>${esc(route)}</td><td>${esc(row.error)}</td>
       <td>${result}<small class="cellSub">${esc(row.status)} ${esc(detail)}</small></td></tr>`;
@@ -849,7 +857,7 @@ function renderStaged() {
   return `<section class="card staging-panel">${head("已下载文件", controls)}${content}</section>`;
 }
 
-function renderDownloadHistory(table) {
+function renderDownloadHistory() {
   const history = downloadHistory;
   let content = '<p class="hint" role="status">正在读取下载记录…</p>';
   if (downloadHistoryError) {
@@ -1135,6 +1143,19 @@ async function refresh(force = false) {
     const res = await fetch("/api/state?" + query, { cache: "no-store" });
     if (epoch !== authEpoch || request !== stateRequest) return;
     if (res.status === 401) return loginScreen("会话已过期，请重新登录");
+    if (res.status === 503) {
+      $("#engine").textContent = "队列暂不可用，正在重试";
+      const diagnostics = await fetch("/api/storage", { cache: "no-store" });
+      if (epoch !== authEpoch || request !== stateRequest) return;
+      if (diagnostics.status === 401) return loginScreen("会话已过期，请重新登录");
+      if (!diagnostics.ok) throw Error();
+      const admission = await diagnostics.json();
+      if (epoch !== authEpoch || request !== stateRequest) return;
+      s = null;
+      $("#page").innerHTML = `<section class="card">${head("监听与存储")}
+        <p role="alert">队列暂不可用，恢复后将自动刷新。</p>${renderAdmission(admission)}</section>`;
+      return;
+    }
     if (!res.ok) throw Error();
     const next = await res.json();
     if (epoch !== authEpoch || request !== stateRequest) return;
