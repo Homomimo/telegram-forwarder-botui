@@ -1,6 +1,8 @@
 import asyncio
 import sqlite3
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
@@ -218,6 +220,41 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await alerts.refresh([10], 1)
         self.assertEqual(alerts.snapshot()['pending'], 0)
         self.assertIn('已恢复', self.bot.client.edit_message.await_args.args[2])
+
+    async def test_unreadable_alerts_merge_after_repair_without_overwriting_disk(self):
+        old = self.bot.admission_alerts
+        old.record('monitor_copy', SOURCE, TARGET, [5], 'full')
+        path = old.path
+        saved = path.read_bytes()
+        with patch.object(Path, 'read_text', side_effect=PermissionError('busy')), self.assertLogs(level='ERROR'):
+            alerts = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+        alerts.record('monitor_copy', SOURCE, TARGET, [8], 'full')
+        self.assertEqual(path.read_bytes(), saved)
+        path.write_bytes(b'{')
+        await alerts.refresh([], 1)
+        self.assertEqual(path.read_bytes(), b'{')
+        self.assertTrue(alerts.snapshot()['warning'])
+        path.write_bytes(saved)
+        await alerts.refresh([], 1)
+        self.assertFalse(alerts.snapshot()['warning'])
+        restored = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+        self.assertEqual([row['ids'] for row in restored.pending()], [[5], [8]])
+
+    async def test_pre_admission_read_failure_does_not_advance_or_clear_with_cursor(self):
+        self.bot.legacy_resumed_at = 100
+        event = self.event(7)
+        event.message.date = datetime.fromtimestamp(1, timezone.utc)
+        maps = self.bot.monitor_message_map()
+        with patch.object(maps, 'get', side_effect=sqlite3.OperationalError('locked')):
+            self.assertFalse(await self.bot.enqueue_monitor_post(event, event.messages, edited=True))
+        self.bot._cursor_status(SOURCE, OSError('full'))
+        alerts = self.bot.admission_alerts
+        self.assertEqual(alerts.snapshot()['pending'], 2)
+        self.bot._cursor_status(SOURCE, None)
+        await alerts.refresh([], 1)
+        remaining, = alerts.pending()
+        self.assertIn('读取历史映射', remaining['error'])
+        self.assertEqual(remaining['ids'], [7])
 
     async def test_duplicate_copy_requires_every_receipt_at_matching_target(self):
         maps = self.bot.monitor_message_map()

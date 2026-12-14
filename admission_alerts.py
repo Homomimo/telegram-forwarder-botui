@@ -42,10 +42,13 @@ def alert_text(rows):
     lines = [title + '（北京时间）']
     for row in rows:
         source, target = row['source'], row['target']
-        ids = ','.join(map(str, row['ids']))
-        lines.extend(['', f"{row['mode']}：{source}/{ids} → {target}",
-                      f"https://t.me/c/{source}/{row['ids'][0]}",
-                      f"{timestamp(row['at'])} · {row['error']}", row['status']])
+        if row['mode'] == 'listener_cursor':
+            lines.extend(['', f'监听游标：{source} → {target}'])
+        else:
+            ids = ','.join(map(str, row['ids']))
+            lines.extend(['', f"{row['mode']}：{source}/{ids} → {target}",
+                          f"https://t.me/c/{source}/{row['ids'][0]}"])
+        lines.extend([f"{timestamp(row['at'])} · {row['error']}", row['status']])
         if row['confirmed']:
             lines.append(f"确认时间 {timestamp(row['confirmed'])}")
             lines.extend(f'https://t.me/c/{target}/{mid}' for mid in row['destinations'])
@@ -65,6 +68,11 @@ class AdmissionAlerts:
         self.write_error = ''
         self.health = dict(status='等待检测')
         self.lock = asyncio.Lock()
+        self.loaded = False
+        self.load()
+
+    def load(self):
+        # Never replace a file we couldn't read, even if its directory is writable.
         try:
             data = json.loads(self.path.read_text(encoding='utf-8'))
             if not isinstance(data, list):
@@ -76,18 +84,24 @@ class AdmissionAlerts:
                 if not isinstance(batch.get('rows'), list) or 'sealed' not in batch:
                     raise ValueError('告警批次异常')
                 for row in batch['rows']:
-                    if not isinstance(row, dict) or not row.get('ids') or not required <= row.keys():
+                    if not isinstance(row, dict) or not required <= row.keys():
                         raise ValueError('告警明细异常')
-            self.batches = data
+                    if not isinstance(row.get('ids'), list) or (not row['ids'] and row['mode'] != 'listener_cursor'):
+                        raise ValueError('告警源帖异常')
         except FileNotFoundError:
-            pass
+            data = []
         except (OSError, ValueError) as exc:
+            if not self.write_error:
+                logger.exception('告警文件读取失败，保留原文件')
             self.write_error = '无法读取旧告警，暂仅保存在内存中：' + storage_error(exc)
-            logger.exception('告警文件读取失败，保留原文件')
-            self.path = None
+            return
+        # Keep both notification histories so every already-sent message can be updated.
+        self.batches[:0] = data
+        self.loaded = True
+        self.write_error = ''
 
     def save(self):
-        if not self.dirty or self.path is None:
+        if not self.dirty or not self.loaded:
             return
         try:
             accounts.private_write(self.path, self.batches)
@@ -130,8 +144,18 @@ class AdmissionAlerts:
                 self.dirty = True
         self.save()
 
+    def cursor_recovered(self, source, target):
+        for row in self.pending():
+            if row['mode'] == 'listener_cursor' and row['source'] == source and row['target'] == target:
+                row.update(confirmed=time.time(), status='游标已恢复并完成补拉，投递结果单独核对')
+                self.dirty = True
+        self.save()
+
     def check(self, row):
         source, target, ids = row['source'], row['target'], row['ids']
+        if row['mode'] == 'listener_cursor':
+            row['status'] = '等待监听游标恢复并完成补拉'
+            return
         journal = self.bot.task_queue.journal
         if row['mode'] == 'monitor_copy':
             receipts = self.bot.monitor_message_map().receipts(source, target, ids)
@@ -154,6 +178,8 @@ class AdmissionAlerts:
 
     async def refresh(self, admins, timeout):
         async with self.lock:
+            if not self.loaded:
+                self.load()
             unavailable = None
             for row in self.pending():
                 previous = row.copy()

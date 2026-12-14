@@ -3729,10 +3729,22 @@ class TelegramBot:
             except (sqlite3.Error, OSError):
                 logger.exception('无法核对重复更新，保留告警')
         reason = admission_errors[-1] if admission_errors else '未返回入队结果'
-        self.admission_alerts.record(mode, source, target, ids, reason, last_edit_at)
+        self._record_monitor_failure(mode, source, target, ids, '保存队列 · ' + reason, last_edit_at)
+        return False
+
+    def _record_monitor_failure(self, mode, source, target, ids, reason, edit_at=0):
+        self.admission_alerts.record(mode, source, target, ids, reason, edit_at)
         if self._admission_alert is None or self._admission_alert.done():
             self._admission_alert = asyncio.create_task(self._report_admission_failures())
-        return False
+
+    def _cursor_status(self, source, error):
+        target = self.automatic_target(source)
+        if target is None or self._stopping:
+            return
+        if error is None:
+            self.admission_alerts.cursor_recovered(source, target)
+        else:
+            self._record_monitor_failure('listener_cursor', source, target, [], '监听游标 · ' + storage_error(error))
 
     async def _report_admission_failures(self):
         await asyncio.sleep(MONITOR_ALERT_WINDOW)
@@ -3788,8 +3800,13 @@ class TelegramBot:
                         # A route change must never turn an observed album into a partial album.
                         copy_allowed = False
                     if edited or getattr(item, 'edit_date', None) is not None:
-                        async with self._monitor_db_lock:
-                            mapped = self.monitor_message_map().get(source_id, mid, target_id)
+                        try:
+                            async with self._monitor_db_lock:
+                                mapped = self.monitor_message_map().get(source_id, mid, target_id)
+                        except (sqlite3.Error, OSError) as exc:
+                            self._record_monitor_failure('monitor_edit', source_id, target_id, [mid],
+                                                         '读取历史映射 · ' + storage_error(exc), time.time())
+                            return False
                         if mapped is not None:
                             admitted = await self._admit_monitor(event, source_id, target_id, [mid], mode='monitor_edit',
                                                                  epoch=epoch, route_revision=route_revision)
@@ -3825,6 +3842,7 @@ class TelegramBot:
         role = 'tdl' if tdl else 'bot' if fallback else 'user'
         if self.listener_engine and not fallback:
             role = 'automatic'
+        client.cursor_status = self._cursor_status
         client.watch_channels(lambda channel: not self._stopping and selected() and self.has_monitor_chat_id(channel),
                               self.task_queue.journal, role,
                               sources=lambda: self._configured_monitor_routes(
@@ -3850,7 +3868,12 @@ class TelegramBot:
                 observed = {message.id for message in event.messages}
                 if not event.history_top:
                     # Earlier difference pages or live updates may already have persisted members.
-                    observed.update(self.task_queue.journal.album_observations(source, target, grouped_id))
+                    try:
+                        observed.update(self.task_queue.journal.album_observations(source, target, grouped_id))
+                    except (sqlite3.Error, OSError) as exc:
+                        self._record_monitor_failure('monitor_copy', source, target, sorted(observed),
+                                                     '读取相册成员 · ' + storage_error(exc))
+                        return False
                 if event.history_top or len(observed) > len(event.messages):
                     try:
                         members = await asyncio.wait_for(read_members(client, event.source_peer, sorted(observed), grouped_id), 15)

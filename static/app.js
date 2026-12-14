@@ -779,10 +779,12 @@ function renderAdmission({ health, warning, pending, rows }, table, compact = fa
   if (compact) return html;
   if (rows.length === 20) html += '<p class="hint">显示最近 20 项，未恢复的异常优先。</p>';
   return html + table(["时间 / 类型", "源帖 → 目标频道", "异常原因", "核对结果"], rows.map((row) => {
-    const mode = row.mode === "monitor_edit" ? "编辑" : "复制";
-    const route = row.source + "/" + row.ids.join(", ") + " → " + row.target;
+    const mode = {monitor_edit: "编辑", monitor_copy: "复制", listener_cursor: "监听游标"}[row.mode];
+    const posts = row.ids.length ? "/" + row.ids.join(", ") : "";
+    const route = row.source + posts + " → " + row.target;
     const result = tag(row.confirmed ? "done" : "review", row.confirmed ? "已恢复" : "待核对");
-    const detail = row.confirmed ? downloadTimestamp(row.confirmed) + " · 目标帖 " + row.destinations.join(", ") : "";
+    const links = row.destinations.length ? " · 目标帖 " + row.destinations.join(", ") : "";
+    const detail = row.confirmed ? downloadTimestamp(row.confirmed) + links : "";
     return `<tr><td>${esc(downloadTimestamp(row.at))}<small class="cellSub">${mode}</small></td>
       <td>${esc(route)}</td><td>${esc(row.error)}</td>
       <td>${result}<small class="cellSub">${esc(row.status)} ${esc(detail)}</small></td></tr>`;

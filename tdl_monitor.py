@@ -50,7 +50,8 @@ class TDLMonitor(RelayClient):
                 else:
                     configured = max(self.bot.legacy_resumed_at, self.bot.legacy_source_since.get(source, 0))
                 listener = self.channel_listener if self._listener_role == 'automatic' else 'tdl:pending'
-                self._update_journal.begin_channel_bootstrap(listener, source, min(since, configured or since))
+                with self._cursor_io(source):
+                    self._update_journal.begin_channel_bootstrap(listener, source, min(since, configured or since))
         super().resume_channel_updates(since=since)
 
     def cancel_channel_updates(self, stops):
@@ -62,7 +63,8 @@ class TDLMonitor(RelayClient):
         super().cancel_channel_updates(stops)
 
     def _recovery_stop_date(self, channel):
-        return self._update_journal.tdl_stop_date(channel)
+        with self._cursor_io(channel):
+            return self._update_journal.tdl_stop_date(channel)
 
     async def _recover_channel_history(self, channel, state, peer, after, top, pts, stop_cursor, *,
                                        stop_post_id=0, stop_date=None, review_gap=False):
