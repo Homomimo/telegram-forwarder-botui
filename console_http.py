@@ -77,6 +77,10 @@ class Console:
         bot, queue = self.bot, self.bot.task_queue
         if owner is not None:
             check(bot.admin_panel.allowed(owner), '请重新登录工作台')
+        if op == "storage":
+            alerts = bot.admission_alerts
+            alerts.health = await asyncio.to_thread(alerts.probe_storage)
+            return alerts.snapshot()
         if op == "mappings":
             page = p.get("page", "1")
             check(isinstance(page, str) and re.fullmatch(r"[1-9][0-9]{0,8}", page), "页码必须是正整数")
@@ -508,7 +512,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"authenticated": bool(csrf), "csrf": csrf},
             )
         identity = None
-        if path in ("/api/state", "/api/queue-task", "/api/download-history"):
+        if path in ("/api/state", "/api/storage", "/api/queue-task", "/api/download-history"):
             identity = self.identity()
             if not identity:
                 return self.reply(401, {"error": "请先登录工作台"})
@@ -530,6 +534,13 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path.startswith("/api/staged-media/"):
             return self.staged_media(path.removeprefix("/api/staged-media/"), download=url.query == "download=1")
+        if path == "/api/storage":
+            try:
+                return self.reply(200, self.server.console.dispatch("storage", owner=identity[0]))
+            except TimeoutError:
+                return self.reply(503, {"error": "存储检测超时"})
+            except ValueError as exc:
+                return self.reply(401, {"error": str(exc)})
         if path == "/api/state":
             params = {key: values[0] if len(values) == 1 else ""
                       for key, values in parse_qs(url.query, keep_blank_values=True).items()

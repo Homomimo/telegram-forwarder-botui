@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import time
 from asyncio import sleep
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -62,6 +63,7 @@ def alert_text(rows):
 class AdmissionAlerts:
     def __init__(self, bot, map_file):
         self.bot = bot
+        self.map_file = Path(map_file)
         self.path = Path(str(map_file) + '.alerts.json')
         self.batches = []
         self.dirty = False
@@ -288,19 +290,43 @@ class AdmissionAlerts:
                 batch['delivered'].append(admin)
                 self.dirty = True
 
+    def probe_storage(self):
+        health = {}
+        folder = self.map_file.parent
+        try:
+            health['free'] = shutil.disk_usage(folder).free
+            with tempfile.TemporaryFile(dir=folder) as probe:
+                probe.write(b'1')
+                probe.flush()
+            health['status'] = '目录可写'
+        except OSError as exc:
+            health.update(status=storage_error(exc), failed=True)
+
+        # Separate read-only connections cannot create missing databases or wait
+        # on the listener's connection. The mapping database is initialized lazily.
+        databases = [('queue', self.bot.task_queue.journal.path, 'SELECT id FROM jobs LIMIT 1'),
+                     ('mapping', self.map_file, 'SELECT source_message_id FROM monitor_messages LIMIT 1')]
+        for name, path, query in databases:
+            try:
+                if not path.exists():
+                    health[name] = '文件不存在或尚未初始化'
+                    if name == 'queue':
+                        health['failed'] = True
+                    continue
+                uri = path.resolve().as_uri() + '?mode=ro'
+                with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+                    db.execute(query).fetchone()
+                health[name] = '可读取'
+            except STORAGE_ERRORS as exc:
+                health[name] = storage_error(exc)
+                health['failed'] = True
+        health['at'] = time.time()
+        return health
+
     async def watch(self, admins, timeout):
         while True:
             try:
-                folder = Path(self.bot.task_queue.journal.path).parent
-                try:
-                    free = shutil.disk_usage(folder).free
-                    with tempfile.TemporaryFile(dir=folder) as probe:
-                        probe.write(b'1')
-                        probe.flush()
-                    self.health = dict(status='目录可写', free=free)
-                except OSError as exc:
-                    self.health = dict(status=storage_error(exc), failed=True)
-                self.health['at'] = time.time()
+                self.health = await asyncio.to_thread(self.probe_storage)
                 await self.refresh(admins, timeout)
             except Exception:
                 logger.exception('监听异常核对失败，将重试')
@@ -310,5 +336,8 @@ class AdmissionAlerts:
         rows = [row for batch in reversed(self.batches) for row in reversed(batch['rows'])]
         pending = [row for row in rows if not row['confirmed']]
         resolved = [row for row in rows if row['confirmed']]
-        return dict(health=self.health, warning=self.write_error, pending=len(pending),
+        persistence = '已保存' if rows else '暂无记录'
+        if self.dirty:
+            persistence = '等待写入'
+        return dict(health=self.health, warning=self.write_error, persistence=persistence, pending=len(pending),
                     rows=pending[:20] + resolved[:max(0, 20 - len(pending))])
