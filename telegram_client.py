@@ -329,7 +329,7 @@ class RelayClient:
             self._startup_since = None
 
     @contextmanager
-    def _cursor_io(self, channel=None):
+    def _cursor_io(self, channel=None, *, initializing=False):
         # Restrict reporting to storage operations. Network errors use the normal recovery path.
         try:
             yield
@@ -337,7 +337,7 @@ class RelayClient:
             if self.cursor_status:
                 channels = [channel] if channel is not None else self._watch_sources()
                 for source in channels:
-                    if self._watches_channel(source):
+                    if initializing or self._watches_channel(source):
                         self.cursor_status(source, exc)
             raise
 

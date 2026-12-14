@@ -23,14 +23,16 @@ STORAGE_ERRORS = (sqlite3.Error, OSError)
 CHINA = timezone(timedelta(hours=8))
 
 
-def storage_error(exc):
-    reason = getattr(exc, 'strerror', None) or str(exc)
-    reason = re.sub(r'https?://\S+|\b\d+:[\w-]{20,}|[\w-]{40,}', '[已隐藏]', reason)
-    reason = re.sub(r'(?i)(token|password|secret|session|api_hash)\s*[:=]\s*\S+', '[已隐藏]', reason)
+def storage_error(exc, *, include_reason=True):
     code = getattr(exc, 'sqlite_errorname', None) or getattr(exc, 'errno', None)
     label = type(exc).__name__
     if code:
         label += f' ({code})'
+    if not include_reason:
+        return label
+    reason = getattr(exc, 'strerror', None) or str(exc)
+    reason = re.sub(r'https?://\S+|\b\d+:[\w-]{20,}|[\w-]{40,}', '[已隐藏]', reason)
+    reason = re.sub(r'(?i)(token|password|secret|session|api_hash)\s*[:=]\s*\S+', '[已隐藏]', reason)
     return f'{label}：{" ".join(reason.split())[:140]}'
 
 
@@ -38,8 +40,22 @@ def timestamp(value):
     return datetime.fromtimestamp(value, CHINA).strftime('%Y-%m-%d %H:%M:%S')
 
 
+def read_only(path):
+    uri = path.resolve().as_uri() + '?mode=ro'
+    return closing(sqlite3.connect(uri, uri=True, timeout=0.1))
+
+
+def read_receipts(db, source, target, ids):
+    return db.execute(
+        'SELECT target_message_id, confirmed_at FROM monitor_messages '
+        'WHERE source_chat_id=? AND target_chat_id=? AND target_message_id>0 '
+        'AND source_message_id IN (SELECT value FROM json_each(?)) ORDER BY source_message_id',
+        (source, target, json.dumps(ids))).fetchall()
+
+
 def valid_row(row):
-    if not isinstance(row, dict) or row.get('mode') not in ('monitor_copy', 'monitor_edit', 'listener_cursor'):
+    if not isinstance(row, dict) or row.get('mode') not in (
+            'monitor_copy', 'monitor_edit', 'listener_cursor', 'queue_start'):
         return False
     for field in ('at', 'confirmed', 'edit_at', 'merged_at'):
         if field == 'merged_at' and field not in row:
@@ -49,6 +65,9 @@ def valid_row(row):
             return False
     if not all(isinstance(row.get(field), str) for field in ('error', 'status')):
         return False
+    if row['mode'] == 'queue_start':
+        return (row.get('source', 0) is None and row.get('target', 0) is None
+                and row.get('ids') == [] and row.get('destinations') == [] and not row.get('cursor'))
     for field in ('source', 'target'):
         if type(row.get(field)) is not int or not 0 < row[field] < 2**63:
             return False
@@ -86,7 +105,9 @@ def alert_text(rows):
     lines = [title + '（北京时间）']
     for row in rows:
         source, target = row['source'], row['target']
-        if row['mode'] == 'listener_cursor':
+        if row['mode'] == 'queue_start':
+            lines.extend(['', '队列启动'])
+        elif row['mode'] == 'listener_cursor':
             lines.extend(['', f'监听游标：{source} → {target}'])
         else:
             ids = ','.join(map(str, row['ids']))
@@ -115,7 +136,10 @@ class AdmissionAlerts:
         self.late_edits = {}
         self.late_cursors = {}
         self.late_merges = {}
+        self.queue_ready_at = 0
         self.health = dict(status='等待检测')
+        self.last_ok = None
+        self.cached_diagnostic = None
         self.lock = asyncio.Lock()
         self.loaded = False
         self.load()
@@ -174,6 +198,13 @@ class AdmissionAlerts:
         for batch in clean + self.batches:
             rows = []
             for row in batch['rows']:
+                # A new failure after a completed catch-up is a separate event.
+                # Apply the recovery before deduplicating by channel.
+                if not row['confirmed'] and row['mode'] == 'listener_cursor':
+                    recovered = self.late_cursors.get((row['source'], row['target']), 0)
+                    if recovered and recovered >= row['at']:
+                        row.update(confirmed=recovered, status='游标已恢复并完成补拉，投递结果单独核对')
+                        self.dirty = True
                 if not row['confirmed']:
                     key = (row['mode'], row['source'], row['target'], tuple(row['ids']), row['edit_at'])
                     if key in pending:
@@ -193,12 +224,7 @@ class AdmissionAlerts:
         # Only verified work observed during the read outage can update old records.
         for row in self.pending():
             source, target = row['source'], row['target']
-            if row['mode'] == 'listener_cursor':
-                recovered = self.late_cursors.get((source, target), 0)
-                if recovered and recovered >= row['at']:
-                    row.update(confirmed=recovered, status='游标已恢复并完成补拉，投递结果单独核对')
-                    self.dirty = True
-            elif row['mode'] == 'monitor_edit':
+            if row['mode'] == 'monitor_edit':
                 key = source, row['ids'][0], target
                 if self.late_merges.get(key, -1) >= row['edit_at']:
                     row['merged_at'] = row['edit_at']
@@ -210,13 +236,15 @@ class AdmissionAlerts:
         self.late_cursors.clear()
         self.late_merges.clear()
         self.late_edits.clear()
+        if self.queue_ready_at:
+            self.queue_recovered(self.queue_ready_at)
 
     def save(self):
         if not self.dirty or not self.loaded:
             return
         try:
             accounts.private_write(self.path, self.batches)
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             if not self.write_error:
                 logger.exception('监听告警暂未写入磁盘')
             self.write_error = '告警仅保存在内存中：' + storage_error(exc)
@@ -317,22 +345,36 @@ class AdmissionAlerts:
                 self.dirty = True
         self.save()
 
-    def check(self, row):
+    def queue_recovered(self, ready_at):
+        self.queue_ready_at = ready_at
+        for row in self.pending():
+            if row['mode'] == 'queue_start' and row['at'] <= ready_at:
+                row.update(confirmed=ready_at, status='持久化队列已启动，投递结果单独核对')
+                self.dirty = True
+        self.save()
+
+    def check_mapping(self, db, row):
         source, target, ids = row['source'], row['target'], row['ids']
-        if row['mode'] == 'listener_cursor':
-            row['status'] = '等待监听游标恢复并完成补拉'
-            return
-        journal = self.bot.task_queue.journal
         if row['mode'] == 'monitor_copy':
-            receipts = self.bot.monitor_message_map().receipts(source, target, ids)
+            receipts = read_receipts(db, source, target, ids)
             if len(receipts) == len(ids):
                 row.update(confirmed=max(date for _, date in receipts),
                            destinations=[mid for mid, _ in receipts], status='已确认转发映射')
-                return
+                return True
             if receipts:
                 row['status'] = f'仅确认 {len(receipts)}/{len(ids)} 项映射，需核对相册'
-                return
-        states = journal.monitor_states(source, target, ids, row['mode'], row['edit_at'])
+                return True
+        elif db.execute('SELECT 1 FROM monitor_pruned_ids WHERE source_chat_id=? AND source_message_id=? '
+                        'AND target_chat_id=?', (source, ids[0], target)).fetchone():
+            if not read_receipts(db, source, target, ids):
+                row['status'] = '目标帖映射已清理，请人工核对编辑'
+                return True
+        return False
+
+    def check_queue(self, db, row):
+        journal = self.bot.task_queue.journal
+        states = journal.monitor_states(row['source'], row['target'], row['ids'], row['mode'], row['edit_at'],
+                                        connection=db)
         if 'review' in states:
             row['status'] = '队列中有待人工核对的任务'
         elif states:
@@ -344,28 +386,73 @@ class AdmissionAlerts:
         else:
             row['status'] = '未找到队列任务或完整映射，请核对是否漏转'
 
+    def check_rows(self, previous):
+        # Work only on copies. Limit lock waits to one per database per pass,
+        # even if many alerts have changed for the same channel.
+        rows = [row.copy() for row in previous]
+        posts = []
+        for row in rows:
+            if row['mode'] == 'queue_start':
+                row['status'] = '等待持久化队列启动'
+            elif row['mode'] == 'listener_cursor':
+                row['status'] = '等待监听游标恢复并完成补拉'
+            else:
+                posts.append(row)
+        if not posts:
+            return rows
+        needs_queue = []
+        mapped = 0
+        try:
+            if self.map_file.exists():
+                with read_only(self.map_file) as db:
+                    for row in posts:
+                        if not self.check_mapping(db, row):
+                            needs_queue.append(row)
+                        mapped += 1
+            else:
+                needs_queue = posts
+        except STORAGE_ERRORS as exc:
+            for row in posts[mapped:]:
+                row['status'] = '映射核对失败：' + storage_error(exc)
+
+        journal = self.bot.task_queue.journal
+        cursors = {}
+        checked = 0
+        try:
+            with read_only(journal.path) as db:
+                for row in needs_queue:
+                    self.check_queue(db, row)
+                    checked += 1
+                for old, row in zip(previous, rows):
+                    if old['status'] == row['status'] or not row['ids']:
+                        continue
+                    source = row['source']
+                    if source not in cursors:
+                        cursors[source] = journal.channel_post_id(AUTOMATIC_CURSOR, source, connection=db)
+        except STORAGE_ERRORS as exc:
+            for row in needs_queue[checked:]:
+                row['status'] = '队列核对失败：' + storage_error(exc)
+        for old, row in zip(previous, rows):
+            if old['status'] != row['status']:
+                row.pop('cursor', None)
+                if row['ids'] and row['source'] in cursors:
+                    row['cursor'] = cursors[row['source']]
+        return rows
+
     async def refresh(self, admins, timeout):
         async with self.lock:
             if not self.loaded:
                 self.load()
-            unavailable = None
-            for row in self.pending():
-                previous = row.copy()
-                if not unavailable:
-                    try:
-                        self.check(row)
-                    except STORAGE_ERRORS as exc:
-                        # Avoid paying SQLite's lock timeout for every affected post.
-                        unavailable = '核对失败：' + storage_error(exc)
-                if unavailable:
-                    row['status'] = unavailable
-                elif row['status'] != previous['status']:
-                    try:
-                        row['cursor'] = self.bot.task_queue.journal.channel_post_id(AUTOMATIC_CURSOR, row['source'])
-                    except STORAGE_ERRORS:
+            pending = list(self.pending())
+            if pending:
+                previous = [row.copy() for row in pending]
+                checked = await asyncio.to_thread(self.check_rows, previous)
+                for row, old, result in zip(pending, previous, checked):
+                    # A newer edit or a verified receipt may have arrived during I/O.
+                    if row == old and result != old:
                         row.pop('cursor', None)
-                if previous != row:
-                    self.dirty = True
+                        row.update(result)
+                        self.dirty = True
             self.save()
             completed = []
             for batch in self.batches.copy():
@@ -447,8 +534,7 @@ class AdmissionAlerts:
                     if name == 'queue':
                         health['failed'] = True
                     continue
-                uri = path.resolve().as_uri() + '?mode=ro'
-                with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+                with read_only(path) as db:
                     db.execute(query).fetchone()
                 health[name] = '可读取'
             except STORAGE_ERRORS as exc:
@@ -457,10 +543,20 @@ class AdmissionAlerts:
         health['at'] = time.time()
         return health
 
+    async def check_storage(self):
+        health = await asyncio.to_thread(self.probe_storage)
+        if not self.health.get('at') or health['at'] >= self.health['at']:
+            self.health = health
+            if not health.get('failed'):
+                self.last_ok = health
+            # Publish a complete snapshot for the HTTP thread. Never iterate
+            # over live batches there if the event loop cannot respond.
+            self.cached_diagnostic = self.snapshot()
+
     async def watch(self, admins, timeout):
         while True:
             try:
-                self.health = await asyncio.to_thread(self.probe_storage)
+                await self.check_storage()
                 await self.refresh(admins, timeout)
             except Exception:
                 logger.exception('监听异常核对失败，将重试')
@@ -474,5 +570,6 @@ class AdmissionAlerts:
         if self.dirty:
             persistence = '等待写入'
         warning = ' '.join(filter(None, (self.write_error, self.damage_warning)))
-        return dict(health=self.health, warning=warning, persistence=persistence, pending=len(pending),
-                    rows=pending[:20] + resolved[:max(0, 20 - len(pending))])
+        visible = pending[:20] + resolved[:max(0, 20 - len(pending))]
+        return dict(health=self.health, last_ok=self.last_ok, warning=warning, persistence=persistence,
+                    pending=len(pending), rows=[row.copy() for row in visible])

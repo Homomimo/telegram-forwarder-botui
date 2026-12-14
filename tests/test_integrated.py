@@ -435,6 +435,14 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(status, 401)
             bot.monitor_message_map()
             db = queue.journal.open()
+            status, healthy = await asyncio.to_thread(request, '/api/storage')
+            self.assertEqual(status, 200)
+            self.assertEqual(healthy['health']['queue'], '可读取')
+            with patch.object(handler.server.console, 'dispatch', side_effect=TimeoutError):
+                status, stale = await asyncio.to_thread(request, '/api/storage')
+                self.assertEqual(status, 200)
+                self.assertEqual(stale['health'], healthy['health'])
+                self.assertIn('上次检测结果', stale['warning'])
             original_timeout = db.execute('PRAGMA busy_timeout').fetchone()[0]
             db.execute('PRAGMA busy_timeout=20')
             try:
@@ -446,6 +454,7 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
                     self.assertEqual(status, 200)
                     self.assertIn('SQLITE_BUSY', info['health']['queue'])
                     self.assertEqual(info['health']['mapping'], '可读取')
+                    self.assertEqual(info['last_ok'], healthy['health'])
             finally:
                 db.execute(f'PRAGMA busy_timeout={original_timeout}')
             status, info = await asyncio.to_thread(request, '/api/storage')

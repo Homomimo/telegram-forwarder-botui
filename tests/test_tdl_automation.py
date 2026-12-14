@@ -1165,6 +1165,9 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(maps.get(SOURCE, 36, TARGET), 836)
         self.assertTrue(forward_task(self.bot, failed.job_id)['can_retry_edit'])
         self.assertEqual(await self.bot.clear_monitor_mappings(), 3)
+        await self.bot.admission_alerts.refresh([], 1)
+        pending, = self.bot.admission_alerts.pending()
+        self.assertIn('映射已清理', pending['status'])
         self.assertFalse(forward_task(self.bot, failed.job_id)['can_retry_edit'])
         with self.assertRaises(ValueError):
             self.bot.retry_edit(failed.job_id)

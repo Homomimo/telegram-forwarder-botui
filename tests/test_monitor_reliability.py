@@ -290,8 +290,13 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             await alerts.refresh([10], 1)
             alerts.confirm_edit(NS(edit_key=(SOURCE, 7, TARGET), last_edit_at=100), 807)
             alerts.cursor_recovered(SOURCE, TARGET)
+            with patch('admission_alerts.time.time', return_value=alerts.late_cursors[SOURCE, TARGET] + 1):
+                alerts.record('listener_cursor', SOURCE, TARGET, [], 'fault after recovery')
             alerts.record('monitor_edit', SOURCE, TARGET, [7], 'busy', 101)
         await alerts.refresh([10], 1)
+        cursor, = [row for row in alerts.pending() if row['mode'] == 'listener_cursor']
+        self.assertEqual(cursor['error'], 'fault after recovery')
+        alerts.cursor_recovered(SOURCE, TARGET)
         self.assertEqual(alerts.snapshot()['pending'], 2)
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {8: 808})
         await alerts.refresh([10], 1)
@@ -330,6 +335,30 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIn('1/2', alerts.snapshot()['rows'][0]['status'])
         maps.remember(SOURCE, TARGET, {6: 607})
         await alerts.refresh([], 1)
+        self.assertEqual(alerts.snapshot()['pending'], 0)
+
+    async def test_locked_queue_cannot_delay_or_hide_confirmed_mappings(self):
+        alerts = self.bot.admission_alerts
+        journal = self.bot.task_queue.journal
+        journal.save_channel_pts(app.AUTOMATIC_CURSOR, SOURCE, 100, post_id=10)
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {5: 505, 6: 506})
+        for mid in (5, 6, 7):
+            alerts.record('monitor_copy', SOURCE, TARGET, [mid], 'full')
+        lock = sqlite3.connect(journal.path)
+        try:
+            lock.execute('BEGIN EXCLUSIVE')
+            with patch.object(journal, 'open', side_effect=AssertionError('used main connection')):
+                await asyncio.wait_for(alerts.refresh([], 1), 3)
+        finally:
+            lock.close()
+        pending, = alerts.pending()
+        self.assertEqual(pending['ids'], [7])
+        self.assertIn('SQLITE_BUSY', pending['status'])
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {7: 507, 8: 508})
+        alerts.record('monitor_copy', SOURCE, TARGET, [8], 'full')
+        with patch.object(journal, 'channel_post_id', wraps=journal.channel_post_id) as cursor:
+            await alerts.refresh([], 1)
+            self.assertEqual(cursor.call_count, 1)
         self.assertEqual(alerts.snapshot()['pending'], 0)
 
     async def test_queue_and_cursor_do_not_clear_alert_when_storage_recovers(self):

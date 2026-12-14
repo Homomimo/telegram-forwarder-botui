@@ -34,7 +34,7 @@ import manual_forward
 import relay_delivery
 from delivery_review import COPY_WAIT, REJECTED as DEFINITELY_REJECTED, DeliveryReview
 import accounts
-from admission_alerts import AdmissionAlerts, storage_error
+from admission_alerts import AdmissionAlerts, read_receipts, storage_error
 from admin_panel import (
     SYNC_PACING_HELP, SYNC_PACING_MAX, SYNC_PACING_SECONDS_ERROR, AdminPanel, Session as PanelSession,
     parse_sync_pacing_seconds, return_panel_buttons, sync_pacing_label,
@@ -768,7 +768,6 @@ class TaskQueue:
 
     def _park_copy(self, task, reason):
         task.status = TaskStatus.PENDING
-        task.wait_reason = '等待队列存储恢复，自动核对发送记录'
         self._store_wait[task.job_id] = task
         self.bot._record_monitor_failure('monitor_copy', task.source_chat_id, task.target_chat_id,
                                          task.message_ids, f'队首任务 #{task.job_id} · {reason}')
@@ -1558,7 +1557,7 @@ class TaskQueue:
                     (self.journal.ordered and task.mode == 'monitor_copy')):
                 task.pause_reason = '任务异常中断，请核对目标频道'
                 self.journal.save(task, 'review')
-            raise
+                task.delivery_recorded = True
             raise
         if task.mode not in ('monitor_copy', 'monitor_edit'):
             return  # Manual delivery is finalized before updating the status message.
@@ -1942,8 +1941,8 @@ class TaskQueue:
         elif category == 'peer':
             info['wait_reason'] = '频道信息尚未就绪，等待频道更新'
         elif category == 'store':
-            if self.journal.ordered and task.mode == 'monitor_copy':
-                info['wait_reason'] = task.wait_reason or '等待存储恢复，自动核对队首任务'
+            if self._head_watch is not None and task.mode == 'monitor_copy':
+                info['wait_reason'] = '等待存储恢复，自动核对队首任务'
             else:
                 info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
         return info
@@ -2642,11 +2641,7 @@ class MonitorMessageMap:
         return self.mapped_post(source_chat_id, source_message_id, target_chat_id)[0]
 
     def receipts(self, source, target, ids):
-        return self.db.execute(
-            'SELECT target_message_id, confirmed_at FROM monitor_messages '
-            'WHERE source_chat_id=? AND target_chat_id=? AND target_message_id>0 '
-            'AND source_message_id IN (SELECT value FROM json_each(?)) ORDER BY source_message_id',
-            (source, target, json.dumps(ids))).fetchall()
+        return read_receipts(self.db, source, target, ids)
 
     def mapped_post(self, source_chat_id, source_message_id, target_chat_id):
         row = self.db.execute(
@@ -5879,12 +5874,47 @@ class TelegramBot:
         if not self.target_chat_id:
             logger.warning('[启动/配置] 未设置目标频道；转发前请用 /forwardto 或配置 FORWARD_TO_CHAT_ID')
 
+    async def _start_storage(self, *, cursor_since=None):
+        # Keep the original bootstrap boundary across retries, including time
+        # spent waiting for SQLite before the Bot can log in.
+        delay = 1
+        while not self._stopping:
+            try:
+                if cursor_since is not None:
+                    self.prepare_listener_cursors(cursor_since)
+                else:
+                    await self.task_queue.start()
+                return
+            except (sqlite3.Error, OSError) as exc:
+                # Startup exceptions can include account data. Persist only
+                # the exception class and the database or system error code.
+                reason = storage_error(exc, include_reason=False)
+                if cursor_since is not None:
+                    # Pre-login failures are persisted now. The notification
+                    # watcher will reconcile them once the client is ready.
+                    routes = self._configured_monitor_routes(
+                        self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs)
+                    for source, (_, target, _) in routes.items():
+                        if target and target != source:
+                            self.admission_alerts.record('listener_cursor', source, target, [],
+                                                         '启动监听游标 · ' + reason)
+                    self.admission_alerts.record('queue_start', None, None, [], '启动存储 · ' + reason)
+                else:
+                    self._record_monitor_failure('queue_start', None, None, [], '队列恢复 · ' + reason)
+                if not sqlite_is_busy(exc):
+                    logger.error('[启动/存储] 无法初始化，停止启动：%s', reason)
+                    raise
+                logger.warning('[启动/存储] 数据库繁忙，%s 秒后重试：%s', delay, reason)
+                await asyncio.sleep(delay)
+                delay = min(30, delay * 2)
+        raise asyncio.CancelledError
+
     async def start(self) -> None:
         started = time.monotonic()
         self._stopping = False
         self._startup_phase = '配置'
         if self.listener_engine:
-            self.prepare_listener_cursors(int(time.time()))
+            await self._start_storage(cursor_since=int(time.time()))
         self._log_startup_settings()
         self._startup_phase = 'Bot 登录'
         if not self._bot_handlers_registered:
@@ -5898,7 +5928,8 @@ class TelegramBot:
         await self.start_user_monitor()
         self._startup_phase = '队列恢复'
         logger.info('[启动/队列] 正在恢复持久化任务')
-        await self.task_queue.start()
+        await self._start_storage()
+        self.admission_alerts.queue_recovered(time.time())
         if self._admission_watch is None:
             self._admission_watch = asyncio.create_task(self.admission_alerts.watch(ADMIN_IDS, STATUS_RPC_TIMEOUT))
         if self.tdl_monitor is not None and self.listener_engine != 'kurigram':
