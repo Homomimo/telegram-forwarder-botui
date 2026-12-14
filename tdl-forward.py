@@ -481,6 +481,7 @@ class TaskQueue:
                             if pairs:
                                 m.remember(task.source_chat_id, task.target_chat_id, new, f'tdl:{pairs.actor}',
                                            album_member=task.grouped_id is not None)
+                                self.bot.admission_alerts.confirm_clone(task, pairs)
                                 self.save_copy_receipts(task, pairs, state=state)
                                 received_at = pairs.received_at
                         except (OSError, ValueError, KeyError, TypeError, relay_delivery.Uncertain, CopyOutcomeUnknown):
@@ -605,6 +606,7 @@ class TaskQueue:
         if maps.get(*task.edit_key) != mapped or sender.partition(':')[2] != str(actor):
             return
         if pairs:
+            self.bot.admission_alerts.confirm_edit(task, mapped)
             self.journal.discard([task.job_id])
         elif not task.verify_edit:
             task.auto_tdl_attempt = None
@@ -1319,6 +1321,7 @@ class TaskQueue:
                     and not self.active_copy(task)
                     and self.bot.monitor_message_map().get(*task.edit_key) is None):
                 # Clone reads the current source. An edit during a send must still be reconciled.
+                self.bot.admission_alerts.merge_edit(task.edit_key, last_edit_at)
                 return self.queue.qsize()
             if last_edit_at:
                 task.last_edit_at = last_edit_at
@@ -4377,6 +4380,7 @@ class TelegramBot:
                     return
                 reserved = {mid: secrets.randbits(63) or 1 for mid in ids}
                 command = relay_delivery.prepare_automatic_clone(self, task, actor, reserved)
+                self.admission_alerts.bind_clone(task)
                 queue.journal.save(task, 'sending')
                 if not mappings.reserve(source, target, ids, whole_album=whole_album, nonces=reserved):
                     task.status = mappings.batch_copy_state(source, target, ids, whole_album=whole_album)
@@ -4420,6 +4424,7 @@ class TelegramBot:
             async with self._monitor_db_lock:
                 self.monitor_message_map().remember(source, target, pairs, f'tdl:{pairs.actor}',
                                                     album_member=whole_album)
+                self.admission_alerts.confirm_clone(task, pairs)
             queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
         except sqlite3.Error as exc:
             raise CopyOutcomeUnknown('TDL 投递已确认，但未能保存映射', confirmed_pairs=pairs) from exc

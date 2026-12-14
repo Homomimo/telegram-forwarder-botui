@@ -221,6 +221,23 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(alerts.snapshot()['pending'], 0)
         self.assertIn('已恢复', self.bot.client.edit_message.await_args.args[2])
 
+    async def test_confirmation_during_admin_rpc_keeps_notification_open_until_updated(self):
+        alerts = self.bot.admission_alerts
+        alerts.record('monitor_edit', SOURCE, TARGET, [7], 'full', 100)
+        task = NS(edit_key=(SOURCE, 7, TARGET), last_edit_at=101)
+
+        async def send(admin, text):
+            alerts.confirm_edit(task, 807)
+            return NS(id=42)
+
+        self.bot.client.send_message.side_effect = send
+        await alerts.refresh([10], 1)
+        await self.reopen()
+        await self.bot.admission_alerts.refresh([10], 1)
+        args = self.bot.client.edit_message.await_args.args
+        self.assertEqual(args[:2], (10, 42))
+        self.assertIn('已恢复', args[2])
+
     async def test_unreadable_alerts_merge_after_repair_without_overwriting_disk(self):
         old = self.bot.admission_alerts
         old.record('monitor_copy', SOURCE, TARGET, [5], 'full')

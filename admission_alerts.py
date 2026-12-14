@@ -144,6 +144,40 @@ class AdmissionAlerts:
                 self.dirty = True
         self.save()
 
+    def merge_edit(self, key, edit_at):
+        # A replay can be folded into an unsent copy. A pre-existing mapping alone
+        # cannot prove the clone included this edit.
+        for row in self.pending():
+            if (row['mode'] == 'monitor_edit' and row['edit_at'] <= edit_at
+                    and key == (row['source'], row['ids'][0], row['target'])):
+                row['merged_at'] = row['edit_at']
+                self.dirty = True
+        self.save()
+
+    def bind_clone(self, task):
+        merged = []
+        for row in self.pending():
+            if (row['mode'] == 'monitor_edit' and row.get('merged_at') == row['edit_at']
+                    and row['source'] == task.source_chat_id and row['target'] == task.target_chat_id
+                    and row['ids'][0] in task.message_ids):
+                merged.append([row['ids'][0], row['edit_at']])
+        if merged:
+            task.auto_tdl_attempt['merged_edits'] = merged
+
+    def confirm_clone(self, task, pairs):
+        # Only called with verified receipts for this exact persisted attempt.
+        merged = task.auto_tdl_attempt.get('merged_edits')
+        if not merged:
+            return
+        for row in self.pending():
+            if row['mode'] != 'monitor_edit' or row['source'] != task.source_chat_id or row['target'] != task.target_chat_id:
+                continue
+            mid = row['ids'][0]
+            if mid in pairs and [mid, row['edit_at']] in merged:
+                row.update(confirmed=time.time(), destinations=[pairs[mid]], status='已确认包含编辑的转发回执')
+                self.dirty = True
+        self.save()
+
     def cursor_recovered(self, source, target):
         for row in self.pending():
             if row['mode'] == 'listener_cursor' and row['source'] == source and row['target'] == target:
@@ -171,6 +205,8 @@ class AdmissionAlerts:
             row['status'] = '队列中有待人工核对的任务'
         elif states:
             row['status'] = '找到相关队列任务，尚未确认送达'
+        elif row.get('merged_at') == row['edit_at']:
+            row['status'] = '编辑已合并，尚未确认对应的转发回执'
         elif row['mode'] == 'monitor_edit':
             row['status'] = '未确认编辑同步，请核对目标内容'
         else:
@@ -210,7 +246,10 @@ class AdmissionAlerts:
                     batch.update(text=text, delivered=[])
                     self.dirty = True
                 await self.update_admins(batch, admins, timeout)
-                if all(row['confirmed'] for row in batch['rows']) and set(admins) <= set(batch['delivered']):
+                # An edit may finish while the Telegram request is in flight.
+                # Delivery of the previous text must not close the new version.
+                if (all(row['confirmed'] for row in batch['rows']) and text == alert_text(batch['rows'])
+                        and set(admins) <= set(batch['delivered'])):
                     batch['closed'] = True
                     self.dirty = True
                     completed.append(batch)
