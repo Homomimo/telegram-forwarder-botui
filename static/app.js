@@ -653,6 +653,10 @@ function draw() {
   let body = "";
   if (page === "home") {
     body = metrics(tasks) + renderQueue(tasks, "compact");
+    if (s.admission?.pending || s.admission?.warning || s.admission?.health.failed) {
+      body = card("监听与存储", renderAdmission(s.admission, table, true),
+        btn("settings", "查看详情")) + body;
+    }
   } else if (page === "jobs") {
     body = renderQueue(tasks);
   } else if (page === "history") {
@@ -703,6 +707,7 @@ function draw() {
       `<tr><td>${esc(channelLabel(row.source))}</td><td>${esc(channelLabel(row.target))}</td><td>${row.enabled ? "启用" : "暂停"}</td><td><div class="actions">${btn("editPair", "更改目标", "", row.source)}${btn("togglePair", row.enabled ? "暂停" : "恢复", "", row.source)}${btn("deletePair", "删除", "", row.source)}</div></td></tr>`
     ), "尚未配置频道配对。"), `<div class="actions">${btn("addPair", "新增配对")}${modeAction}</div>`);
   } else {
+    if (s.admission) body += card("监听与存储", renderAdmission(s.admission, table));
     const intervals = Object.entries(config.sync_intervals).map(([target, seconds]) =>
       `<tr><td>${esc(channelLabel(target))}</td><td>${secondsLabel(seconds)}</td><td>${btn("syncInterval", "设置间隔", "", target)}</td></tr>`
     );
@@ -765,6 +770,25 @@ function draw() {
   stopStagedThumbnails();
   if (page === "staged" && !mediaDialog.open) loadStagedThumbnails();
 }
+function renderAdmission({ health, warning, pending, rows }, table, compact = false) {
+  const space = health.free == null ? "" : " · 可用 " + stagedSize(health.free);
+  const checked = health.at ? " · " + downloadTimestamp(health.at) : "";
+  let html = pair("数据卷", health.status + space + checked);
+  if (warning) html += `<p role="alert">${esc(warning)}</p>`;
+  if (pending) html += `<p role="alert">${esc(pending)} 项入队异常尚未确认送达，请核对目标帖。</p>`;
+  if (compact) return html;
+  if (rows.length === 20) html += '<p class="hint">显示最近 20 项，未恢复的异常优先。</p>';
+  return html + table(["时间 / 类型", "源帖 → 目标频道", "异常原因", "核对结果"], rows.map((row) => {
+    const mode = row.mode === "monitor_edit" ? "编辑" : "复制";
+    const route = row.source + "/" + row.ids.join(", ") + " → " + row.target;
+    const result = tag(row.confirmed ? "done" : "review", row.confirmed ? "已恢复" : "待核对");
+    const detail = row.confirmed ? downloadTimestamp(row.confirmed) + " · 目标帖 " + row.destinations.join(", ") : "";
+    return `<tr><td>${esc(downloadTimestamp(row.at))}<small class="cellSub">${mode}</small></td>
+      <td>${esc(route)}</td><td>${esc(row.error)}</td>
+      <td>${result}<small class="cellSub">${esc(row.status)} ${esc(detail)}</small></td></tr>`;
+  }), "暂无监听入队异常。");
+}
+
 function stagedSize(size) {
   if (size < 1024) return `${size} B`;
   if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KB`;

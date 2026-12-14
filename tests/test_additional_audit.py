@@ -160,7 +160,7 @@ class AdditionalAuditTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.set()
 
-        async def notify(text):
+        async def notify(text, **kwargs):
             alert_started.set()
             await asyncio.Future()
 
@@ -178,9 +178,9 @@ class AdditionalAuditTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await q.start()
         await asyncio.wait_for(entered.wait(), 2)
         with patch.object(self.bot, 'notify_admins', side_effect=notify), patch.object(app, 'MONITOR_ALERT_WINDOW', 0):
-            self.bot._admission_failure_count = 1
-            self.bot._admission_alert = asyncio.create_task(self.bot._report_admission_failures())
-            with self.assertLogs(app.logger, 'ERROR'):
+            self.bot.admission_alerts.record('monitor_copy', SOURCE, TARGET, [10], 'full')
+            with patch.object(app, 'ADMIN_IDS', [10]):
+                self.bot._admission_alert = asyncio.create_task(self.bot._report_admission_failures())
                 await asyncio.wait_for(alert_started.wait(), 2)
             await asyncio.wait_for(self.bot.stop(), 2)
         user.forward.assert_awaited_once()

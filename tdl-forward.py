@@ -34,6 +34,7 @@ import manual_forward
 import relay_delivery
 from delivery_review import COPY_WAIT, REJECTED as DEFINITELY_REJECTED, DeliveryReview
 import accounts
+from admission_alerts import AdmissionAlerts, storage_error
 from admin_panel import (
     SYNC_PACING_HELP, SYNC_PACING_MAX, SYNC_PACING_SECONDS_ERROR, AdminPanel, Session as PanelSession,
     parse_sync_pacing_seconds, return_panel_buttons, sync_pacing_label,
@@ -1200,7 +1201,7 @@ class TaskQueue:
                        message_ids: Optional[list[int]] = None, source_chat_id: Optional[int] = None,
                        status_client: Optional[RelayClient] = None, *, target_chat_id: int,
                        album_member: bool = False, admission_epoch: Optional[int] = None, web_key=None,
-                       last_edit_at=0, boundary_review=None) -> Optional[int]:
+                       last_edit_at=0, boundary_review=None, admission_errors=None) -> Optional[int]:
         if self.bot._stopping or (admission_epoch is not None and admission_epoch != self.admission_epoch):
             return None  # The queue may already be drained and its worker gone.
         try:
@@ -1208,7 +1209,9 @@ class TaskQueue:
             return self._admit(event, link, status_msg_id, chat_id, grouped_id, mode, message_ids,
                                source_chat_id, status_client, target_chat_id, album_member, web_key, last_edit_at,
                                boundary_review)
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError) as exc:
+            if admission_errors is not None:
+                admission_errors.append(storage_error(exc))
             logger.exception('未能保存入队记录：%s → %s', link, target_chat_id)
             return None
 
@@ -2565,6 +2568,13 @@ class MonitorMessageMap:
     def get(self, source_chat_id: int, source_message_id: int, target_chat_id: int) -> Optional[int]:
         return self.mapped_post(source_chat_id, source_message_id, target_chat_id)[0]
 
+    def receipts(self, source, target, ids):
+        return self.db.execute(
+            'SELECT target_message_id, confirmed_at FROM monitor_messages '
+            'WHERE source_chat_id=? AND target_chat_id=? AND target_message_id>0 '
+            'AND source_message_id IN (SELECT value FROM json_each(?)) ORDER BY source_message_id',
+            (source, target, json.dumps(ids))).fetchall()
+
     def mapped_post(self, source_chat_id, source_message_id, target_chat_id):
         row = self.db.execute(
             "SELECT target_message_id,album_member FROM monitor_messages "
@@ -3137,8 +3147,8 @@ class TelegramBot:
         self._monitor_cleanup_task: Optional[asyncio.Task] = None
         self._monitor_cleanup_wake = asyncio.Event()
         self._admission_alert = None
-        self._admission_failures = deque(maxlen=20)
-        self._admission_failure_count = 0
+        self._admission_watch = None
+        self.admission_alerts = AdmissionAlerts(self, MONITOR_MAP_FILE)
         self.tdl_queue = accounts.TDLQueue()
         self.task_queue = TaskQueue(self)
         self.delivery_review = DeliveryReview(self)
@@ -3550,12 +3560,18 @@ class TelegramBot:
             lines.append("\n监听客户端：bot 推送监听\n")
         return "".join(lines)
 
-    async def notify_admins(self, text: str) -> None:
-        for admin_id in ADMIN_IDS:
+    async def notify_admins(self, text: str, *, recipients=None) -> dict[int, int]:
+        sent = {}
+        if recipients is None:
+            recipients = ADMIN_IDS
+        for admin_id in recipients:
             try:
-                await asyncio.wait_for(self.client.send_message(admin_id, text), STATUS_RPC_TIMEOUT)
+                message = await asyncio.wait_for(self.client.send_message(admin_id, text), STATUS_RPC_TIMEOUT)
+                if message is not None:
+                    sent[admin_id] = message.id
             except Exception as e:
                 logger.error('向管理员发送通知失败（%s）', type(e).__name__)
+        return sent
 
     def schedule_cleanup(self, action, delay: int):
         """One process-local timer, governed by the global switch and shutdown."""
@@ -3686,6 +3702,7 @@ class TelegramBot:
         queue = self.task_queue
         link = f'https://t.me/c/{source}/{ids[0]}'
         last_edit_at = time.time() if mode == 'monitor_edit' else 0
+        admission_errors = []
         for delay in (0, *MONITOR_ADMISSION_DELAYS):
             if delay:
                 await asyncio.sleep(delay)
@@ -3700,27 +3717,26 @@ class TelegramBot:
             position = await queue.add_task(event, link, None, event.chat_id, mode=mode, message_ids=ids,
                                             source_chat_id=source, target_chat_id=target, grouped_id=grouped_id,
                                             album_member=album_member, admission_epoch=epoch,
-                                            last_edit_at=last_edit_at, boundary_review=boundary_review)
+                                            last_edit_at=last_edit_at, boundary_review=boundary_review,
+                                            admission_errors=admission_errors)
             if position is not None:
                 return True
-        self._admission_failures.append(f'{mode}：{source}/{",".join(map(str, ids))} → {target}')
-        self._admission_failure_count += 1
+        if mode == 'monitor_copy':
+            try:
+                if len(self.monitor_message_map().receipts(source, target, ids)) == len(ids):
+                    logger.info('重复更新已有完整转发映射：%s → %s', link, target)
+                    return True
+            except (sqlite3.Error, OSError):
+                logger.exception('无法核对重复更新，保留告警')
+        reason = admission_errors[-1] if admission_errors else '未返回入队结果'
+        self.admission_alerts.record(mode, source, target, ids, reason, last_edit_at)
         if self._admission_alert is None or self._admission_alert.done():
             self._admission_alert = asyncio.create_task(self._report_admission_failures())
         return False
 
-    def _log_admission_failures(self):
-        text = (f'⚠️ {self._admission_failure_count} 个监听任务未能持久化（最近 20 项）：\n'
-                + '\n'.join(self._admission_failures) + '\n请检查数据卷，并在恢复后核对源帖。')
-        self._admission_failures.clear()
-        self._admission_failure_count = 0
-        logger.error('%s', text)
-        return text
-
     async def _report_admission_failures(self):
-        while self._admission_failure_count:
-            await asyncio.sleep(MONITOR_ALERT_WINDOW)
-            await self.notify_admins(self._log_admission_failures()[:3900])
+        await asyncio.sleep(MONITOR_ALERT_WINDOW)
+        await self.admission_alerts.refresh(ADMIN_IDS, STATUS_RPC_TIMEOUT)
 
     def route_since(self, source):
         if self.strict_pairs:
@@ -4453,6 +4469,7 @@ class TelegramBot:
             raise ValueError('TDL 发布前检查失败，未编辑目标帖')
         logger.info("已同步 TDL 频道编辑：任务=%s %s → %s/%s",
                     task.job_id, task.link, task.target_chat_id, mapped)
+        self.admission_alerts.confirm_edit(task, mapped)
         task.status = TaskStatus.COMPLETED
 
     async def process_monitor_task(self, task: ForwardTask) -> None:
@@ -4521,6 +4538,7 @@ class TelegramBot:
                         client, source_peer, target_peer = await self.monitor_route(task, sender_role)
                         await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
                 logger.info("已同步频道编辑：任务=%s %s -> %s/%s", task.job_id, task.link, target_id, mapped)
+                self.admission_alerts.confirm_edit(task, mapped)
             else:
                 if self.monitor_message_map().dismissed_copy(source_id, target_id, message_ids, task.grouped_id):
                     task.status = TaskStatus.COMPLETED
@@ -5765,6 +5783,8 @@ class TelegramBot:
         self._startup_phase = '队列恢复'
         logger.info('[启动/队列] 正在恢复持久化任务')
         await self.task_queue.start()
+        if self._admission_watch is None:
+            self._admission_watch = asyncio.create_task(self.admission_alerts.watch(ADMIN_IDS, STATUS_RPC_TIMEOUT))
         if self.tdl_monitor is not None and self.listener_engine != 'kurigram':
             self._tdl_monitor_task = asyncio.create_task(self.tdl_monitor.run())
         if self._monitor_cleanup_task is None:
@@ -5820,8 +5840,11 @@ class TelegramBot:
             self._admission_alert.cancel()
             await asyncio.gather(self._admission_alert, return_exceptions=True)
             self._admission_alert = None
-        if self._admission_failure_count:
-            self._log_admission_failures()
+        if self._admission_watch is not None:
+            self._admission_watch.cancel()
+            await asyncio.gather(self._admission_watch, return_exceptions=True)
+            self._admission_watch = None
+        self.admission_alerts.save()
         self.user_monitor_running = False
         jobs = tuple(self._delete_tasks)
         for job in jobs:
