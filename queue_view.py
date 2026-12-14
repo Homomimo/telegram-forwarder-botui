@@ -42,6 +42,8 @@ def forward_progress(category, task):
 
 def forward_row(category, task):
     state = '等待相册补齐' if category == 'peer' and task['waiting_for_album'] else FORWARD_STATES[category]
+    if category == 'store' and task['mode'] == 'monitor_copy':
+        state = '等待存储恢复'
     if task.get('blocked_by'):
         state = '等待前序'
     active = category == 'current_task' or (category == 'tdl_steps' and task['tdl_running'])

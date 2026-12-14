@@ -338,7 +338,8 @@ class TaskQueue:
         self.journal = TaskJournal(MONITOR_MAP_FILE)
         self._loaded = False
         self._peer_wait = {}
-        self._store_wait = {}  # Retry on restart, not on every new channel event.
+        self._store_wait = {}
+        self._head_watch = None
         self._manual_receipt_timer = None
         self.admission_epoch = 0
 
@@ -380,7 +381,10 @@ class TaskQueue:
     def _restore(self):
         if self._loaded:
             return
-        rows = self.journal.restore()
+        self._restore_rows(self.journal.restore(), startup=True)
+        self._loaded = True
+
+    def _restore_rows(self, rows, *, startup):
         # Do not rewrite or replay newer/invalid states as pending, even partially.
         for jid, state, _ in rows:
             if state not in ('pending', 'early', 'wait_peer', 'wait_album', 'wait_store',
@@ -570,11 +574,13 @@ class TaskQueue:
                     continue
                 edits[task.edit_key] = task
             ready.append(task)  # Publish only after all fallible recovery operations.
-        count, _ = self.journal.reviews()
+        if startup:
+            count, _ = self.journal.reviews()
         for task in ready:
             self.refresh_deadline(task)
         self._edits.update(edits)
-        self._early_edit_count = len(early)
+        if startup:
+            self._early_edit_count = len(early)
         delayed = 0
         for task in ready:
             if task.ready_at > time.time():
@@ -582,7 +588,8 @@ class TaskQueue:
                 delayed += 1
             else:
                 self.queue.put_nowait(task)
-        self._loaded = True
+        if not startup:
+            return
         logger.info('[启动/队列] 读取 %d 条持久化记录：立即入队 %d，定时重试 %d，等待编辑映射 %d，待核对 %d（不重发）',
                     len(rows), len(ready) - delayed, delayed, len(early), count)
 
@@ -710,12 +717,69 @@ class TaskQueue:
             self._restore()
             self.running = True
             self.worker_task = asyncio.create_task(self._worker())
+            if self.journal.ordered:
+                self._head_watch = asyncio.create_task(self._watch_copy_heads())
             logger.info("任务队列已启动")
+
+    async def _watch_copy_heads(self):
+        while self.running and not self.bot._stopping:
+            await asyncio.sleep(5)
+            if not self._resume.is_set() or self.bot._stopping:
+                continue
+            try:
+                await self._recover_copy_heads()
+            except (sqlite3.Error, OSError, ValueError, RuntimeError):
+                logger.warning('队首存储暂不可用，保留原顺序并继续核对', exc_info=True)
+
+    async def _recover_copy_heads(self):
+        # The durable head may have survived a failed retry/review write while
+        # its runner exited. Never replay a live task or a manual review.
+        heads = self.journal.copy_heads()
+        if not heads:
+            return
+        live = {task.job_id for task in self.active_tasks()}
+        for category, entries in self.task_groups().items():
+            if category != 'store':
+                live.update(task.job_id for task, _ in entries)
+        for job, _ in heads.values():
+            if job in live:
+                continue
+            row = self.journal.recoverable_head(job)
+            if row is None:
+                self._store_wait.pop(job, None)
+                continue
+            _, state, fields = row
+            task = ForwardTask(event=None, job_id=job, **fields)
+            if job not in self._store_wait:
+                self._park_copy(task, '队首任务缺少运行记录')
+            # Require a writable queue before allowing another attempt. For
+            # sending rows startup recovery verifies the original TDL receipt.
+            with closing(sqlite3.connect(self.journal.path, timeout=0)) as db:
+                db.execute("BEGIN IMMEDIATE")
+            self._restore_rows([row], startup=False)
+            self._store_wait.pop(job, None)
+            self.queue.available.set()
+            if state == 'sending' and self._early_edit_count:
+                pairs = self.bot.monitor_message_map().receipts(
+                    task.source_chat_id, task.target_chat_id, task.message_ids)
+                if len(pairs) == len(task.message_ids):
+                    confirmed = dict(zip(sorted(task.message_ids), (mid for mid, _ in pairs)))
+                    await self.reconcile_early_edits(task, confirmed)
+
+    def _park_copy(self, task, reason):
+        task.status = TaskStatus.PENDING
+        task.wait_reason = '等待队列存储恢复，自动核对发送记录'
+        self._store_wait[task.job_id] = task
+        self.bot._record_monitor_failure('monitor_copy', task.source_chat_id, task.target_chat_id,
+                                         task.message_ids, f'队首任务 #{task.job_id} · {reason}')
 
     async def stop(self):
         async with self._control:
             self.running = False
             runners = list(self._running)
+            if self._head_watch is not None:
+                runners.append(self._head_watch)
+                self._head_watch = None
             if self.worker_task and not self.worker_task.done():
                 runners.append(self.worker_task)
             for runner in runners:
@@ -1434,6 +1498,9 @@ class TaskQueue:
         except Exception as exc:
             task.status, task.error_msg = TaskStatus.FAILED, str(exc)
             logger.exception("队列处理异常")
+            if (self.journal.ordered and task.mode == 'monitor_copy' and not task.delivery_recorded
+                    and isinstance(exc, (sqlite3.Error, OSError))):
+                self._park_copy(task, storage_error(exc))
 
     def _task_finished(self, runner):
         task = self._running.pop(runner)
@@ -1875,7 +1942,10 @@ class TaskQueue:
         elif category == 'peer':
             info['wait_reason'] = '频道信息尚未就绪，等待频道更新'
         elif category == 'store':
-            info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
+            if self.journal.ordered and task.mode == 'monitor_copy':
+                info['wait_reason'] = task.wait_reason or '等待存储恢复，自动核对队首任务'
+            else:
+                info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
         return info
 
     def snapshot(self, limit: int = 10) -> dict:
@@ -4838,7 +4908,10 @@ class TelegramBot:
                     self.task_queue.journal.save(task, 'wait_store')
                     task.status = TaskStatus.PENDING
                     self.task_queue._store_wait[task.job_id] = task
-                    await self.report_monitor_status(f'⏳ 映射库仍被锁定，本次未发送。任务已保留，解锁后重启可恢复。\n{self.monitor_context(task)}', failed=True)
+                    recovery = '解锁后重启可恢复'
+                    if self.task_queue.journal.ordered and task.mode == 'monitor_copy':
+                        recovery = '解锁后自动核对'
+                    await self.report_monitor_status(f'⏳ 映射库仍被锁定，本次未发送。任务已保留，{recovery}。\n{self.monitor_context(task)}', failed=True)
                 return
             # 编辑重试重新读取映射、最新正文和媒体引用，不执行复制请求。
             if task.mode == "monitor_edit" and task.retries < 2:
@@ -5674,10 +5747,15 @@ class TelegramBot:
                     days = self.monitor_mapping_retention()
                     if not days:
                         delay = None
-                    elif any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
+                    elif not self.admission_alerts.loaded or any(
+                            task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
+                        # Unknown pending edits may still depend on expired mappings.
                         delay = 60
                     else:
+                        alerts = self.admission_alerts
                         protected = self.task_queue.journal.edit_mapping_keys()
+                        protected.extend((row['source'], row['ids'][0], row['target'])
+                                         for row in alerts.pending() if row['mode'] == 'monitor_edit')
                         job = asyncio.create_task(asyncio.to_thread(
                             self.cleanup_monitor_db, MONITOR_MAP_FILE, days, protected))
                         try:

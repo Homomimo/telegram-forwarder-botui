@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import time
 import unittest
 from datetime import datetime, timezone
@@ -131,6 +132,51 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(queue.queue.join(), 5)
         self.assertEqual(calls, [101, 101, 105])
         self.assertEqual(queue.journal.restore(), [])
+
+    async def test_locked_queue_recovers_heads_before_and_after_dispatch_without_replay(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        queue = self.bot.task_queue
+        queue.journal.open().execute('PRAGMA busy_timeout=20')
+        self.bot.report_monitor_status = AsyncMock()
+        locker = sqlite3.connect(queue.journal.path)
+        self.addCleanup(locker.close)
+        calls = []
+
+        def send(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            mid = int(command[command.index('--relay-members') + 1])
+            calls.append(mid)
+            result = self.reply(command, receipt=mid != 104)
+            if mid in (102, 104):
+                locker.execute('BEGIN IMMEDIATE')
+            return result
+
+        self.bot.tdl._run_command.side_effect = send
+        tasks = [self.task([mid]) for mid in range(101, 106)]
+        for task in tasks:
+            queue.queue.put_nowait(task)
+        locker.execute('BEGIN IMMEDIATE')
+        try:
+            with self.assertLogs(app.logger, 'ERROR'):
+                await queue.start()
+                for index in (0, 1, 3):
+                    head = tasks[index]
+                    async with asyncio.timeout(5):
+                        while head.job_id not in queue._store_wait or queue.active_tasks():
+                            await asyncio.sleep(0.01)
+                    locker.rollback()
+                    self.assertIn('核对', forward_task(self.bot, head.job_id)['progress'])
+                    await queue._recover_copy_heads()
+        finally:
+            locker.rollback()
+        self.assertEqual(calls, [101, 102, 103, 104])
+        self.assertIsNotNone(queue.journal.review(tasks[3].job_id))
+        self.assertIsNone(queue.next_ready())
+        await self.bot.admission_alerts.refresh([], 1)
+        self.assertEqual([r['ids'] for r in self.bot.admission_alerts.pending()], [[104]])
 
     async def test_retry_and_album_survive_restart_without_blocking_other_targets(self):
         self.use_kurigram()
@@ -1101,6 +1147,10 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         queue.set_sync_interval(0, 600)
         await self.enqueue(self.event(36), edited=True)
         maps.set_retention_days(7, reset_schedule=True)
+        maps.remember(SOURCE, TARGET, {38: 838}, 'tdl:42')
+        with maps.db:
+            maps.db.execute('UPDATE monitor_messages SET confirmed_at=1 WHERE source_message_id=38')
+        self.bot.admission_alerts.record('monitor_edit', SOURCE, TARGET, [38], 'full', time.time())
         cleanup = asyncio.create_task(self.bot.monitor_cleanup_loop())
         try:
             async with asyncio.timeout(5):
@@ -1108,12 +1158,13 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                     if cleanup.done():
                         cleanup.result()
                     await asyncio.sleep(0.01)
+                self.assertEqual(maps.get(SOURCE, 38, TARGET), 838)
         finally:
             cleanup.cancel()
             await asyncio.gather(cleanup, return_exceptions=True)
         self.assertEqual(maps.get(SOURCE, 36, TARGET), 836)
         self.assertTrue(forward_task(self.bot, failed.job_id)['can_retry_edit'])
-        self.assertEqual(await self.bot.clear_monitor_mappings(), 2)
+        self.assertEqual(await self.bot.clear_monitor_mappings(), 3)
         self.assertFalse(forward_task(self.bot, failed.job_id)['can_retry_edit'])
         with self.assertRaises(ValueError):
             self.bot.retry_edit(failed.job_id)

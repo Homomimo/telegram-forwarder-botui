@@ -294,6 +294,15 @@ class TaskJournal:
             return [(jid, state, json.loads(payload)) for jid, state, payload in db.execute(
                 "SELECT id,state,payload FROM jobs ORDER BY id")]
 
+    def recoverable_head(self, job):
+        row = self.open().execute(
+            "SELECT state,payload FROM jobs WHERE id=? AND state IN "
+            "('pending','sending','retry_rejected','wait_store','wait_album','wait_peer') "
+            "AND json_extract(payload,'$.mode')='monitor_copy'", (job,)
+        ).fetchone()
+        if row:
+            return job, row[0], json.loads(row[1])
+
     def album_observations(self, source, target, group):
         return {mid for mid, in self.open().execute(
             "SELECT member.value FROM jobs, json_each(payload,'$.message_ids') AS member "
@@ -489,6 +498,9 @@ class TaskJournal:
                        protected)
             db.execute("UPDATE jobs SET state='review' WHERE state='retry_rejected' " + inactive +
                        "AND json_type(payload,'$.rejected_route')='array'", protected)
+            # A worker can lose its write lock after dispatch. Preserve the evidence on an explicit stop.
+            db.execute("UPDATE jobs SET state='review' WHERE state='sending' " + inactive +
+                       "AND json_extract(payload,'$.mode')='monitor_copy'", protected)
             db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
                        inactive, protected)
             # Those rows are the only recovery handle if cancellation cannot release the map reservation.
