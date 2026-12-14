@@ -34,7 +34,7 @@ import manual_forward
 import relay_delivery
 from delivery_review import COPY_WAIT, REJECTED as DEFINITELY_REJECTED, DeliveryReview
 import accounts
-from admission_alerts import AdmissionAlerts, storage_error
+from admission_alerts import AdmissionAlerts, read_receipts, storage_error
 from admin_panel import (
     SYNC_PACING_HELP, SYNC_PACING_MAX, SYNC_PACING_SECONDS_ERROR, AdminPanel, Session as PanelSession,
     parse_sync_pacing_seconds, return_panel_buttons, sync_pacing_label,
@@ -338,7 +338,8 @@ class TaskQueue:
         self.journal = TaskJournal(MONITOR_MAP_FILE)
         self._loaded = False
         self._peer_wait = {}
-        self._store_wait = {}  # Retry on restart, not on every new channel event.
+        self._store_wait = {}
+        self._head_watch = None
         self._manual_receipt_timer = None
         self.admission_epoch = 0
 
@@ -380,7 +381,10 @@ class TaskQueue:
     def _restore(self):
         if self._loaded:
             return
-        rows = self.journal.restore()
+        self._restore_rows(self.journal.restore(), startup=True)
+        self._loaded = True
+
+    def _restore_rows(self, rows, *, startup):
         # Do not rewrite or replay newer/invalid states as pending, even partially.
         for jid, state, _ in rows:
             if state not in ('pending', 'early', 'wait_peer', 'wait_album', 'wait_store',
@@ -481,7 +485,7 @@ class TaskQueue:
                             if pairs:
                                 m.remember(task.source_chat_id, task.target_chat_id, new, f'tdl:{pairs.actor}',
                                            album_member=task.grouped_id is not None)
-                                self.bot.admission_alerts.confirm_clone(task, pairs)
+                                self.bot.confirm_alert_delivery(task, pairs)
                                 self.save_copy_receipts(task, pairs, state=state)
                                 received_at = pairs.received_at
                         except (OSError, ValueError, KeyError, TypeError, relay_delivery.Uncertain, CopyOutcomeUnknown):
@@ -570,11 +574,13 @@ class TaskQueue:
                     continue
                 edits[task.edit_key] = task
             ready.append(task)  # Publish only after all fallible recovery operations.
-        count, _ = self.journal.reviews()
+        if startup:
+            count, _ = self.journal.reviews()
         for task in ready:
             self.refresh_deadline(task)
         self._edits.update(edits)
-        self._early_edit_count = len(early)
+        if startup:
+            self._early_edit_count = len(early)
         delayed = 0
         for task in ready:
             if task.ready_at > time.time():
@@ -582,7 +588,8 @@ class TaskQueue:
                 delayed += 1
             else:
                 self.queue.put_nowait(task)
-        self._loaded = True
+        if not startup:
+            return
         logger.info('[启动/队列] 读取 %d 条持久化记录：立即入队 %d，定时重试 %d，等待编辑映射 %d，待核对 %d（不重发）',
                     len(rows), len(ready) - delayed, delayed, len(early), count)
 
@@ -606,7 +613,7 @@ class TaskQueue:
         if maps.get(*task.edit_key) != mapped or sender.partition(':')[2] != str(actor):
             return
         if pairs:
-            self.bot.admission_alerts.confirm_edit(task, mapped)
+            self.bot.confirm_alert_delivery(task, mapped)
             self.journal.discard([task.job_id])
         elif not task.verify_edit:
             task.auto_tdl_attempt = None
@@ -710,12 +717,68 @@ class TaskQueue:
             self._restore()
             self.running = True
             self.worker_task = asyncio.create_task(self._worker())
+            if self.journal.ordered:
+                self._head_watch = asyncio.create_task(self._watch_copy_heads())
             logger.info("任务队列已启动")
+
+    async def _watch_copy_heads(self):
+        while self.running and not self.bot._stopping:
+            await asyncio.sleep(5)
+            if not self._resume.is_set() or self.bot._stopping:
+                continue
+            try:
+                await self._recover_copy_heads()
+            except (sqlite3.Error, OSError, ValueError, RuntimeError):
+                logger.warning('队首存储暂不可用，保留原顺序并继续核对', exc_info=True)
+
+    async def _recover_copy_heads(self):
+        # The durable head may have survived a failed retry/review write while
+        # its runner exited. Never replay a live task or a manual review.
+        heads = self.journal.copy_heads()
+        if not heads:
+            return
+        live = {task.job_id for task in self.active_tasks()}
+        for category, entries in self.task_groups().items():
+            if category != 'store':
+                live.update(task.job_id for task, _ in entries)
+        for job, _ in heads.values():
+            if job in live:
+                continue
+            row = self.journal.recoverable_head(job)
+            if row is None:
+                self._store_wait.pop(job, None)
+                continue
+            _, state, fields = row
+            task = ForwardTask(event=None, job_id=job, **fields)
+            if job not in self._store_wait:
+                self._park_copy(task, '队首任务缺少运行记录')
+            # Require a writable queue before allowing another attempt. For
+            # sending rows startup recovery verifies the original TDL receipt.
+            with closing(sqlite3.connect(self.journal.path, timeout=0)) as db:
+                db.execute("BEGIN IMMEDIATE")
+            self._restore_rows([row], startup=False)
+            self._store_wait.pop(job, None)
+            self.queue.available.set()
+            if state == 'sending' and self._early_edit_count:
+                pairs = self.bot.monitor_message_map().receipts(
+                    task.source_chat_id, task.target_chat_id, task.message_ids)
+                if len(pairs) == len(task.message_ids):
+                    confirmed = dict(zip(sorted(task.message_ids), (mid for mid, _ in pairs)))
+                    await self.reconcile_early_edits(task, confirmed)
+
+    def _park_copy(self, task, reason):
+        task.status = TaskStatus.PENDING
+        self._store_wait[task.job_id] = task
+        self.bot._record_monitor_failure('monitor_copy', task.source_chat_id, task.target_chat_id,
+                                         task.message_ids, f'队首任务 #{task.job_id} · {reason}')
 
     async def stop(self):
         async with self._control:
             self.running = False
             runners = list(self._running)
+            if self._head_watch is not None:
+                runners.append(self._head_watch)
+                self._head_watch = None
             if self.worker_task and not self.worker_task.done():
                 runners.append(self.worker_task)
             for runner in runners:
@@ -1434,6 +1497,9 @@ class TaskQueue:
         except Exception as exc:
             task.status, task.error_msg = TaskStatus.FAILED, str(exc)
             logger.exception("队列处理异常")
+            if (self.journal.ordered and task.mode == 'monitor_copy' and not task.delivery_recorded
+                    and isinstance(exc, (sqlite3.Error, OSError))):
+                self._park_copy(task, storage_error(exc))
 
     def _task_finished(self, runner):
         task = self._running.pop(runner)
@@ -1491,7 +1557,7 @@ class TaskQueue:
                     (self.journal.ordered and task.mode == 'monitor_copy')):
                 task.pause_reason = '任务异常中断，请核对目标频道'
                 self.journal.save(task, 'review')
-            raise
+                task.delivery_recorded = True
             raise
         if task.mode not in ('monitor_copy', 'monitor_edit'):
             return  # Manual delivery is finalized before updating the status message.
@@ -1875,7 +1941,10 @@ class TaskQueue:
         elif category == 'peer':
             info['wait_reason'] = '频道信息尚未就绪，等待频道更新'
         elif category == 'store':
-            info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
+            if self._head_watch is not None and task.mode == 'monitor_copy':
+                info['wait_reason'] = '等待存储恢复，自动核对队首任务'
+            else:
+                info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
         return info
 
     def snapshot(self, limit: int = 10) -> dict:
@@ -2572,11 +2641,7 @@ class MonitorMessageMap:
         return self.mapped_post(source_chat_id, source_message_id, target_chat_id)[0]
 
     def receipts(self, source, target, ids):
-        return self.db.execute(
-            'SELECT target_message_id, confirmed_at FROM monitor_messages '
-            'WHERE source_chat_id=? AND target_chat_id=? AND target_message_id>0 '
-            'AND source_message_id IN (SELECT value FROM json_each(?)) ORDER BY source_message_id',
-            (source, target, json.dumps(ids))).fetchall()
+        return read_receipts(self.db, source, target, ids)
 
     def mapped_post(self, source_chat_id, source_message_id, target_chat_id):
         row = self.db.execute(
@@ -3735,6 +3800,16 @@ class TelegramBot:
         self._record_monitor_failure(mode, source, target, ids, '保存队列 · ' + reason, last_edit_at)
         return False
 
+    def confirm_alert_delivery(self, task, receipt):
+        # A notification failure cannot change a verified Telegram outcome.
+        try:
+            if task.mode == 'monitor_edit':
+                self.admission_alerts.confirm_edit(task, receipt)
+            else:
+                self.admission_alerts.confirm_clone(task, receipt)
+        except Exception:
+            logger.exception('投递已确认，更新告警失败：任务 #%s', task.job_id)
+
     def _record_monitor_failure(self, mode, source, target, ids, reason, edit_at=0):
         self.admission_alerts.record(mode, source, target, ids, reason, edit_at)
         if self._admission_alert is None or self._admission_alert.done():
@@ -4424,7 +4499,7 @@ class TelegramBot:
             async with self._monitor_db_lock:
                 self.monitor_message_map().remember(source, target, pairs, f'tdl:{pairs.actor}',
                                                     album_member=whole_album)
-                self.admission_alerts.confirm_clone(task, pairs)
+                self.confirm_alert_delivery(task, pairs)
             queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
         except sqlite3.Error as exc:
             raise CopyOutcomeUnknown('TDL 投递已确认，但未能保存映射', confirmed_pairs=pairs) from exc
@@ -4497,7 +4572,7 @@ class TelegramBot:
             raise ValueError('TDL 发布前检查失败，未编辑目标帖')
         logger.info("已同步 TDL 频道编辑：任务=%s %s → %s/%s",
                     task.job_id, task.link, task.target_chat_id, mapped)
-        self.admission_alerts.confirm_edit(task, mapped)
+        self.confirm_alert_delivery(task, mapped)
         task.status = TaskStatus.COMPLETED
 
     async def process_monitor_task(self, task: ForwardTask) -> None:
@@ -4566,7 +4641,7 @@ class TelegramBot:
                         client, source_peer, target_peer = await self.monitor_route(task, sender_role)
                         await self._edit_mapped_post(task, client, source_peer, target_peer, mapped, cloned_keys)
                 logger.info("已同步频道编辑：任务=%s %s -> %s/%s", task.job_id, task.link, target_id, mapped)
-                self.admission_alerts.confirm_edit(task, mapped)
+                self.confirm_alert_delivery(task, mapped)
             else:
                 if self.monitor_message_map().dismissed_copy(source_id, target_id, message_ids, task.grouped_id):
                     task.status = TaskStatus.COMPLETED
@@ -4838,7 +4913,10 @@ class TelegramBot:
                     self.task_queue.journal.save(task, 'wait_store')
                     task.status = TaskStatus.PENDING
                     self.task_queue._store_wait[task.job_id] = task
-                    await self.report_monitor_status(f'⏳ 映射库仍被锁定，本次未发送。任务已保留，解锁后重启可恢复。\n{self.monitor_context(task)}', failed=True)
+                    recovery = '解锁后重启可恢复'
+                    if self.task_queue.journal.ordered and task.mode == 'monitor_copy':
+                        recovery = '解锁后自动核对'
+                    await self.report_monitor_status(f'⏳ 映射库仍被锁定，本次未发送。任务已保留，{recovery}。\n{self.monitor_context(task)}', failed=True)
                 return
             # 编辑重试重新读取映射、最新正文和媒体引用，不执行复制请求。
             if task.mode == "monitor_edit" and task.retries < 2:
@@ -5674,10 +5752,15 @@ class TelegramBot:
                     days = self.monitor_mapping_retention()
                     if not days:
                         delay = None
-                    elif any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
+                    elif not self.admission_alerts.loaded or any(
+                            task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
+                        # Unknown pending edits may still depend on expired mappings.
                         delay = 60
                     else:
+                        alerts = self.admission_alerts
                         protected = self.task_queue.journal.edit_mapping_keys()
+                        protected.extend((row['source'], row['ids'][0], row['target'])
+                                         for row in alerts.pending() if row['mode'] == 'monitor_edit')
                         job = asyncio.create_task(asyncio.to_thread(
                             self.cleanup_monitor_db, MONITOR_MAP_FILE, days, protected))
                         try:
@@ -5791,12 +5874,47 @@ class TelegramBot:
         if not self.target_chat_id:
             logger.warning('[启动/配置] 未设置目标频道；转发前请用 /forwardto 或配置 FORWARD_TO_CHAT_ID')
 
+    async def _start_storage(self, *, cursor_since=None):
+        # Keep the original bootstrap boundary across retries, including time
+        # spent waiting for SQLite before the Bot can log in.
+        delay = 1
+        while not self._stopping:
+            try:
+                if cursor_since is not None:
+                    self.prepare_listener_cursors(cursor_since)
+                else:
+                    await self.task_queue.start()
+                return
+            except (sqlite3.Error, OSError) as exc:
+                # Startup exceptions can include account data. Persist only
+                # the exception class and the database or system error code.
+                reason = storage_error(exc, include_reason=False)
+                if cursor_since is not None:
+                    # Pre-login failures are persisted now. The notification
+                    # watcher will reconcile them once the client is ready.
+                    routes = self._configured_monitor_routes(
+                        self.target_chat_id, self.monitor_chat_ids, self.channel_pairs, self.strict_pairs)
+                    for source, (_, target, _) in routes.items():
+                        if target and target != source:
+                            self.admission_alerts.record('listener_cursor', source, target, [],
+                                                         '启动监听游标 · ' + reason)
+                    self.admission_alerts.record('queue_start', None, None, [], '启动存储 · ' + reason)
+                else:
+                    self._record_monitor_failure('queue_start', None, None, [], '队列恢复 · ' + reason)
+                if not sqlite_is_busy(exc):
+                    logger.error('[启动/存储] 无法初始化，停止启动：%s', reason)
+                    raise
+                logger.warning('[启动/存储] 数据库繁忙，%s 秒后重试：%s', delay, reason)
+                await asyncio.sleep(delay)
+                delay = min(30, delay * 2)
+        raise asyncio.CancelledError
+
     async def start(self) -> None:
         started = time.monotonic()
         self._stopping = False
         self._startup_phase = '配置'
         if self.listener_engine:
-            self.prepare_listener_cursors(int(time.time()))
+            await self._start_storage(cursor_since=int(time.time()))
         self._log_startup_settings()
         self._startup_phase = 'Bot 登录'
         if not self._bot_handlers_registered:
@@ -5810,7 +5928,8 @@ class TelegramBot:
         await self.start_user_monitor()
         self._startup_phase = '队列恢复'
         logger.info('[启动/队列] 正在恢复持久化任务')
-        await self.task_queue.start()
+        await self._start_storage()
+        self.admission_alerts.queue_recovered(time.time())
         if self._admission_watch is None:
             self._admission_watch = asyncio.create_task(self.admission_alerts.watch(ADMIN_IDS, STATUS_RPC_TIMEOUT))
         if self.tdl_monitor is not None and self.listener_engine != 'kurigram':

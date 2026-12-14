@@ -771,13 +771,17 @@ function draw() {
   stopStagedThumbnails();
   if (page === "staged" && !mediaDialog.open) loadStagedThumbnails();
 }
-function renderAdmission({ health, warning, persistence, pending, rows }, compact = false) {
+function renderAdmission({ health, last_ok, warning, persistence, pending, rows }, compact = false) {
   const space = health.free == null ? "" : " · 可用 " + stagedSize(health.free);
   const checked = health.at ? " · " + downloadTimestamp(health.at) : "";
   let html = pair("数据卷", health.status + space + checked);
   if (!compact || health.failed) {
     if (health.queue) html += pair("队列数据库", health.queue);
     if (health.mapping) html += pair("映射数据库", health.mapping);
+    if (health.failed && last_ok) {
+      html += pair("上次正常检测", downloadTimestamp(last_ok.at) + " · 可用 " + stagedSize(last_ok.free)
+        + " · 队列" + last_ok.queue + " · 映射" + last_ok.mapping);
+    }
     if (!warning && persistence) html += pair("告警记录", persistence);
   }
   if (warning) html += `<p role="alert">${esc(warning)}</p>`;
@@ -785,9 +789,9 @@ function renderAdmission({ health, warning, persistence, pending, rows }, compac
   if (compact) return html;
   if (rows.length === 20) html += '<p class="hint">显示最近 20 项，未恢复的异常优先。</p>';
   return html + table(["时间 / 类型", "源帖 → 目标频道", "异常原因", "核对结果"], rows.map((row) => {
-    const mode = {monitor_edit: "编辑", monitor_copy: "复制", listener_cursor: "监听游标"}[row.mode];
+    const mode = {monitor_edit: "编辑", monitor_copy: "复制", listener_cursor: "监听游标", queue_start: "启动"}[row.mode];
     const posts = row.ids.length ? "/" + row.ids.join(", ") : "";
-    const route = row.source + posts + " → " + row.target;
+    const route = row.mode === "queue_start" ? "持久化队列" : row.source + posts + " → " + row.target;
     const result = tag(row.confirmed ? "done" : "review", row.confirmed ? "已恢复" : "待核对");
     const links = row.destinations.length ? " · 目标帖 " + row.destinations.join(", ") : "";
     const detail = row.confirmed ? downloadTimestamp(row.confirmed) + links : "";
@@ -1461,7 +1465,7 @@ const handlers = {
   clearMappings: () =>
     modal(
       "清理已确认的源帖映射",
-      "<p>源帖和目标帖会保留。清理后，已有对应关系将无法用于自动编辑同步或手动同步。已复制的帖子不会因此重发。</p>",
+      "<p>源帖和目标帖会保留。清理后，已有对应关系将无法用于自动编辑同步或手动同步。已复制的帖子不会因此重发。</p><p>手动清理也会删除未恢复编辑所需的映射，请先核对监听告警。</p>",
       "确认清理",
       async () => {
         const { removed } = await act("clear-mappings", { confirmed: true });

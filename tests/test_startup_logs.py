@@ -47,6 +47,71 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         journal.seed_tdl_channel_cursors('tdl:42')
         self.assertEqual(journal.channel_pts('tdl:42', SOURCE), 13)
 
+    async def test_tdl_cursor_failure_before_connection_and_at_ready_remains_visible(self):
+        self.bot.listener_engine = 'tdl'
+        self.bot.tdl_monitor = monitor = TDLMonitor(self.bot, Path(app.MONITOR_MAP_FILE).parent)
+        self.bot.register_monitor_events(monitor, tdl=True)
+        journal = self.bot.task_queue.journal
+        with patch.object(journal, 'begin_channel_bootstrap', side_effect=sqlite3.OperationalError('busy')):
+            with self.assertRaises(sqlite3.OperationalError):
+                monitor.resume_channel_updates(since=100)
+        row, = self.bot.admission_alerts.pending()
+        self.assertIn('busy', row['error'])
+
+        async def stream():
+            yield '{"ready":42}'
+
+        with patch.object(journal, 'seed_tdl_channel_cursors', side_effect=sqlite3.OperationalError('full')):
+            with self.assertRaises(sqlite3.OperationalError):
+                await monitor._read(stream())
+        row, = self.bot.admission_alerts.pending()
+        self.assertEqual((row['source'], row['target']), (SOURCE, TARGET))
+        self.assertIn('full', row['error'])
+
+    async def test_startup_retries_locks_without_moving_the_listener_boundary(self):
+        bot = self.bot
+        bot.listener_engine = 'kurigram'
+        journal = bot.task_queue.journal
+        journal.open().execute('PRAGMA busy_timeout=10')
+        lock = sqlite3.connect(journal.path)
+        lock.execute('BEGIN EXCLUSIVE')
+        boundaries = []
+        prepare = bot.prepare_listener_cursors
+
+        def attempt(since):
+            boundaries.append(since)
+            if len(boundaries) == 2:
+                bot.client.start.assert_not_awaited()
+                self.assertIsNone(bot._admission_alert)
+                self.assertTrue(bot.admission_alerts.path.exists())
+                lock.rollback()
+            prepare(since)
+
+        try:
+            with patch.object(bot, 'prepare_listener_cursors', side_effect=attempt), self.assertLogs(app.logger):
+                await asyncio.wait_for(bot.start(), 5)
+        finally:
+            lock.close()
+        self.assertEqual(len(boundaries), 2)
+        self.assertEqual(boundaries[0], boundaries[1])
+        bot.client.start.assert_awaited_once()
+        self.assertTrue(bot.task_queue.running)
+        pending, = bot.admission_alerts.pending()
+        self.assertEqual(pending['mode'], 'listener_cursor')
+        bot._cursor_status(SOURCE, None)
+        self.assertEqual(bot.admission_alerts.snapshot()['pending'], 0)
+
+    async def test_non_transient_queue_error_does_not_start_workers(self):
+        bot = self.bot
+        with patch.object(bot.task_queue.journal, 'restore', side_effect=sqlite3.DatabaseError('corrupt')):
+            with self.assertLogs(app.logger, 'ERROR'), self.assertRaises(sqlite3.DatabaseError):
+                await bot.start()
+        self.assertFalse(bot.task_queue.running)
+        await bot.admission_alerts.refresh([], 1)
+        row, = bot.admission_alerts.pending()
+        self.assertEqual(row['mode'], 'queue_start')
+        self.assertIn('DatabaseError', row['error'])
+
     async def test_successful_startup_is_ordered_and_reports_empty_queue(self):
         with self.assertLogs(app.logger, 'INFO') as logs:
             await self.bot.start()
@@ -156,6 +221,7 @@ class StartupLogTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIn('阶段=队列恢复，异常=OperationalError', out)
         self.assertNotIn('[启动/就绪]', out)
         self.assertNotIn(app.USER_SESSION_STRING, out)
+        self.assertNotIn(app.USER_SESSION_STRING, self.bot.admission_alerts.path.read_text('utf-8'))
 
     def test_invalid_source_setting_does_not_echo_raw_input(self):
         with self.assertLogs(app.logger, 'WARNING') as logs:

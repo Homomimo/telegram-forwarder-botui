@@ -50,7 +50,7 @@ class TDLMonitor(RelayClient):
                 else:
                     configured = max(self.bot.legacy_resumed_at, self.bot.legacy_source_since.get(source, 0))
                 listener = self.channel_listener if self._listener_role == 'automatic' else 'tdl:pending'
-                with self._cursor_io(source):
+                with self._cursor_io(source, initializing=True):
                     self._update_journal.begin_channel_bootstrap(listener, source, min(since, configured or since))
         super().resume_channel_updates(since=since)
 
@@ -169,7 +169,8 @@ class TDLMonitor(RelayClient):
             if "ready" in message:
                 self._actor = int(message["ready"])
                 self._closing = False
-                self._update_journal.seed_tdl_channel_cursors(self.channel_listener)
+                with self._cursor_io(initializing=True):
+                    self._update_journal.seed_tdl_channel_cursors(self.channel_listener)
                 self.resume_channel_updates()
                 logger.info("[TDL 监听] TDL 会话已就绪")
             elif "wake" in message:

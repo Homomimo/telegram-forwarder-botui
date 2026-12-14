@@ -13,7 +13,7 @@ MODE_LABELS = {'clone': '手动转发', 'export_range': '批量转发',
 QUEUE_FILTERS = {'all': '全部', 'forward': '转发', 'download': '下载', 'review': '待核对', 'held': '待映射编辑'}
 QUEUE_CLEANUP_LABELS = {'review': '普通待核对', 'held': '待映射编辑'}
 FORWARD_STATES = {'current_task': '执行中', 'tdl_steps': '等待 TDL', 'queued': '排队中', 'retry': '定时重试',
-                  'albums': '收集相册', 'peer': '等待频道实体', 'store': '等待映射库'}
+                  'albums': '收集相册', 'peer': '等待频道实体', 'store': '等待存储恢复'}
 DOWNLOAD_STATES = {'pending': '排队中', 'working': '执行中', 'pausing': '正在暂停', 'paused': '已暂停',
                    'done': '已完成', 'failed': '失败'}
 QUEUE_ICONS = {'active': '▶️', 'waiting': '⏳', 'held': '✏️', 'paused': '⏸',
@@ -326,7 +326,7 @@ def _task_row(category, task, index):
     if category == 'peer':
         reason = '等待相册补齐' if task['waiting_for_album'] else '等待频道实体'
         text += f' · {reason}'
-    if progress and category != 'store':
+    if progress:
         text += f' · {progress}'
     return f'{text} · {source} → {target}'
 
@@ -336,7 +336,7 @@ def render_queue_status(snapshot, review_text):
     state = '正在停止' if snapshot['stopping'] else '运行中' if snapshot['running'] else '已停止'
     breakdown = [f'{label} {counts[key]}' for key, label in (
         ('queued', '排队'), ('retry', '定时重试'), ('albums', '收集相册'),
-        ('peer', '等待频道 / 相册'), ('store', '等待映射库'), ('early_edits', '待映射编辑'),
+        ('peer', '等待频道 / 相册'), ('store', '等待存储'), ('early_edits', '待映射编辑'),
     )]
     if counts['followup']:
         breakdown.append(f"后续编辑 {counts['followup']}")
@@ -361,7 +361,7 @@ def render_queue_status(snapshot, review_text):
     for key, title in (
         ('queued', '⏳ 排队中'), ('retry', '🔁 定时重试'), ('albums', '📸 收集相册'),
         ('peer', '🕓 等待频道实体 / 相册补齐（等待相关源更新或定时核对；可用 /tdlstop 清除）'),
-        ('store', '🔒 等待映射库解锁（不会自动出队；解锁后重启可恢复，也可用 /tdlstop 清除）'),
+        ('store', '🔒 等待存储恢复（可用 /tdlstop 停止等待）'),
     ):
         if counts[key]:
             rows = [_task_row(key, t, i) for i, t in enumerate(snapshot[key], 1)]

@@ -61,7 +61,8 @@ class Console:
         self.loop = asyncio.get_running_loop()
 
     def dispatch(self, op, payload=None, *, owner=None):
-        deadline = monotonic() + DISPATCH_TIMEOUT
+        timeout = min(2, DISPATCH_TIMEOUT) if op == 'storage' else DISPATCH_TIMEOUT
+        deadline = monotonic() + timeout
         future = asyncio.run_coroutine_threadsafe(
             self.command(op, payload or {}, owner=owner, deadline=deadline), self.loop
         )
@@ -79,7 +80,7 @@ class Console:
             check(bot.admin_panel.allowed(owner), '请重新登录工作台')
         if op == "storage":
             alerts = bot.admission_alerts
-            alerts.health = await asyncio.to_thread(alerts.probe_storage)
+            await alerts.check_storage()
             return alerts.snapshot()
         if op == "mappings":
             page = p.get("page", "1")
@@ -538,6 +539,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self.reply(200, self.server.console.dispatch("storage", owner=identity[0]))
             except TimeoutError:
+                if self.identity() != identity:
+                    return self.reply(401, {"error": "请重新登录工作台"})
+                cached = self.server.console.bot.admission_alerts.cached_diagnostic
+                if cached:
+                    warning = '当前检测超时，以下为上次检测结果。' + cached['warning']
+                    return self.reply(200, dict(cached, warning=warning))
                 return self.reply(503, {"error": "存储检测超时"})
             except ValueError as exc:
                 return self.reply(401, {"error": str(exc)})

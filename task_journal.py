@@ -131,8 +131,9 @@ class TaskJournal:
             self._heads_version = db.total_changes
         return self._heads
 
-    def monitor_states(self, source, target, ids, mode, edit_at):
-        rows = self.open().execute("""
+    def monitor_states(self, source, target, ids, mode, edit_at, *, connection=None):
+        db = self.open() if connection is None else connection
+        rows = db.execute("""
             SELECT DISTINCT state FROM jobs WHERE json_extract(payload,'$.mode')=?
             AND json_extract(payload,'$.source_chat_id')=? AND json_extract(payload,'$.target_chat_id')=?
             AND coalesce(json_extract(payload,'$.last_edit_at'),0)>=?
@@ -226,9 +227,10 @@ class TaskJournal:
                                    'ORDER BY pts DESC,post_id DESC,stopped_at IS NULL,stopped_at LIMIT 1',
                                    (channel,)).fetchone() or (0, 0, None)
 
-    def channel_post_id(self, listener, channel):
-        row = self.open().execute('SELECT post_id FROM channel_update_pts WHERE listener=? AND channel=?',
-                                  (listener, channel)).fetchone()
+    def channel_post_id(self, listener, channel, *, connection=None):
+        db = self.open() if connection is None else connection
+        row = db.execute('SELECT post_id FROM channel_update_pts WHERE listener=? AND channel=?',
+                         (listener, channel)).fetchone()
         return row[0] if row else 0
 
     def begin_channel_bootstrap(self, listener, channel, since):
@@ -293,6 +295,15 @@ class TaskJournal:
         with self.open() as db:
             return [(jid, state, json.loads(payload)) for jid, state, payload in db.execute(
                 "SELECT id,state,payload FROM jobs ORDER BY id")]
+
+    def recoverable_head(self, job):
+        row = self.open().execute(
+            "SELECT state,payload FROM jobs WHERE id=? AND state IN "
+            "('pending','sending','retry_rejected','wait_store','wait_album','wait_peer') "
+            "AND json_extract(payload,'$.mode')='monitor_copy'", (job,)
+        ).fetchone()
+        if row:
+            return job, row[0], json.loads(row[1])
 
     def album_observations(self, source, target, group):
         return {mid for mid, in self.open().execute(
@@ -489,6 +500,9 @@ class TaskJournal:
                        protected)
             db.execute("UPDATE jobs SET state='review' WHERE state='retry_rejected' " + inactive +
                        "AND json_type(payload,'$.rejected_route')='array'", protected)
+            # A worker can lose its write lock after dispatch. Preserve the evidence on an explicit stop.
+            db.execute("UPDATE jobs SET state='review' WHERE state='sending' " + inactive +
+                       "AND json_extract(payload,'$.mode')='monitor_copy'", protected)
             db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
                        inactive, protected)
             # Those rows are the only recovery handle if cancellation cannot release the map reservation.
