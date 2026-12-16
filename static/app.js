@@ -771,7 +771,7 @@ function draw() {
   stopStagedThumbnails();
   if (page === "staged" && !mediaDialog.open) loadStagedThumbnails();
 }
-function renderAdmission({ health, last_ok, warning, persistence, pending, rows }, compact = false) {
+function renderAdmission({ health, last_ok, warning, persistence, pending, rows, damage = {} }, compact = false) {
   const space = health.free == null ? "" : " · 可用 " + stagedSize(health.free);
   const checked = health.at ? " · " + downloadTimestamp(health.at) : "";
   let html = pair("数据卷", health.status + space + checked);
@@ -787,6 +787,9 @@ function renderAdmission({ health, last_ok, warning, persistence, pending, rows 
   if (warning) html += `<p role="alert">${esc(warning)}</p>`;
   if (pending) html += `<p role="alert">${esc(pending)} 项监听异常待核对，请检查监听进度和目标帖。</p>`;
   if (compact) return html;
+  for (const [backup, count] of Object.entries(damage)) {
+    html += pair("隔离备份", backup) + btn("ackDamage", `确认已核对 ${Number(count)} 项…`, "", backup);
+  }
   if (rows.length === 20) html += '<p class="hint">显示最近 20 项，未恢复的异常优先。</p>';
   return html + table(["时间 / 类型", "源帖 → 目标频道", "异常原因", "核对结果"], rows.map((row) => {
     const mode = {monitor_edit: "编辑", monitor_copy: "复制", listener_cursor: "监听游标", queue_start: "启动"}[row.mode];
@@ -798,7 +801,7 @@ function renderAdmission({ health, last_ok, warning, persistence, pending, rows 
     return `<tr><td>${esc(downloadTimestamp(row.at))}<small class="cellSub">${mode}</small></td>
       <td>${esc(route)}</td><td>${esc(row.error)}</td>
       <td>${result}<small class="cellSub">${esc(row.status)} ${esc(detail)}</small></td></tr>`;
-  }), "暂无监听入队异常。");
+  }), Object.keys(damage).length ? "请核对上方隔离备份。" : "暂无监听入队异常。");
 }
 
 function stagedSize(size) {
@@ -1462,6 +1465,17 @@ const handlers = {
     input.oninvalid = () => input.setCustomValidity("请输入 0 到 36500 之间的整数。");
     input.oninput = () => input.setCustomValidity("");
   },
+  ackDamage: (backup) =>
+    modal(
+      "确认已核对隔离备份",
+      `<p>请先核对数据卷中的备份文件及相关目标帖。</p><p class="cellSub">${esc(backup)}</p>
+       <p>确认只会解除这份备份的隔离提示。其他告警和备份文件会保留，系统不会重发消息。</p>`,
+      "已人工核对",
+      async () => {
+        await act("acknowledge-damage", { confirmed: true, backup });
+        notify("已记录核对结果。");
+      },
+    ),
   clearMappings: () =>
     modal(
       "清理已确认的源帖映射",

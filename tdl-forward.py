@@ -5839,8 +5839,9 @@ class TelegramBot:
                     days = self.monitor_mapping_retention()
                     if not days:
                         delay = None
-                    elif not self.admission_alerts.loaded or any(
-                            task.mode == 'monitor_edit' for task in self.task_queue.active_tasks()):
+                    elif (not self.admission_alerts.loaded
+                          or any(batch.get('damage') for batch in self.admission_alerts.batches)
+                          or any(task.mode == 'monitor_edit' for task in self.task_queue.active_tasks())):
                         # Unknown pending edits may still depend on expired mappings.
                         delay = 60
                     else:
