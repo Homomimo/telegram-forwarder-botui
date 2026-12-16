@@ -268,6 +268,10 @@ class Console:
             bot.change_channel_pair(action, source, target, expected=p.get("revision"),
                                     source_title=source_title, target_title=target_title)
             return {"ok": True}
+        if op == "acknowledge-damage":
+            check(owner is not None and p.get("confirmed") is True, "请由管理员确认已核对备份。")
+            bot.admission_alerts.acknowledge_damage(p.get("backup"), owner)
+            return True
         if op == "clear-mappings":
             check(p.get("confirmed") is True, "请确认清理全部源帖映射")
             return {"removed": await bot.clear_monitor_mappings(deadline=deadline)}
@@ -633,7 +637,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(401, {"error": "登录链接已失效，请回 Bot 获取新链接。"})
                 return self.reply(200, {"csrf": csrf}, cookie=self.make_cookie(token))
             owner = None
-            if self.path in ("/api/download-control", "/api/resolve-copy", "/api/retry-edit") or self.path in HISTORY_WRITE_ERRORS:
+            if self.path in ("/api/download-control", "/api/resolve-copy", "/api/retry-edit",
+                             "/api/acknowledge-damage") or self.path in HISTORY_WRITE_ERRORS:
                 identity = self.identity()
                 owner, csrf = identity if identity else (None, None)
             else:

@@ -143,13 +143,17 @@ class TaskJournal:
         return {state for state, in rows}
 
     def pending_copy(self, source, target, mid):
-        return self.open().execute(
-            "SELECT 1 FROM jobs WHERE json_extract(payload,'$.mode')='monitor_copy' "
+        # A duplicate pending row must never hide a previous dispatch or review.
+        count, unsafe = self.open().execute(
+            "SELECT count(*), max(state NOT IN ('pending','wait_peer','wait_album','wait_store') "
+            "OR json_type(payload,'$.auto_tdl_attempt') IS 'object' "
+            "OR json_type(payload,'$.copy_receipts') IS 'array') "
+            "FROM jobs WHERE json_extract(payload,'$.mode')='monitor_copy' "
             "AND json_extract(payload,'$.source_chat_id')=? AND json_extract(payload,'$.target_chat_id')=? "
-            "AND state IN ('pending','wait_peer','wait_album','wait_store','retry_rejected') "
-            "AND EXISTS (SELECT 1 FROM json_each(payload,'$.message_ids') WHERE value=?) LIMIT 1",
+            "AND EXISTS (SELECT 1 FROM json_each(payload,'$.message_ids') WHERE value=?)",
             (source, target, mid),
-        ).fetchone() is not None
+        ).fetchone()
+        return count > 0 and not unsafe
 
     def sync_pacing(self, target):
         # Channel IDs are positive. Row zero stores the global edit window.
@@ -298,12 +302,20 @@ class TaskJournal:
 
     def recoverable_head(self, job):
         row = self.open().execute(
-            "SELECT state,payload FROM jobs WHERE id=? AND state IN "
+            "SELECT state,payload FROM jobs WHERE id=? AND (state IN "
             "('pending','sending','retry_rejected','wait_store','wait_album','wait_peer') "
+            "OR (state='review' AND json_extract(payload,'$.auto_tdl_attempt.receipt_pending')=1)) "
             "AND json_extract(payload,'$.mode')='monitor_copy'", (job,)
         ).fetchone()
         if row:
             return job, row[0], json.loads(row[1])
+
+    def recoverable_edits(self, jobs):
+        rows = self.open().execute(
+            "SELECT id,state,payload FROM jobs WHERE id IN (SELECT value FROM json_each(?)) "
+            "AND state IN ('pending','sending','wait_store','early') "
+            "AND json_extract(payload,'$.mode')='monitor_edit' ORDER BY id", (json.dumps(jobs),))
+        return [(job, state, json.loads(payload)) for job, state, payload in rows]
 
     def album_observations(self, source, target, group):
         return {mid for mid, in self.open().execute(
@@ -502,7 +514,7 @@ class TaskJournal:
                        "AND json_type(payload,'$.rejected_route')='array'", protected)
             # A worker can lose its write lock after dispatch. Preserve the evidence on an explicit stop.
             db.execute("UPDATE jobs SET state='review' WHERE state='sending' " + inactive +
-                       "AND json_extract(payload,'$.mode')='monitor_copy'", protected)
+                       "AND json_extract(payload,'$.mode') IN ('monitor_copy','monitor_edit')", protected)
             db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
                        inactive, protected)
             # Those rows are the only recovery handle if cancellation cannot release the map reservation.

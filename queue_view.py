@@ -112,12 +112,15 @@ def review_row(bot, row, evidence=None):
 def held_edit_row(bot, key, edit):
     source, mid, target = key
     link = post_url(source, mid)
+    reason = ('原帖已经改过了，Bot 还不知道要更新目标频道里的哪一条帖子。'
+              '找到对应的目标帖后，Bot 会自动同步原帖的最新内容。')
+    if key in bot.task_queue._early_retry:
+        reason = '目标帖已确认，等待存储恢复或前一次编辑完成后自动同步。'
     return dict(type='forward', id=edit.job_id, label=mode_label('monitor_edit'),
                 status=QUEUE_FILTERS['held'], bucket='held', source=bot.source_channel_label(link, source),
                 target=bot.channel_label(target), target_url=post_channel_url(target), link=link,
                 message_id=mid, created_at=edit.created_at, progress='',
-                reason='原帖已经改过了，Bot 还不知道要更新目标频道里的哪一条帖子。'
-                       '找到对应的目标帖后，Bot 会自动同步原帖的最新内容。')
+                reason=reason)
 
 
 def forward_task(bot, job):
@@ -371,6 +374,8 @@ def render_queue_status(snapshot, review_text):
         footer.append('源相册已发完但目标未收到？核对实际项数后，用 /queue album <任务ID> <项数> 重新核对并入队。')
     if counts['early_edits']:
         footer.append(f"✏️ 待映射编辑：{counts['early_edits']} 项（建立映射后自动同步，也可从任务详情逐条清理）")
+        if snapshot.get('retrying_held'):
+            footer.append('正在重新核对已建立映射的编辑，存储恢复后自动继续。')
     if review_text:
         footer.append(review_text)
 

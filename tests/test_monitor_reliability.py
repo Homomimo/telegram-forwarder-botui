@@ -275,6 +275,42 @@ class MonitorReliabilityTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(backup.read_text(encoding='utf-8'), original)
         self.assertIn(f'{SOURCE}/8', self.bot.client.send_message.await_args.args[1])
         self.assertEqual(alerts.snapshot()['pending'], 1)
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {8: 808})
+        await alerts.refresh([10], 1)
+        notice = self.bot.client.edit_message.await_args.args[2]
+        self.assertIn(backup.name, notice)
+        self.assertNotIn('已恢复', notice)
+        restored = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+        self.assertEqual(restored.snapshot()['damage'], {backup.name: 1})
+        restored.record('monitor_edit', SOURCE, TARGET, [9], 'busy', 200)
+        with patch.object(app.accounts, 'private_write', side_effect=OSError('full')):
+            with self.assertRaises(OSError):
+                restored.acknowledge_damage(backup.name, 10)
+        self.assertIn(backup.name, restored.snapshot()['damage'])
+        restored.acknowledge_damage(backup.name, 10)
+        with self.assertRaises(ValueError):
+            restored.acknowledge_damage(backup.name, 10)
+        restored = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+        self.assertFalse(restored.snapshot()['damage'])
+        self.assertEqual(restored.snapshot()['pending'], 1)
+        self.assertEqual(backup.read_text(encoding='utf-8'), original)
+        await restored.refresh([10], 1)
+        self.assertIn('已由管理员核对', self.bot.client.edit_message.await_args.args[2])
+
+    async def test_all_damaged_rows_keep_original_notification_open(self):
+        alerts = self.bot.admission_alerts
+        alerts.record('monitor_edit', SOURCE, TARGET, [7], 'busy', 20)
+        self.bot.client.send_message.return_value = NS(id=123)
+        await alerts.refresh([10], 1)
+        data = json.loads(alerts.path.read_text(encoding='utf-8'))
+        data[0]['rows'] = [None, {}]
+        alerts.path.write_text(json.dumps(data), encoding='utf-8')
+        with self.assertLogs(level='ERROR'):
+            restored = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+        await restored.refresh([10], 1)
+        self.assertIn('2 项损坏', self.bot.client.edit_message.await_args.args[2])
+        reloaded = app.AdmissionAlerts(self.bot, app.MONITOR_MAP_FILE)
+        self.assertEqual(list(reloaded.snapshot()['damage'].values()), [2])
 
     async def test_late_alert_load_reconciles_only_proven_versions_and_updates_both_messages(self):
         old = self.bot.admission_alerts

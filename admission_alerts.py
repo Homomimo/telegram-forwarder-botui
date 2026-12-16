@@ -91,6 +91,8 @@ def valid_batch(batch):
     if type(batch.get('sealed')) is not bool or type(batch.get('closed', False)) is not bool:
         return False
     messages = batch.get('messages')
+    if not isinstance(batch.get('damage_checked', {}), dict):
+        return False
     if not isinstance(messages, dict) or not isinstance(batch.get('delivered', []), list):
         return False
     if any(not admin.isdecimal() or type(mid) is not int or not 0 < mid < 2**31
@@ -99,10 +101,23 @@ def valid_batch(batch):
     return all(type(admin) is int and str(admin) in messages for admin in batch.get('delivered', []))
 
 
-def alert_text(rows):
+def alert_text(batch):
+    rows = batch['rows']
+    damage = batch.get('damage', {})
     pending = sum(not row['confirmed'] for row in rows)
-    title = f'⚠️ 监听入队异常 · {pending} 项仍待核对' if pending else '✅ 监听入队异常已恢复'
+    if damage:
+        title = f'⚠️ 监听告警 · {sum(damage.values())} 项损坏，需人工核对'
+        if pending:
+            title += f'，另有 {pending} 项未恢复'
+    elif pending:
+        title = f'⚠️ 监听入队异常 · {pending} 项仍待核对'
+    elif batch.get('damage_checked'):
+        title = '监听告警 · 损坏记录已由管理员核对'
+    else:
+        title = '✅ 监听入队异常已恢复'
     lines = [title + '（北京时间）']
+    for name, count in damage.items():
+        lines.append(f'已隔离 {count} 项，请检查备份 {name}，再到工作台「监听与存储」确认。')
     for row in rows:
         source, target = row['source'], row['target']
         if row['mode'] == 'queue_start':
@@ -132,7 +147,6 @@ class AdmissionAlerts:
         self.batches = []
         self.dirty = False
         self.write_error = ''
-        self.damage_warning = ''
         self.late_edits = {}
         self.late_cursors = {}
         self.late_merges = {}
@@ -152,24 +166,35 @@ class AdmissionAlerts:
             if not isinstance(data, list):
                 raise ValueError('告警文件格式异常')
             clean = []
-            damaged = False
+            damaged = []
             for batch in data:
                 if not isinstance(batch, dict) or not isinstance(batch.get('rows'), list):
-                    damaged = True
+                    replacement = dict(rows=[], sealed=True, messages={}, delivered=[])
+                    damaged.append((replacement, 1))
+                    clean.append(replacement)
                     continue
                 rows = [row for row in batch['rows'] if valid_row(row)]
-                if len(rows) != len(batch['rows']):
-                    damaged = True
-                if not rows:
-                    continue
+                lost = len(batch['rows']) - len(rows)
+                damage = batch.get('damage', {})
+                if not isinstance(damage, dict) or any(
+                        not name.startswith(self.path.name + '.damaged-') or len(name) > 255
+                        or type(count) is not int or not 0 < count < 2**31 for name, count in damage.items()):
+                    damage = {}
+                    lost += 1
                 if not valid_batch(batch):
-                    damaged = True
                     batch = dict(sealed=True, messages={})
+                    lost = max(1, lost)
+                if damage:
+                    batch['damage'] = damage
+                else:
+                    batch.pop('damage', None)
                 batch['rows'] = rows
                 batch.setdefault('delivered', [])
-                if batch.get('closed') and any(not row['confirmed'] for row in rows):
-                    batch.pop('closed')
-                    damaged = True
+                if lost:
+                    damaged.append((batch, lost))
+                if lost or damage or any(not row['confirmed'] for row in rows):
+                    if batch.pop('closed', False):
+                        self.dirty = True
                 clean.append(batch)
             if damaged:
                 # Keep the original intact until a private backup is flushed.
@@ -178,8 +203,11 @@ class AdmissionAlerts:
                     backup.write(original.encode('utf-8'))
                     backup.flush()
                     os.fsync(backup.fileno())
-                self.damage_warning = '已隔离损坏的告警记录，请核对备份 ' + Path(backup.name).name
-                logger.error('%s', self.damage_warning)
+                name = Path(backup.name).name
+                for batch, count in damaged:
+                    batch.setdefault('damage', {})[name] = count
+                    batch['sealed'] = True
+                logger.error('已隔离损坏的告警记录，请核对备份 %s', name)
                 self.dirty = True
         except FileNotFoundError:
             if self.path.exists():
@@ -215,7 +243,7 @@ class AdmissionAlerts:
                     else:
                         pending[key] = row
                 rows.append(row)
-            if rows:
+            if rows or batch.get('damage') or batch.get('damage_checked'):
                 batch['rows'] = rows
                 combined.append(batch)
         self.batches = combined
@@ -259,6 +287,28 @@ class AdmissionAlerts:
                 if not row['confirmed'] and id(row) not in seen:
                     seen.add(id(row))
                     yield row
+
+    def acknowledge_damage(self, backup, owner):
+        if not self.loaded or self.lock.locked():
+            raise ValueError('告警正在恢复或核对中，请稍后重试。')
+        if not isinstance(backup, str) or not any(backup in batch.get('damage', {}) for batch in self.batches):
+            raise ValueError('隔离记录已变化，请刷新后核对。')
+        # Commit before changing the live view. A failed write must leave the
+        # warning open. No backup file is changed by this operation.
+        updated = []
+        for batch in self.batches:
+            if backup in batch.get('damage', {}):
+                remaining = batch['damage'].copy()
+                count = remaining.pop(backup)
+                checked = dict(batch.get('damage_checked', {}))
+                checked[backup] = dict(count=count, owner=owner, at=time.time())
+                batch = dict(batch, damage=remaining, damage_checked=checked)
+            updated.append(batch)
+        accounts.private_write(self.path, updated)
+        self.batches = updated
+        self.dirty = False
+        self.write_error = ''
+        self.cached_diagnostic = self.snapshot()
 
     def record(self, mode, source, target, ids, error, edit_at=0):
         for row in self.pending():
@@ -461,7 +511,7 @@ class AdmissionAlerts:
                     continue
                 batch['sealed'] = True
                 try:
-                    text = alert_text(batch['rows'])
+                    text = alert_text(batch)
                     if batch.get('text') != text:
                         batch.update(text=text, delivered=[])
                         self.dirty = True
@@ -471,7 +521,8 @@ class AdmissionAlerts:
                     continue
                 # An edit may finish while the Telegram request is in flight.
                 # Delivery of the previous text must not close the new version.
-                if (all(row['confirmed'] for row in batch['rows']) and text == alert_text(batch['rows'])
+                if (not batch.get('damage') and all(row['confirmed'] for row in batch['rows'])
+                        and text == alert_text(batch)
                         and set(admins) <= set(batch['delivered'])):
                     batch['closed'] = True
                     self.dirty = True
@@ -566,10 +617,16 @@ class AdmissionAlerts:
         rows = [row for batch in reversed(self.batches) for row in reversed(batch['rows'])]
         pending = list(reversed(list(self.pending())))
         resolved = [row for row in rows if row['confirmed']]
-        persistence = '已保存' if rows else '暂无记录'
+        persistence = '已保存' if self.batches else '暂无记录'
         if self.dirty:
             persistence = '等待写入'
-        warning = ' '.join(filter(None, (self.write_error, self.damage_warning)))
+        damage = {}
+        for batch in self.batches:
+            for name, count in batch.get('damage', {}).items():
+                damage[name] = damage.get(name, 0) + count
+        warning = self.write_error
+        if damage:
+            warning = f'{warning} 已隔离 {sum(damage.values())} 项损坏记录，需人工核对。'.strip()
         visible = pending[:20] + resolved[:max(0, 20 - len(pending))]
         return dict(health=self.health, last_ok=self.last_ok, warning=warning, persistence=persistence,
-                    pending=len(pending), rows=[row.copy() for row in visible])
+                    damage=damage, pending=len(pending), rows=[row.copy() for row in visible])
