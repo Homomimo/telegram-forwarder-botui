@@ -332,6 +332,7 @@ class TaskQueue:
         self._albums: dict[tuple[int, int, int], tuple[ForwardTask, asyncio.TimerHandle]] = {}
         self._album_rechecks: dict[int, asyncio.TimerHandle] = {}
         self._early_edit_count = 0  # Snapshot only; the journal owns the waiting records.
+        self._early_retry = set()
         self._retry_timers: dict[asyncio.TimerHandle, ForwardTask] = {}
         self._edits: dict[tuple[int, int, int], ForwardTask] = {}
         self._sync_writes = set()
@@ -732,6 +733,7 @@ class TaskQueue:
                 logger.warning('队首存储暂不可用，保留原顺序并继续核对', exc_info=True)
 
     async def _recover_copy_heads(self):
+        self._recover_stored_edits()
         # The durable head may have survived a failed retry/review write while
         # its runner exited. Never replay a live task or a manual review.
         heads = self.journal.copy_heads()
@@ -765,6 +767,35 @@ class TaskQueue:
                 if len(pairs) == len(task.message_ids):
                     confirmed = dict(zip(sorted(task.message_ids), (mid for mid, _ in pairs)))
                     await self.reconcile_early_edits(task, confirmed)
+
+    def _recover_stored_edits(self):
+        # Re-read the durable attempt, including any receipt, before resuming an edit.
+        waiting = {job: task for job, task in self._store_wait.items() if task.mode == 'monitor_edit'}
+        if not waiting and not self._early_retry:
+            return
+        with closing(sqlite3.connect(self.journal.path, timeout=0)) as db:
+            db.execute('BEGIN IMMEDIATE')
+        busy = {task.edit_key for category, entries in self.task_groups().items() if category != 'store'
+                for task, _ in entries if task.mode == 'monitor_edit'}
+        busy.update(task.edit_key for task in self.active_tasks() if task.mode == 'monitor_edit')
+        jobs = [job for job, task in waiting.items() if task.edit_key not in busy]
+        early = {}
+        for key in self._early_retry.copy():
+            if key in busy:
+                continue
+            held = self.journal.held_edit(key)
+            if not held or self.bot.monitor_message_map().get(*key) is None:
+                self._early_retry.discard(key)
+                continue
+            early[held[0]] = key
+        rows = self.journal.recoverable_edits(jobs + list(early))
+        self._restore_rows(rows, startup=False)
+        for job in jobs:
+            task = self._store_wait.pop(job)
+            if self._edits.get(task.edit_key) is task:
+                self._edits.pop(task.edit_key)
+        self._early_edit_count -= len(early)
+        self._early_retry.difference_update(early.values())
 
     def _park_copy(self, task, reason):
         task.status = TaskStatus.PENDING
@@ -1023,6 +1054,7 @@ class TaskQueue:
         pending = list(self._retry_timers.values())
         pending.extend(self._store_wait.values())
         self._store_wait.clear()
+        self._early_retry.clear()
         pending.extend(self._peer_wait.values())
         self._peer_wait.clear()
         for timer in self._album_rechecks.values():
@@ -1219,6 +1251,15 @@ class TaskQueue:
                                    target_chat_id=target_id, admission_epoch=admission_epoch)
 
     async def reconcile_early_edits(self, task: ForwardTask, confirmed: dict[int, int]) -> None:
+        if self.journal.ordered:
+            if not self._early_edit_count:
+                return
+            self._early_retry.update((task.source_chat_id, mid, task.target_chat_id) for mid in confirmed)
+            try:
+                self._recover_stored_edits()
+            except (sqlite3.Error, OSError):
+                logger.warning('已确认转发，待映射编辑将在存储恢复后继续核对', exc_info=True)
+            return
         for mid in confirmed:
             key = (task.source_chat_id, mid, task.target_chat_id)
             if held := self.journal.held_edit(key):
@@ -1382,7 +1423,7 @@ class TaskQueue:
         if mode == "monitor_edit":
             if (self.journal.ordered and self.journal.pending_copy(source_chat_id, target_chat_id, message_ids[0])
                     and not self.active_copy(task)
-                    and self.bot.monitor_message_map().get(*task.edit_key) is None):
+                    and self.bot.monitor_message_map().copy_state(*task.edit_key) == TaskStatus.PENDING):
                 # Clone reads the current source. An edit during a send must still be reconciled.
                 self.bot.admission_alerts.merge_edit(task.edit_key, last_edit_at)
                 return self.queue.qsize()
@@ -1500,6 +1541,15 @@ class TaskQueue:
             if (self.journal.ordered and task.mode == 'monitor_copy' and not task.delivery_recorded
                     and isinstance(exc, (sqlite3.Error, OSError))):
                 self._park_copy(task, storage_error(exc))
+            if self.journal.ordered and task.mode == 'monitor_edit' and isinstance(exc, (sqlite3.Error, OSError)):
+                for edit in (task, task.followup):
+                    if edit is None or edit.delivery_recorded:
+                        continue
+                    edit.status = TaskStatus.PENDING
+                    self._store_wait[edit.job_id] = edit
+                    self.bot._record_monitor_failure('monitor_edit', edit.source_chat_id, edit.target_chat_id,
+                                                     edit.message_ids, '编辑存储 · ' + storage_error(exc),
+                                                     edit.last_edit_at)
 
     def _task_finished(self, runner):
         task = self._running.pop(runner)
@@ -1941,8 +1991,9 @@ class TaskQueue:
         elif category == 'peer':
             info['wait_reason'] = '频道信息尚未就绪，等待频道更新'
         elif category == 'store':
-            if self._head_watch is not None and task.mode == 'monitor_copy':
-                info['wait_reason'] = '等待存储恢复，自动核对队首任务'
+            if self._head_watch is not None:
+                info['wait_reason'] = ('等待存储恢复，自动核对编辑' if task.mode == 'monitor_edit'
+                                       else '等待存储恢复，自动核对队首任务')
             else:
                 info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
         return info
@@ -1958,6 +2009,7 @@ class TaskQueue:
                       early_edits=self._early_edit_count, followup=int(bool(current_info and current_info['followup'])))
         del groups['current_task']
         return dict(running=self.running, stopping=not self._resume.is_set(), counts=counts,
+                    retrying_held=bool(self._early_retry),
                     current_task=current_info, tdl_count=len(self._tdl_steps), tdl_running=len(self._tdl_running),
                     **{category: [self.describe_task(category, task, ready_at)
                                   for task, ready_at in islice(entries, limit)]

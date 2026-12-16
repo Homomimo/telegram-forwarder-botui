@@ -178,6 +178,59 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.bot.admission_alerts.refresh([], 1)
         self.assertEqual([r['ids'] for r in self.bot.admission_alerts.pending()], [[104]])
 
+    async def test_edit_and_held_edit_recover_after_queue_write_lock(self):
+        self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        queue.journal.open().execute('PRAGMA busy_timeout=20')
+        maps = self.bot.monitor_message_map()
+        maps.remember(SOURCE, TARGET, {10: 710}, 'tdl:42')
+        await self.enqueue(self.event(11), edited=True)
+        await self.process()
+        maps.remember(SOURCE, TARGET, {11: 711}, 'tdl:42')
+        await self.enqueue(self.event(10), edited=True)
+        locker = sqlite3.connect(queue.journal.path)
+        try:
+            locker.execute('BEGIN IMMEDIATE')
+            with self.assertLogs(app.logger, 'WARNING'):
+                await queue.start()
+                await asyncio.wait_for(queue.queue.join(), 4)
+                await queue.reconcile_early_edits(SimpleNamespace(source_chat_id=SOURCE, target_chat_id=TARGET),
+                                                  {11: 711})
+            self.assertEqual(queue.snapshot()['counts']['store'], 1)
+            self.assertTrue(queue.snapshot()['retrying_held'])
+        finally:
+            locker.close()
+        await queue._recover_copy_heads()
+        await asyncio.wait_for(queue.queue.join(), 4)
+        self.assertFalse(queue.journal.restore())
+        self.assertEqual(queue._early_edit_count, 0)
+        edits = [call.args[0] for call in self.bot.tdl._run_command.await_args_list
+                 if '--relay-edit-target' in call.args[0]]
+        self.assertCountEqual([cmd[cmd.index('--relay-edit-target') + 1] for cmd in edits], ['710', '711'])
+        self.assertFalse(self.bot.admission_alerts.snapshot()['pending'])
+
+    async def test_duplicate_copy_cannot_swallow_edit_after_dispatch(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        queue = self.bot.task_queue
+        first = self.task([12])
+        command = relay_delivery.prepare_automatic_clone(self.bot, first, 42, {12: 123})
+        queue.journal.save(first, 'sending')
+        self.reply(command)
+        event = self.event(12)
+        event.message.edit_date = True
+        await self.enqueue(event)
+        self.assertEqual([task.mode for task in queue.queue._queue], ['monitor_copy', 'monitor_edit'])
+        await queue._recover_copy_heads()
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 12, TARGET), 712)
+        await self.process()
+        await self.process()
+        self.assertFalse(queue.journal.restore())
+        edits = [call for call in self.bot.tdl._run_command.await_args_list if '--relay-edit-target' in call.args[0]]
+        self.assertEqual(len(edits), 1)
+
     async def test_retry_and_album_survive_restart_without_blocking_other_targets(self):
         self.use_kurigram()
         self.bot.prepare_listener_cursors(1)
