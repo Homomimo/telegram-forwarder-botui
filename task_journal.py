@@ -302,8 +302,9 @@ class TaskJournal:
 
     def recoverable_head(self, job):
         row = self.open().execute(
-            "SELECT state,payload FROM jobs WHERE id=? AND state IN "
+            "SELECT state,payload FROM jobs WHERE id=? AND (state IN "
             "('pending','sending','retry_rejected','wait_store','wait_album','wait_peer') "
+            "OR (state='review' AND json_extract(payload,'$.auto_tdl_attempt.receipt_pending')=1)) "
             "AND json_extract(payload,'$.mode')='monitor_copy'", (job,)
         ).fetchone()
         if row:
@@ -513,7 +514,7 @@ class TaskJournal:
                        "AND json_type(payload,'$.rejected_route')='array'", protected)
             # A worker can lose its write lock after dispatch. Preserve the evidence on an explicit stop.
             db.execute("UPDATE jobs SET state='review' WHERE state='sending' " + inactive +
-                       "AND json_extract(payload,'$.mode')='monitor_copy'", protected)
+                       "AND json_extract(payload,'$.mode') IN ('monitor_copy','monitor_edit')", protected)
             db.execute("DELETE FROM jobs WHERE state IN ('pending','early','wait_peer','wait_album','wait_store')" +
                        inactive, protected)
             # Those rows are the only recovery handle if cancellation cannot release the map reservation.

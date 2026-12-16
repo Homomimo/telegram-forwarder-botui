@@ -249,6 +249,70 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(queue.next_ready())
         self.assertIn(f'#{album.job_id}', forward_task(self.bot, later.job_id)['progress'])
 
+    async def test_flood_wait_is_active_even_when_final_checkpoint_is_locked(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        queue = self.bot.task_queue
+        queue.journal.open().execute('PRAGMA busy_timeout=20')
+        locker = sqlite3.connect(queue.journal.path)
+
+        def reject(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            result = self.reply(command, rate=300, receipt=False)
+            locker.execute('BEGIN IMMEDIATE')
+            return result
+
+        self.bot.tdl._run_command.side_effect = reject
+        await self.enqueue(self.event(17))
+        try:
+            with self.assertLogs(app.logger, 'ERROR'):
+                await queue.start()
+                await asyncio.wait_for(queue.queue.join(), 4)
+            self.assertGreater(self.bot.tdl_queue.blocked_until, time.time() + 280)
+        finally:
+            locker.close()
+        await queue._recover_copy_heads()
+        self.assertGreater(queue.journal.sync_pacing(0)[2], time.time() + 280)
+        self.assertEqual(len(queue._retry_timers), 1)
+        self.assertFalse(queue.queue.available.is_set())
+
+    async def test_stop_prevents_restart_of_stranded_edit_before_dispatch(self):
+        self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, {17: 717}, 'tdl:42')
+        queue = self.bot.task_queue
+        edit = self.task([17])
+        edit.mode = 'monitor_edit'
+        relay_delivery.prepare_automatic_clone(self.bot, edit, 42, {17: 0}, edit_target=717)
+        queue.journal.save(edit, 'sending')
+        await queue.stop_tdl_tasks()
+        await queue.stop()
+        queue._restore()
+        self.assertTrue(queue.queue.empty())
+        self.assertFalse(queue._retry_timers)
+        self.assertTrue(queue.journal.review(edit.job_id)['retry_safe'])
+        self.bot.tdl._run_command.assert_not_awaited()
+
+    async def test_temporary_receipt_outage_recovers_without_restart_or_resend(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        self.bot.report_monitor_status = AsyncMock()
+        queue = self.bot.task_queue
+        await self.enqueue(self.event(18))
+        with patch.object(relay_delivery, 'read_receipts', side_effect=relay_delivery.ReceiptUnavailable('busy')):
+            with self.assertLogs(app.logger, 'ERROR'):
+                task = await self.process()
+            await queue._recover_copy_heads()
+            self.assertIsNotNone(queue.journal.review(task.job_id))
+        calls = self.bot.tdl._run_command.await_count
+        await queue._recover_copy_heads()
+        self.assertFalse(queue.journal.restore())
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 18, TARGET), 718)
+        self.assertEqual(self.bot.tdl._run_command.await_count, calls)
+
     async def test_slow_mode_delays_only_its_target_and_counts_no_retry(self):
         user = self.use_kurigram()
         self.bot.prepare_listener_cursors(1)
