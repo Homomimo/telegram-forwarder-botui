@@ -346,13 +346,23 @@ class TaskQueue:
         self._manual_receipt_timer = None
         self.admission_epoch = 0
 
-    def record_copy_result(self, task, unresolved, *, represented=None, already_review=False,
-                           delivery=None, pairs=None):
-        if not unresolved and delivery is not None and pairs:
-            # Persist the history update while the sending job still owns the receipts.
+    async def finish_copy(self, task, unresolved, delivery, pairs):
+        if not unresolved and pairs:
+            # Only retry the local receipt write. Keep the sending job until it is durable.
             delivery.members = pairs
-            self.bot.forward_log.add(task.link, task.target_chat_id, True,
-                                     target_message_id=pairs[min(pairs)], delivery=delivery)
+            for delay in (0.05, 0.2, None):
+                try:
+                    await asyncio.to_thread(self.bot.forward_log.add, task.link, task.target_chat_id, True,
+                                            target_message_id=pairs[min(pairs)], delivery=delivery)
+                except sqlite3.OperationalError as exc:
+                    if not sqlite_is_busy(exc) or delay is None:
+                        raise
+                    await asyncio.sleep(delay)
+                else:
+                    break
+        self.record_copy_result(task, unresolved)
+
+    def record_copy_result(self, task, unresolved, *, represented=None, already_review=False):
         if unresolved:
             if represented is None:
                 represented = self.journal.reviewed_copy_ids(task)
@@ -527,12 +537,22 @@ class TaskQueue:
                     if not unresolved and receipts and all(
                             mid in receipts and receipts[mid] == m.get(task.source_chat_id, mid, task.target_chat_id)
                             for mid in self.bot.delivery_review.members(task)):
-                        # A sending row may have crashed before its first log write. A review
-                        # already had its chance to log, so never recreate a cleared review.
-                        self.bot.forward_log.confirm_copy(
-                            task, receipts, '回执恢复',
-                            received_at=(received_at or task.created_at) if state == 'sending' else None,
-                        )
+                        # A temporary read failure can move sending to review before the first
+                        # history write. Retain the original receipt time, including across midnight.
+                        missing_receipt = (task.auto_tdl_attempt or {}).get('receipt_pending')
+                        if state == 'sending':
+                            received_at = received_at or task.created_at
+                        elif not missing_receipt:
+                            received_at = None
+                        try:
+                            self.bot.forward_log.confirm_copy(task, receipts, '回执恢复', received_at=received_at)
+                        except sqlite3.OperationalError as exc:
+                            if not (startup and self.journal.ordered and sqlite_is_busy(exc)):
+                                raise
+                            if state == 'review' and not missing_receipt:
+                                raise
+                            self._park_copy(task, storage_error(exc))
+                            continue
                     # Rows are ordered by job ID, so legacy overlaps retain the first record.
                     scope = (task.source_chat_id, task.target_chat_id)
                     self.record_copy_result(task, unresolved, represented=reviewed_members.setdefault(scope, set()),
@@ -564,6 +584,11 @@ class TaskQueue:
                 if not task.last_edit_at:
                     task.last_edit_at = task.created_at  # Older held edits only stored the arrival time.
                 self.journal.save(task)
+                if not startup:
+                    # A later merge or deadline read can fail after the early row became pending.
+                    self._store_wait[jid] = task
+                    self._early_retry.discard(task.edit_key)
+                    self._early_edit_count -= 1
             if task.mode == 'monitor_edit':
                 if task.edit_key in edits:
                     existing = edits[task.edit_key]
@@ -755,7 +780,10 @@ class TaskQueue:
                 logger.warning('队首存储暂不可用，保留原顺序并继续核对', exc_info=True)
 
     async def _recover_copy_heads(self):
-        self._recover_stored_edits()
+        try:
+            self._recover_stored_edits()
+        except (sqlite3.Error, OSError, ValueError, RuntimeError):
+            logger.warning('编辑恢复暂时失败，继续检查各目标频道', exc_info=True)
         # The durable head may have survived a failed retry/review write while
         # its runner exited. Never replay a live task or a manual review.
         heads = self.journal.copy_heads()
@@ -765,33 +793,44 @@ class TaskQueue:
         for category, entries in self.task_groups().items():
             if category != 'store':
                 live.update(task.job_id for task, _ in entries)
-        for job, _ in heads.values():
+        checked_queue = False
+        for target, (job, _) in heads.items():
             if job in live:
                 continue
-            row = self.journal.recoverable_head(job)
-            if row is None:
+            try:
+                row = self.journal.recoverable_head(job)
+                if row is None:
+                    self._store_wait.pop(job, None)
+                    continue
+                _, state, fields = row
+                task = ForwardTask(event=None, job_id=job, **fields)
+                if state == 'review' and self.bot.delivery_review.busy(task):
+                    continue
+                if state != 'review' and job not in self._store_wait:
+                    self._park_copy(task, '队首任务缺少运行记录')
+            except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError):
+                logger.warning('目标频道 %s 队首 #%s 读取失败，稍后重试', target, job, exc_info=True)
+                continue
+            # A locked shared journal must stop this entire pass.
+            if not checked_queue:
+                with closing(sqlite3.connect(self.journal.path, timeout=0)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                checked_queue = True
+            try:
+                self._restore_rows([row], startup=False)
                 self._store_wait.pop(job, None)
-                continue
-            _, state, fields = row
-            task = ForwardTask(event=None, job_id=job, **fields)
-            if state == 'review' and self.bot.delivery_review.busy(task):
-                continue
-            if state != 'review' and job not in self._store_wait:
-                self._park_copy(task, '队首任务缺少运行记录')
-            # Require a writable queue before allowing another attempt. For
-            # sending rows startup recovery verifies the original TDL receipt.
-            with closing(sqlite3.connect(self.journal.path, timeout=0)) as db:
-                db.execute("BEGIN IMMEDIATE")
-            self._restore_rows([row], startup=False)
-            self._store_wait.pop(job, None)
-            if not self.queue.empty():
-                self.queue.available.set()
-            if state in ('sending', 'review') and self._early_edit_count:
-                pairs = self.bot.monitor_message_map().receipts(
-                    task.source_chat_id, task.target_chat_id, task.message_ids)
-                if len(pairs) == len(task.message_ids):
-                    confirmed = dict(zip(sorted(task.message_ids), (mid for mid, _ in pairs)))
-                    await self.reconcile_early_edits(task, confirmed)
+                if not self.queue.empty():
+                    self.queue.available.set()
+                if state in ('sending', 'review') and self._early_edit_count:
+                    pairs = self.bot.monitor_message_map().receipts(
+                        task.source_chat_id, task.target_chat_id, task.message_ids)
+                    if len(pairs) == len(task.message_ids):
+                        confirmed = dict(zip(sorted(task.message_ids), (mid for mid, _ in pairs)))
+                        await self.reconcile_early_edits(task, confirmed)
+            except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                if job in self._store_wait:
+                    self._store_wait[job].wait_reason = storage_error(exc)
+                logger.warning('目标频道 %s 队首 #%s 恢复失败，稍后重试', target, job, exc_info=True)
 
     def _recover_stored_edits(self):
         # Re-read the durable attempt, including any receipt, before resuming an edit.
@@ -803,8 +842,10 @@ class TaskQueue:
         busy = {task.edit_key for category, entries in self.task_groups().items() if category != 'store'
                 for task, _ in entries if task.mode == 'monitor_edit'}
         busy.update(task.edit_key for task in self.active_tasks() if task.mode == 'monitor_edit')
-        jobs = [job for job, task in waiting.items() if task.edit_key not in busy]
-        early = {}
+        groups = {}
+        for job, task in waiting.items():
+            if task.edit_key not in busy:
+                groups.setdefault(task.edit_key, []).append(job)
         for key in self._early_retry.copy():
             if key in busy:
                 continue
@@ -812,15 +853,19 @@ class TaskQueue:
             if not held or self.bot.monitor_message_map().get(*key) is None:
                 self._early_retry.discard(key)
                 continue
-            early[held[0]] = key
-        rows = self.journal.recoverable_edits(jobs + list(early))
-        self._restore_rows(rows, startup=False)
-        for job in jobs:
-            task = self._store_wait.pop(job)
-            if self._edits.get(task.edit_key) is task:
-                self._edits.pop(task.edit_key)
-        self._early_edit_count -= len(early)
-        self._early_retry.difference_update(early.values())
+            groups.setdefault(key, []).append(held[0])
+        for key, jobs in groups.items():
+            try:
+                # Keep follow-ups together but publish independent edits separately.
+                rows = self.journal.recoverable_edits(jobs)
+                self._restore_rows(rows, startup=False)
+            except (sqlite3.Error, OSError, ValueError, RuntimeError):
+                logger.warning('编辑 %s 恢复失败，保留重试', key, exc_info=True)
+                continue
+            for job in jobs:
+                self._store_wait.pop(job, None)
+                if job in waiting and self._edits.get(key) is waiting[job]:
+                    self._edits.pop(key)
 
     def _park_copy(self, task, reason):
         task.status = TaskStatus.PENDING
@@ -2025,6 +2070,8 @@ class TaskQueue:
             if self._head_watch is not None:
                 info['wait_reason'] = ('等待存储恢复，自动核对编辑' if task.mode == 'monitor_edit'
                                        else '等待存储恢复，自动核对队首任务')
+                if task.wait_reason:
+                    info['wait_reason'] += f' · {task.wait_reason}'
             else:
                 info['wait_reason'] = '映射库被锁定，解锁后重启可恢复'
         return info
@@ -2328,31 +2375,42 @@ class ForwardLog:
             self._recover_history()
 
     @contextmanager
-    def _history_db(self):
+    def _history_db(self, *, timeout=5):
         self._pending_file.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self._pending_file)) as db, db:
+        with closing(sqlite3.connect(self._pending_file, timeout=timeout)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS pending('
                        'seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT UNIQUE, payload TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS cleared(through_id INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS cleared_copies(job_id INTEGER PRIMARY KEY)')
             yield db
 
     def _recover_history(self):
         with self._history_db() as db:
-            self._cleared_through = db.execute('SELECT coalesce(max(through_id),0) FROM cleared').fetchone()[0]
+            cleared = db.execute('SELECT max(through_id) FROM cleared').fetchone()[0]
+            self._cleared_through = cleared or 0
             pending = db.execute('SELECT seq,record_id,payload FROM pending ORDER BY seq').fetchall()
         self._last_id = max(self._last_id, self._cleared_through)
+        # SQLite commits the clear before the JSON replacement. A crash between them
+        # must not expose old rows, including reconciliations queued during the clear.
+        old_count = len(self.logs)
+        if cleared is not None:
+            # New IDs are numeric and monotonic. Non-numeric legacy IDs predate any clear.
+            self.logs = [row for row in self.logs if re.fullmatch(r'[0-9]{1,20}', str(row['id']))
+                         and int(row['id']) > cleared]
         positions = {str(row['id']): i for i, row in enumerate(self.logs)}
         for seq, record_id, payload in pending:
+            self._pending_seq = seq
+            if int(record_id) <= self._cleared_through:
+                continue
             row = json.loads(payload)
             if not self._valid_row(row) or str(row['id']) != record_id:
                 raise ValueError('待补写的转发记录不完整，请核对历史数据库。')
-            self._pending_seq = seq
             if record_id in positions:
                 self.logs[positions[record_id]] = row
             else:
                 self.logs.append(row)
             self._last_id = max(self._last_id, int(record_id))
-        if pending:
+        if pending or len(self.logs) != old_count:
             self._version += 1
             self.flush()
 
@@ -2515,7 +2573,11 @@ class ForwardLog:
             if operation_key:
                 row['operation_key'] = operation_key
             if success and delivery is not None and delivery.kind == '自动复制':
-                with self._history_db() as db:
+                # Never wait for a database lock while holding the shared in-memory state.
+                with self._history_db(timeout=0) as db:
+                    if replay and db.execute('SELECT 1 FROM cleared_copies WHERE job_id=?',
+                                             (delivery.job_id,)).fetchone():
+                        return None
                     self._pending_seq = db.execute(
                         'INSERT OR REPLACE INTO pending(record_id,payload) VALUES(?,?)',
                         (record_id, json.dumps(row, ensure_ascii=False)),
@@ -2605,27 +2667,38 @@ class ForwardLog:
             with self._state_lock:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError
+                if not self.writable:
+                    return False
                 boundary = self._version
                 old_count = len(self.logs)
                 through = self._last_id
-            if not self._save([]):
-                return False
-            durable = self._sync_directory()
-            with self._state_lock:
-                # Only retire IDs present at the start of this clear. New additions
-                # may have arrived while the empty JSON snapshot was being written.
+                copies = [(row['job_id'],) for row in self.logs
+                          if row.get('kind') == '自动复制' and type(row.get('job_id')) is int]
+            try:
                 with self._history_db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError
+                    db.executemany('INSERT OR IGNORE INTO cleared_copies VALUES(?)', copies)
                     db.execute('DELETE FROM pending WHERE cast(record_id AS INTEGER)<=?', (through,))
                     db.execute('DELETE FROM cleared')
                     db.execute('INSERT INTO cleared VALUES(?)', (through,))
+            except (OSError, sqlite3.Error):
+                logger.exception('清空转发历史未提交，原记录已保留')
+                return False
+            visible = self._save([])
+            durable = visible and self._sync_directory()
+            with self._state_lock:
                 self._cleared_through = through
                 # Keep additions accepted during the clear. A later writer takes a fresh snapshot.
                 # With the disk lock held, reconciliation can replace rows but only new IDs append.
                 self.logs = self.logs[old_count:]
                 self._daily_success = None
                 self._saved = boundary if self.logs else self._version
+                if not visible:
+                    self._saved = -1  # Retry replacing the stale snapshot on flush.
                 self._sync_pending = self.write_failed = not durable
-            return True
+            return durable
 
 
 class MonitorMessageMap:
@@ -4265,7 +4338,7 @@ class TelegramBot:
                     async with self._monitor_db_lock:
                         self.monitor_message_map().remember(source_id, target_id, pairs, 'tdl:' + pairs.actor,
                                                             album_member=task.grouped_id is not None)
-                    self.task_queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
+                    await self.task_queue.finish_copy(task, [], delivery, pairs)
                 except Exception as exc:
                     if not publishing:
                         raise
@@ -4324,7 +4397,7 @@ class TelegramBot:
                             {mid: uploaded_media_key(media[mid]) for mid in pairs}, album_member=task.grouped_id is not None)
                         unknown = [mid for mid in ids if mappings.copy_state(source_id, mid, target_id)
                                    != TaskStatus.COMPLETED]
-                    self.task_queue.record_copy_result(task, unknown, delivery=delivery, pairs=pairs)
+                    await self.task_queue.finish_copy(task, unknown, delivery, pairs)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -4583,7 +4656,7 @@ class TelegramBot:
                 self.monitor_message_map().remember(source, target, pairs, f'tdl:{pairs.actor}',
                                                     album_member=whole_album)
                 self.confirm_alert_delivery(task, pairs)
-            queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
+            await queue.finish_copy(task, [], delivery, pairs)
         except sqlite3.Error as exc:
             if queue.journal.ordered:
                 raise
@@ -4942,7 +5015,7 @@ class TelegramBot:
                 except sqlite3.Error as exc:
                     raise CopyOutcomeUnknown('目标 ID 未能持久化，请核对后处理', confirmed_pairs=pairs) from exc
                 try:
-                    self.task_queue.record_copy_result(task, unknown, delivery=delivery, pairs=pairs)
+                    await self.task_queue.finish_copy(task, unknown, delivery, pairs)
                 except sqlite3.Error as exc:
                     raise CopyOutcomeUnknown('队列状态未能更新，将按已保存的消息映射逐条核对', confirmed_pairs=pairs) from exc
                 await self.task_queue.reconcile_early_edits(task, pairs)
@@ -5528,7 +5601,7 @@ class TelegramBot:
                     await respond("❌ /flog clear 不接受其他参数，历史未清除")
                     return True
                 ok = await asyncio.to_thread(self.forward_log.clear)
-                await respond("🗑️ 已清除所有转发记录" if ok else "⚠️ 历史文件未清除，请检查服务日志")
+                await respond("🗑️ 已清除所有转发记录" if ok else "⚠️ 转发记录清空未完全确认，请刷新记录并检查服务日志")
                 return True
 
             positive = r'[1-9][0-9]{0,19}'

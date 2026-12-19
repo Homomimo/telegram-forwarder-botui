@@ -178,6 +178,32 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.bot.admission_alerts.refresh([], 1)
         self.assertEqual([r['ids'] for r in self.bot.admission_alerts.pending()], [[104]])
 
+    async def test_history_write_lock_yields_and_never_republishes(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        queue = self.bot.task_queue
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        task = self.task([18])
+        with log._history_db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            with self.assertLogs(app.logger, 'ERROR'):
+                runner = asyncio.create_task(queue._run_task(task))
+                await asyncio.sleep(0.05)
+                self.assertFalse(runner.done())
+                await asyncio.wait_for(runner, 3)
+            self.assertIn(task.job_id, queue._store_wait)
+            self.assertEqual(log.get_all(), [])
+            self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 18, TARGET), 718)
+            calls = self.bot.tdl._run_command.await_count
+            with self.assertLogs(app.logger, 'WARNING'):
+                await queue._recover_copy_heads()
+        await queue._recover_copy_heads()
+        self.assertEqual(self.bot.tdl._run_command.await_count, calls)
+        self.assertFalse(queue.journal.restore())
+        self.assertEqual(log.dashboard_history(0)[1], 1)
+        self.assertTrue(await asyncio.to_thread(log.flush))
+
     async def test_edit_and_held_edit_recover_after_queue_write_lock(self):
         self.use_kurigram()
         self.bot.prepare_listener_cursors(1)
@@ -209,6 +235,57 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
                  if '--relay-edit-target' in call.args[0]]
         self.assertCountEqual([cmd[cmd.index('--relay-edit-target') + 1] for cmd in edits], ['710', '711'])
         self.assertFalse(self.bot.admission_alerts.snapshot()['pending'])
+
+    async def test_held_edits_recover_independently_after_promotion_failure(self):
+        self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        pairs = {11: 711, 12: 712}
+        for mid in pairs:
+            await self.enqueue(self.event(mid), edited=True)
+            await self.process()
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, pairs, 'tdl:42')
+        refresh = queue.refresh_deadline
+
+        def fail_second(task):
+            if task.message_ids == [12]:
+                raise sqlite3.OperationalError('deadline unavailable')
+            refresh(task)
+
+        with patch.object(queue, 'refresh_deadline', side_effect=fail_second), self.assertLogs(app.logger, 'WARNING'):
+            await queue.reconcile_early_edits(SimpleNamespace(source_chat_id=SOURCE, target_chat_id=TARGET), pairs)
+        self.assertEqual(queue._early_edit_count, 0)
+        self.assertEqual(len(queue._store_wait), 1)
+        self.assertIn((SOURCE, 11, TARGET), queue._edits)
+        await queue._recover_copy_heads()
+        self.assertFalse(queue._store_wait)
+        self.assertFalse(queue._early_retry)
+        self.assertEqual(len(queue._edits), 2)
+        await self.process()
+        await self.process()
+        self.assertFalse(queue.journal.restore())
+
+    async def test_broken_head_does_not_block_another_target(self):
+        queue = self.bot.task_queue
+        first = self.task([11])
+        later = self.task([12])
+        independent = self.task([13])
+        independent.target_chat_id = TARGET + 1
+        queue.journal.save(independent)
+        queue._store_wait.update({task.job_id: task for task in (first, later, independent)})
+        restore = queue._restore_rows
+
+        def fail_first(rows, *, startup):
+            if rows[0][0] == first.job_id:
+                raise sqlite3.OperationalError('receipt busy')
+            restore(rows, startup=startup)
+
+        with patch.object(queue, '_restore_rows', side_effect=fail_first), self.assertLogs(app.logger, 'WARNING'):
+            await queue._recover_copy_heads()
+        self.assertEqual(set(queue._store_wait), {first.job_id, later.job_id})
+        self.assertEqual([task.job_id for task in queue.queue._queue], [independent.job_id])
+        await queue._recover_copy_heads()
+        self.assertEqual(set(queue._store_wait), {later.job_id})
 
     async def test_duplicate_copy_cannot_swallow_edit_after_dispatch(self):
         user = self.use_kurigram()
@@ -900,6 +977,32 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         log.confirm_copy(task, {26: 726}, '回执恢复', received_at=time.time())
         self.assertTrue(await asyncio.to_thread(log.flush))
         self.assertEqual(len(ForwardLog(log.log_file).get_all()), 1)
+
+    async def test_startup_receipt_retry_backfills_once_and_respects_clear(self):
+        self.bot.tdl._run_command = AsyncMock(side_effect=AssertionError("unexpected TDL invocation"))
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        queue = self.bot.task_queue
+        task = self.task([26])
+        command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, {26: 123})
+        queue.journal.save(task, 'sending')
+        self.bot.monitor_message_map().reserve(SOURCE, TARGET, [26], nonces={26: 123})
+        self.reply(command)
+        with patch.object(relay_delivery, 'read_receipts', side_effect=relay_delivery.ReceiptUnavailable('busy')):
+            queue._restore()
+        self.assertEqual(log.get_all(), [])
+        with patch.object(queue.journal, 'discard', side_effect=sqlite3.OperationalError('busy')):
+            with self.assertLogs(app.logger, 'WARNING'):
+                await queue._recover_copy_heads()
+                await queue._recover_copy_heads()
+        self.assertEqual(log.dashboard_history(0)[1], 1)
+        self.assertEqual(len(log.get_all()), 1)
+        self.assertTrue(await asyncio.to_thread(log.clear))
+        self.bot.forward_log = ForwardLog(log.log_file)
+        await queue._recover_copy_heads()
+        self.assertEqual(self.bot.forward_log.get_all(), [])
+        self.assertFalse(queue.journal.restore())
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 26, TARGET), 726)
+        self.bot.tdl._run_command.assert_not_awaited()
 
     async def test_verified_history_survives_snapshot_failure_without_replaying_a_send(self):
         log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')

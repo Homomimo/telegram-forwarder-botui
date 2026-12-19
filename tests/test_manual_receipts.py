@@ -1,6 +1,7 @@
 """No network: exercise the real manual queue, on-disk history, journal and request types."""
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -294,7 +295,7 @@ class HistoryTests(unittest.TestCase):
         history = ForwardLog(path)
         history.add('old', TARGET, True)
         with patch.object(app.accounts, 'sync_parent_directory', side_effect=OSError), self.assertLogs(app.logger, 'WARNING'):
-            self.assertTrue(history.clear())
+            self.assertFalse(history.clear())
             self.assertEqual(history.get_all(), [])
             self.assertEqual(json.loads(path.read_bytes()), [])
             self.assertFalse(history.flush())
@@ -303,6 +304,27 @@ class HistoryTests(unittest.TestCase):
             self.assertTrue(history.flush())
         save.assert_not_called()
         self.assertFalse(history.write_failed)
+
+    def test_clear_commit_failure_preserves_history_and_restart_finishes_committed_clear(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'history.json'
+        history = ForwardLog(path)
+        history.add('old', TARGET, True, target_message_id=42)
+        with history._history_db() as db:
+            db.execute("CREATE TRIGGER reject_clear BEFORE INSERT ON cleared "
+                       "BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        with self.assertLogs(app.logger, 'ERROR'):
+            self.assertFalse(history.clear())
+        self.assertEqual(history.dashboard_history(0)[1], 1)
+        self.assertEqual(ForwardLog(path).dashboard_history(0)[1], 1)
+        with history._history_db() as db:
+            db.execute('DROP TRIGGER reject_clear')
+        with patch.object(history, '_save', return_value=False):
+            self.assertFalse(history.clear())
+            self.assertTrue(history.write_failed)
+        reopened = ForwardLog(path)
+        self.assertEqual(reopened.get_all(), [])
+        self.assertEqual(json.loads(path.read_bytes()), [])
+        self.assertEqual(reopened.add('new', TARGET, True), '2')
 
     def test_history_uses_new_label_for_saved_clone_fallback(self):
         old_route = '原生转发 / TDL clone（禁转回退）'
