@@ -214,16 +214,15 @@ function go(k) {
   }
   const queueChanged = (k === "home" || k === "jobs") && page !== k;
   const enteringMappings = k === "mappings" && page !== k;
+  const enteringHistory = destination === "history" && page !== destination;
   const enteringStaged = k === "staged" && page !== k;
   if (enteringStaged) stagedView = "files";
   page = destination;
   location.hash = page;
   setNavigation(false);
   draw();
-  if (queueChanged && s) {
-    queuePage = 1;
-    refresh(true);
-  }
+  if (queueChanged && s) queuePage = 1;
+  if ((queueChanged || enteringHistory) && s) refresh(true);
   if (enteringMappings) loadMappings(1);
   if (enteringStaged) loadStaged(1);
 }
@@ -661,7 +660,10 @@ function draw() {
   } else if (page === "jobs") {
     body = renderQueue(tasks);
   } else if (page === "history") {
-    body += card("最近 100 条转发记录", records(history), btn("clearForwardHistory", "清空转发记录…"));
+    const today = s.today_forwarded == null ? "—" : esc(s.today_forwarded.toLocaleString());
+    body = card("最近 100 条转发记录",
+      `<p class="hint"><strong>今日已转发 ${today} 次</strong> · 按本地日期统计全部保留的成功记录</p>` + records(history),
+      btn("clearForwardHistory", "清空转发记录…"));
   } else if (page === "mappings") {
     let content = mappingError ? `<p role="alert">${esc(mappingError)}</p>` : "";
     if (mappings) {
@@ -1141,8 +1143,8 @@ async function refresh(force = false) {
   query.set("queue_status", queueStatus);
   query.set("compact", "1");
   if (queueRoute) query.set("queue_route", queueRoute);
-  if (page === "home") {
-    query.set("queue_size", "6");
+  if (page === "home") query.set("queue_size", "6");
+  if (page === "home" || page === "history") {
     query.set("day_start", String(new Date().setHours(0,0,0,0)/1000));
   }
   fetching = true;

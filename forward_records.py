@@ -1,5 +1,6 @@
 """Per-operation evidence and Telegram history views (independent of edit mappings)."""
 from dataclasses import dataclass
+from datetime import datetime
 from html import escape
 from channel_input import numeric_channel
 
@@ -88,7 +89,9 @@ def history_list(rows, page, *, labels=None):
     total = len(rows)
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(1, min(pages, page))
-    text = [f'📝 转发记录 · 第 {page}/{pages} 页 · 共 {total} 次操作']
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    today = sum(1 for row in rows if row['success'] and row.get('timestamp', 0) >= midnight)
+    text = [f'📝 转发记录 · 第 {page}/{pages} 页 · 共 {total} 次操作\n今日已转发 {today} 次（服务端时间）']
     buttons = []
     for row in rows[(page-1)*PAGE_SIZE:page*PAGE_SIZE]:
         source = row['from']
