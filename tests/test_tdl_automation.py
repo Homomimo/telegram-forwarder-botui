@@ -178,6 +178,32 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         await self.bot.admission_alerts.refresh([], 1)
         self.assertEqual([r['ids'] for r in self.bot.admission_alerts.pending()], [[104]])
 
+    async def test_history_write_lock_yields_and_never_republishes(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        queue = self.bot.task_queue
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        task = self.task([18])
+        with log._history_db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            with self.assertLogs(app.logger, 'ERROR'):
+                runner = asyncio.create_task(queue._run_task(task))
+                await asyncio.sleep(0.05)
+                self.assertFalse(runner.done())
+                await asyncio.wait_for(runner, 3)
+            self.assertIn(task.job_id, queue._store_wait)
+            self.assertEqual(log.get_all(), [])
+            self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 18, TARGET), 718)
+            calls = self.bot.tdl._run_command.await_count
+            with self.assertLogs(app.logger, 'WARNING'):
+                await queue._recover_copy_heads()
+        await queue._recover_copy_heads()
+        self.assertEqual(self.bot.tdl._run_command.await_count, calls)
+        self.assertFalse(queue.journal.restore())
+        self.assertEqual(log.dashboard_history(0)[1], 1)
+        self.assertTrue(await asyncio.to_thread(log.flush))
+
     async def test_edit_and_held_edit_recover_after_queue_write_lock(self):
         self.use_kurigram()
         self.bot.prepare_listener_cursors(1)

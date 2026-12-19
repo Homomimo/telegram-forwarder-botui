@@ -346,13 +346,23 @@ class TaskQueue:
         self._manual_receipt_timer = None
         self.admission_epoch = 0
 
-    def record_copy_result(self, task, unresolved, *, represented=None, already_review=False,
-                           delivery=None, pairs=None):
-        if not unresolved and delivery is not None and pairs:
-            # Persist the history update while the sending job still owns the receipts.
+    async def finish_copy(self, task, unresolved, delivery, pairs):
+        if not unresolved and pairs:
+            # Only retry the local receipt write. Keep the sending job until it is durable.
             delivery.members = pairs
-            self.bot.forward_log.add(task.link, task.target_chat_id, True,
-                                     target_message_id=pairs[min(pairs)], delivery=delivery)
+            for delay in (0.05, 0.2, None):
+                try:
+                    await asyncio.to_thread(self.bot.forward_log.add, task.link, task.target_chat_id, True,
+                                            target_message_id=pairs[min(pairs)], delivery=delivery)
+                except sqlite3.OperationalError as exc:
+                    if not sqlite_is_busy(exc) or delay is None:
+                        raise
+                    await asyncio.sleep(delay)
+                else:
+                    break
+        self.record_copy_result(task, unresolved)
+
+    def record_copy_result(self, task, unresolved, *, represented=None, already_review=False):
         if unresolved:
             if represented is None:
                 represented = self.journal.reviewed_copy_ids(task)
@@ -534,9 +544,15 @@ class TaskQueue:
                             received_at = received_at or task.created_at
                         elif not missing_receipt:
                             received_at = None
-                        self.bot.forward_log.confirm_copy(
-                            task, receipts, '回执恢复', received_at=received_at,
-                        )
+                        try:
+                            self.bot.forward_log.confirm_copy(task, receipts, '回执恢复', received_at=received_at)
+                        except sqlite3.OperationalError as exc:
+                            if not (startup and self.journal.ordered and sqlite_is_busy(exc)):
+                                raise
+                            if state == 'review' and not missing_receipt:
+                                raise
+                            self._park_copy(task, storage_error(exc))
+                            continue
                     # Rows are ordered by job ID, so legacy overlaps retain the first record.
                     scope = (task.source_chat_id, task.target_chat_id)
                     self.record_copy_result(task, unresolved, represented=reviewed_members.setdefault(scope, set()),
@@ -2359,9 +2375,9 @@ class ForwardLog:
             self._recover_history()
 
     @contextmanager
-    def _history_db(self):
+    def _history_db(self, *, timeout=5):
         self._pending_file.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self._pending_file)) as db, db:
+        with closing(sqlite3.connect(self._pending_file, timeout=timeout)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS pending('
                        'seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT UNIQUE, payload TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS cleared(through_id INTEGER NOT NULL)')
@@ -2557,7 +2573,8 @@ class ForwardLog:
             if operation_key:
                 row['operation_key'] = operation_key
             if success and delivery is not None and delivery.kind == '自动复制':
-                with self._history_db() as db:
+                # Never wait for a database lock while holding the shared in-memory state.
+                with self._history_db(timeout=0) as db:
                     if replay and db.execute('SELECT 1 FROM cleared_copies WHERE job_id=?',
                                              (delivery.job_id,)).fetchone():
                         return None
@@ -4321,7 +4338,7 @@ class TelegramBot:
                     async with self._monitor_db_lock:
                         self.monitor_message_map().remember(source_id, target_id, pairs, 'tdl:' + pairs.actor,
                                                             album_member=task.grouped_id is not None)
-                    self.task_queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
+                    await self.task_queue.finish_copy(task, [], delivery, pairs)
                 except Exception as exc:
                     if not publishing:
                         raise
@@ -4380,7 +4397,7 @@ class TelegramBot:
                             {mid: uploaded_media_key(media[mid]) for mid in pairs}, album_member=task.grouped_id is not None)
                         unknown = [mid for mid in ids if mappings.copy_state(source_id, mid, target_id)
                                    != TaskStatus.COMPLETED]
-                    self.task_queue.record_copy_result(task, unknown, delivery=delivery, pairs=pairs)
+                    await self.task_queue.finish_copy(task, unknown, delivery, pairs)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -4639,7 +4656,7 @@ class TelegramBot:
                 self.monitor_message_map().remember(source, target, pairs, f'tdl:{pairs.actor}',
                                                     album_member=whole_album)
                 self.confirm_alert_delivery(task, pairs)
-            queue.record_copy_result(task, [], delivery=delivery, pairs=pairs)
+            await queue.finish_copy(task, [], delivery, pairs)
         except sqlite3.Error as exc:
             if queue.journal.ordered:
                 raise
@@ -4998,7 +5015,7 @@ class TelegramBot:
                 except sqlite3.Error as exc:
                     raise CopyOutcomeUnknown('目标 ID 未能持久化，请核对后处理', confirmed_pairs=pairs) from exc
                 try:
-                    self.task_queue.record_copy_result(task, unknown, delivery=delivery, pairs=pairs)
+                    await self.task_queue.finish_copy(task, unknown, delivery, pairs)
                 except sqlite3.Error as exc:
                     raise CopyOutcomeUnknown('队列状态未能更新，将按已保存的消息映射逐条核对', confirmed_pairs=pairs) from exc
                 await self.task_queue.reconcile_early_edits(task, pairs)
