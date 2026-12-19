@@ -28,7 +28,8 @@ from datetime import datetime
 from enum import Enum
 from functools import partial
 
-from forward_records import Delivery, UNKNOWN, FAILED, MANUAL_TDL_ROUTE, counts as delivery_counts, post_url
+from forward_records import (Delivery, UNKNOWN, FAILED, MANUAL_TDL_ROUTE,
+                             confirmed_target_count, counts as delivery_counts, post_url)
 from channel_input import MAX_CHANNEL_ID, numeric_channel, parse_reference
 import manual_forward
 import relay_delivery
@@ -2595,8 +2596,7 @@ class ForwardLog:
             if start > cutoff and self._daily_success and self._daily_success[0] == key:
                 total = self._daily_success[1]
             else:
-                total = sum(1 for row in self.logs if row.get('success')
-                            and row['timestamp'] >= start and row['timestamp'] > cutoff)
+                total = confirmed_target_count(self.logs, start, cutoff)
                 self._daily_success = (key, total) if start > cutoff else None
             return self._recent(100, now), total
 
