@@ -527,11 +527,15 @@ class TaskQueue:
                     if not unresolved and receipts and all(
                             mid in receipts and receipts[mid] == m.get(task.source_chat_id, mid, task.target_chat_id)
                             for mid in self.bot.delivery_review.members(task)):
-                        # A sending row may have crashed before its first log write. A review
-                        # already had its chance to log, so never recreate a cleared review.
+                        # A temporary read failure can move sending to review before the first
+                        # history write. Retain the original receipt time, including across midnight.
+                        missing_receipt = (task.auto_tdl_attempt or {}).get('receipt_pending')
+                        if state == 'sending':
+                            received_at = received_at or task.created_at
+                        elif not missing_receipt:
+                            received_at = None
                         self.bot.forward_log.confirm_copy(
-                            task, receipts, '回执恢复',
-                            received_at=(received_at or task.created_at) if state == 'sending' else None,
+                            task, receipts, '回执恢复', received_at=received_at,
                         )
                     # Rows are ordered by job ID, so legacy overlaps retain the first record.
                     scope = (task.source_chat_id, task.target_chat_id)
@@ -2361,25 +2365,36 @@ class ForwardLog:
             db.execute('CREATE TABLE IF NOT EXISTS pending('
                        'seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT UNIQUE, payload TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS cleared(through_id INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS cleared_copies(job_id INTEGER PRIMARY KEY)')
             yield db
 
     def _recover_history(self):
         with self._history_db() as db:
-            self._cleared_through = db.execute('SELECT coalesce(max(through_id),0) FROM cleared').fetchone()[0]
+            cleared = db.execute('SELECT max(through_id) FROM cleared').fetchone()[0]
+            self._cleared_through = cleared or 0
             pending = db.execute('SELECT seq,record_id,payload FROM pending ORDER BY seq').fetchall()
         self._last_id = max(self._last_id, self._cleared_through)
+        # SQLite commits the clear before the JSON replacement. A crash between them
+        # must not expose old rows, including reconciliations queued during the clear.
+        old_count = len(self.logs)
+        if cleared is not None:
+            # New IDs are numeric and monotonic. Non-numeric legacy IDs predate any clear.
+            self.logs = [row for row in self.logs if re.fullmatch(r'[0-9]{1,20}', str(row['id']))
+                         and int(row['id']) > cleared]
         positions = {str(row['id']): i for i, row in enumerate(self.logs)}
         for seq, record_id, payload in pending:
+            self._pending_seq = seq
+            if int(record_id) <= self._cleared_through:
+                continue
             row = json.loads(payload)
             if not self._valid_row(row) or str(row['id']) != record_id:
                 raise ValueError('待补写的转发记录不完整，请核对历史数据库。')
-            self._pending_seq = seq
             if record_id in positions:
                 self.logs[positions[record_id]] = row
             else:
                 self.logs.append(row)
             self._last_id = max(self._last_id, int(record_id))
-        if pending:
+        if pending or len(self.logs) != old_count:
             self._version += 1
             self.flush()
 
@@ -2543,6 +2558,9 @@ class ForwardLog:
                 row['operation_key'] = operation_key
             if success and delivery is not None and delivery.kind == '自动复制':
                 with self._history_db() as db:
+                    if replay and db.execute('SELECT 1 FROM cleared_copies WHERE job_id=?',
+                                             (delivery.job_id,)).fetchone():
+                        return None
                     self._pending_seq = db.execute(
                         'INSERT OR REPLACE INTO pending(record_id,payload) VALUES(?,?)',
                         (record_id, json.dumps(row, ensure_ascii=False)),
@@ -2632,27 +2650,38 @@ class ForwardLog:
             with self._state_lock:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError
+                if not self.writable:
+                    return False
                 boundary = self._version
                 old_count = len(self.logs)
                 through = self._last_id
-            if not self._save([]):
-                return False
-            durable = self._sync_directory()
-            with self._state_lock:
-                # Only retire IDs present at the start of this clear. New additions
-                # may have arrived while the empty JSON snapshot was being written.
+                copies = [(row['job_id'],) for row in self.logs
+                          if row.get('kind') == '自动复制' and type(row.get('job_id')) is int]
+            try:
                 with self._history_db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError
+                    db.executemany('INSERT OR IGNORE INTO cleared_copies VALUES(?)', copies)
                     db.execute('DELETE FROM pending WHERE cast(record_id AS INTEGER)<=?', (through,))
                     db.execute('DELETE FROM cleared')
                     db.execute('INSERT INTO cleared VALUES(?)', (through,))
+            except (OSError, sqlite3.Error):
+                logger.exception('清空转发历史未提交，原记录已保留')
+                return False
+            visible = self._save([])
+            durable = visible and self._sync_directory()
+            with self._state_lock:
                 self._cleared_through = through
                 # Keep additions accepted during the clear. A later writer takes a fresh snapshot.
                 # With the disk lock held, reconciliation can replace rows but only new IDs append.
                 self.logs = self.logs[old_count:]
                 self._daily_success = None
                 self._saved = boundary if self.logs else self._version
+                if not visible:
+                    self._saved = -1  # Retry replacing the stale snapshot on flush.
                 self._sync_pending = self.write_failed = not durable
-            return True
+            return durable
 
 
 class MonitorMessageMap:
@@ -5555,7 +5584,7 @@ class TelegramBot:
                     await respond("❌ /flog clear 不接受其他参数，历史未清除")
                     return True
                 ok = await asyncio.to_thread(self.forward_log.clear)
-                await respond("🗑️ 已清除所有转发记录" if ok else "⚠️ 历史文件未清除，请检查服务日志")
+                await respond("🗑️ 已清除所有转发记录" if ok else "⚠️ 转发记录清空未完全确认，请刷新记录并检查服务日志")
                 return True
 
             positive = r'[1-9][0-9]{0,19}'

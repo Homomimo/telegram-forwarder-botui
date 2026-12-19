@@ -23,7 +23,7 @@ SESSIONS = web_sessions.SESSIONS
 DISPATCH_TIMEOUT = 15
 HISTORY_WRITE_ERRORS = {
     '/api/clear-download-history': '下载记录暂时无法清理，请稍后重试。',
-    '/api/clear-forward-history': '转发记录暂时无法清空，请稍后重试。',
+    '/api/clear-forward-history': '转发记录清空未完全确认，请刷新记录并检查服务日志。',
 }
 
 

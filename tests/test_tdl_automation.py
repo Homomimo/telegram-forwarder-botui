@@ -952,6 +952,32 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(log.flush))
         self.assertEqual(len(ForwardLog(log.log_file).get_all()), 1)
 
+    async def test_startup_receipt_retry_backfills_once_and_respects_clear(self):
+        self.bot.tdl._run_command = AsyncMock(side_effect=AssertionError("unexpected TDL invocation"))
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        queue = self.bot.task_queue
+        task = self.task([26])
+        command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, {26: 123})
+        queue.journal.save(task, 'sending')
+        self.bot.monitor_message_map().reserve(SOURCE, TARGET, [26], nonces={26: 123})
+        self.reply(command)
+        with patch.object(relay_delivery, 'read_receipts', side_effect=relay_delivery.ReceiptUnavailable('busy')):
+            queue._restore()
+        self.assertEqual(log.get_all(), [])
+        with patch.object(queue.journal, 'discard', side_effect=sqlite3.OperationalError('busy')):
+            with self.assertLogs(app.logger, 'WARNING'):
+                await queue._recover_copy_heads()
+                await queue._recover_copy_heads()
+        self.assertEqual(log.dashboard_history(0)[1], 1)
+        self.assertEqual(len(log.get_all()), 1)
+        self.assertTrue(await asyncio.to_thread(log.clear))
+        self.bot.forward_log = ForwardLog(log.log_file)
+        await queue._recover_copy_heads()
+        self.assertEqual(self.bot.forward_log.get_all(), [])
+        self.assertFalse(queue.journal.restore())
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 26, TARGET), 726)
+        self.bot.tdl._run_command.assert_not_awaited()
+
     async def test_verified_history_survives_snapshot_failure_without_replaying_a_send(self):
         log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
         task = self.task([26])
