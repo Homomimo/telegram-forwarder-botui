@@ -210,6 +210,57 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([cmd[cmd.index('--relay-edit-target') + 1] for cmd in edits], ['710', '711'])
         self.assertFalse(self.bot.admission_alerts.snapshot()['pending'])
 
+    async def test_held_edits_recover_independently_after_promotion_failure(self):
+        self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        queue = self.bot.task_queue
+        pairs = {11: 711, 12: 712}
+        for mid in pairs:
+            await self.enqueue(self.event(mid), edited=True)
+            await self.process()
+        self.bot.monitor_message_map().remember(SOURCE, TARGET, pairs, 'tdl:42')
+        refresh = queue.refresh_deadline
+
+        def fail_second(task):
+            if task.message_ids == [12]:
+                raise sqlite3.OperationalError('deadline unavailable')
+            refresh(task)
+
+        with patch.object(queue, 'refresh_deadline', side_effect=fail_second), self.assertLogs(app.logger, 'WARNING'):
+            await queue.reconcile_early_edits(SimpleNamespace(source_chat_id=SOURCE, target_chat_id=TARGET), pairs)
+        self.assertEqual(queue._early_edit_count, 0)
+        self.assertEqual(len(queue._store_wait), 1)
+        self.assertIn((SOURCE, 11, TARGET), queue._edits)
+        await queue._recover_copy_heads()
+        self.assertFalse(queue._store_wait)
+        self.assertFalse(queue._early_retry)
+        self.assertEqual(len(queue._edits), 2)
+        await self.process()
+        await self.process()
+        self.assertFalse(queue.journal.restore())
+
+    async def test_broken_head_does_not_block_another_target(self):
+        queue = self.bot.task_queue
+        first = self.task([11])
+        later = self.task([12])
+        independent = self.task([13])
+        independent.target_chat_id = TARGET + 1
+        queue.journal.save(independent)
+        queue._store_wait.update({task.job_id: task for task in (first, later, independent)})
+        restore = queue._restore_rows
+
+        def fail_first(rows, *, startup):
+            if rows[0][0] == first.job_id:
+                raise sqlite3.OperationalError('receipt busy')
+            restore(rows, startup=startup)
+
+        with patch.object(queue, '_restore_rows', side_effect=fail_first), self.assertLogs(app.logger, 'WARNING'):
+            await queue._recover_copy_heads()
+        self.assertEqual(set(queue._store_wait), {first.job_id, later.job_id})
+        self.assertEqual([task.job_id for task in queue.queue._queue], [independent.job_id])
+        await queue._recover_copy_heads()
+        self.assertEqual(set(queue._store_wait), {later.job_id})
+
     async def test_duplicate_copy_cannot_swallow_edit_after_dispatch(self):
         user = self.use_kurigram()
         self.bot.prepare_listener_cursors(1)
