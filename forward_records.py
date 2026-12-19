@@ -63,6 +63,24 @@ def post_anchor(row, mid):
     return f'<a href="{url}">查看目标消息 {mid}</a>' if url else None
 
 
+def confirmed_target_count(rows, start, cutoff=float('-inf')):
+    targets = set()
+    for row in rows:
+        timestamp = row.get('timestamp', 0)
+        if timestamp < start or timestamp <= cutoff or row.get('kind') == '自动编辑':
+            continue
+        # Partial deliveries can have confirmed members even when the operation failed.
+        for _, mid in row.get('members') or ():
+            if mid > 0:
+                targets.add((row['to'], mid))
+        # Legacy records may only identify a single delivered message.
+        if 'members' not in row and row['success']:
+            mid = row.get('target_message_id')
+            if type(mid) is int and 0 < mid < 2**31:
+                targets.add((row['to'], mid))
+    return len(targets)
+
+
 def counts(row):
     if 'members' not in row:
         return '条数：旧版未记录'
@@ -90,8 +108,8 @@ def history_list(rows, page, *, labels=None):
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(1, min(pages, page))
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    today = sum(1 for row in rows if row['success'] and row.get('timestamp', 0) >= midnight)
-    text = [f'📝 转发记录 · 第 {page}/{pages} 页 · 共 {total} 次操作\n今日已转发 {today} 次（服务端时间）']
+    today = confirmed_target_count(rows, midnight)
+    text = [f'📝 转发记录 · 第 {page}/{pages} 页 · 共 {total} 次操作\n今日已送达 {today} 条目标消息（服务端时间）']
     buttons = []
     for row in rows[(page-1)*PAGE_SIZE:page*PAGE_SIZE]:
         source = row['from']

@@ -1421,15 +1421,22 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(state['today_forwarded'], 0)
             self.assertTrue({'queue', 'reviews', 'review_total'} <= state.keys())
             filters.update(compact='1', day_start=str(int(time.time()) - 1))
-            for expected in (0, 1):
+            for expected in (0, 6):
                 compact = await console.command('state', filters, owner=61)
                 self.assertTrue({'queue', 'reviews', 'review_total'}.isdisjoint(compact))
                 self.assertEqual(compact['tasks'], view)
                 self.assertEqual(compact['today_forwarded'], expected)
                 if not expected:
-                    bot.forward_log.add(f'https://t.me/c/{SOURCE}/1', TARGET, True)
+                    link = f'https://t.me/c/{SOURCE}/1'
+                    bot.forward_log.add(link, TARGET, True)  # No receipt.
+                    bot.forward_log.add(link, TARGET, True, target_message_id=101)
+                    album = app.Delivery('手动转发', 'Bot 发布', {1: 101, 2: 102, 3: 103}, album=True)
+                    bot.forward_log.add(link, TARGET, True, delivery=album)
+                    partial = app.Delivery('范围转发', 'Bot 发布', {4: 104, 5: 105, 6: 0, 7: -1})
+                    bot.forward_log.add(link, TARGET, False, delivery=partial)
+                    bot.forward_log.add(link, TARGET + 1, True, target_message_id=101)
             self.assertEqual(bot.forward_log.dashboard_history(int(time.time()) + 86400)[1], 0)
-            self.assertEqual(bot.forward_log.dashboard_history(int(filters['day_start']))[1], 1)
+            self.assertEqual(bot.forward_log.dashboard_history(int(filters['day_start']))[1], 6)
             self.assertTrue(bot.forward_log.clear())
             self.assertEqual(bot.forward_log.dashboard_history(int(filters['day_start']))[1], 0)
             filters.update(queue_status='waiting', queue_page='17')

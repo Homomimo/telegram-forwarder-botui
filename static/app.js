@@ -374,7 +374,7 @@ function renderQueue(view, mode = "full") {
 
 function metrics(tasks) {
   const cards = [
-    ["today", "今日已转发", "Send", "blue", s.today_forwarded],
+    ["today", "今日送达消息", "Send", "blue", s.today_forwarded],
     ["active", "执行中", "Activity", "green", tasks.counts.active],
     ["waiting", "等待中", "Clock3", "orange", tasks.counts.waiting],
     ["review", "待核对", "CircleAlert", "red", tasks.counts.review],
@@ -382,7 +382,7 @@ function metrics(tasks) {
   return `<div class="cards">${cards
     .map(
       ([key, label, icon, color, value]) =>
-        `<button class="metric ${queueStatus === key ? "selected" : ""}" data-act="${key === "today" ? "history" : "metric"}" data-id="${key}" style="--shade:var(--${color})" title="${key === "today" ? "按本地日期统计保留的成功转发记录" : "筛选" + label}">
+        `<button class="metric ${queueStatus === key ? "selected" : ""}" data-act="${key === "today" ? "history" : "metric"}" data-id="${key}" style="--shade:var(--${color})" title="${key === "today" ? "按本地日期统计已确认送达的目标消息条数" : "筛选" + label}">
       <span class="row"><span class="symbol">${ico(icon)}</span>${label}</span>
       <span class="spread"><strong>${value == null ? "—" : value.toLocaleString()}</strong><canvas data-series="${key}" class="spark" width="330" height="106" aria-hidden="true"></canvas></span>
     </button>`,
@@ -662,7 +662,7 @@ function draw() {
   } else if (page === "history") {
     const today = s.today_forwarded == null ? "—" : esc(s.today_forwarded.toLocaleString());
     body = card("最近 100 条转发记录",
-      `<p class="hint"><strong>今日已转发 ${today} 次</strong> · 按本地日期统计全部保留的成功记录</p>` + records(history),
+      `<p class="hint"><strong>今日已送达 ${today} 条目标消息</strong> · 按本地日期统计全部保留记录中的已确认消息</p>` + records(history),
       btn("clearForwardHistory", "清空转发记录…"));
   } else if (page === "mappings") {
     let content = mappingError ? `<p role="alert">${esc(mappingError)}</p>` : "";
