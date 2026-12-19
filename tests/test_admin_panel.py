@@ -385,8 +385,11 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.bot.channel_names.update({SOURCE: '素材<库>', TARGET: '归档频道'})
         rows = [dict(id=str(i), date='date', to=TARGET, success=True,
                      **{'from': f'https://t.me/c/{SOURCE}/{i}'}) for i in range(1, 13)]
+        rows[0].update(timestamp=time(), success=False)
+        rows[-1].update(timestamp=time())
         self.bot.forward_log.get_all.side_effect = lambda: list(rows)
         await self.text('/flog 2')
+        self.assertIn('今日已转发 1 次', self.page.raw_text)
         self.assertIn('#7　', self.page.raw_text)
         self.assertIn(f'源频道：素材&lt;库&gt;（{SOURCE}）', self.page.raw_text)
         rows.append(dict(rows[-1], id='13'))
@@ -395,7 +398,9 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         await self.click('⬅️ 返回记录'); self.assertIn('第 2/3 页', self.page.raw_text)
         self.assertNotIn('#8　', self.page.raw_text)
         await self.click('上一页'); self.assertNotIn('#13　', self.page.raw_text)
+        self.assertIn('今日已转发 1 次', self.page.raw_text)
         await self.click('🔄 刷新'); self.assertIn('#13　', self.page.raw_text)
+        self.assertIn('今日已转发 2 次', self.page.raw_text)
         await self.text('/flog id 1'); self.assertIn('#1　', self.page.raw_text)
         await self.click('⬅️ 返回记录'); self.assertIn('第 3/3 页', self.page.raw_text)
         rows.pop(0)
