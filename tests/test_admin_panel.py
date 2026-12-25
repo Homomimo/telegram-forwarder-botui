@@ -194,6 +194,16 @@ class PrivatePanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bot.task_queue.queue.empty())
         self.bot.do_forward.assert_not_awaited()
 
+    async def test_clone_media_switch_requires_confirmation(self):
+        self.bot.listener_engine = 'kurigram'
+        self.bot.set_clone_media_mode = Mock()
+        await self.text('/syncpace')
+        self.assertIn('媒体发送：自动选择', self.page.raw_text)
+        await self.click('切换到强制重新上传…')
+        self.bot.set_clone_media_mode.assert_not_called()
+        await self.click('确认切换')
+        self.bot.set_clone_media_mode.assert_called_once_with('upload', 'auto')
+
     async def test_listener_switch_requires_confirmation(self):
         self.bot.listener_engine = 'kurigram'
         self.bot.switch_listener = AsyncMock()

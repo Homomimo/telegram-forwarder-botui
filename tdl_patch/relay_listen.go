@@ -17,6 +17,7 @@ import (
 	"github.com/gotd/td/tgerr"
 	"github.com/spf13/cobra"
 
+	"github.com/iyear/tdl/core/forwarder"
 	"github.com/iyear/tdl/core/storage"
 	tclientcore "github.com/iyear/tdl/core/tclient"
 	"github.com/iyear/tdl/core/util/tutil"
@@ -144,31 +145,7 @@ func matchesReviewPost(src, dst *tg.Message) bool {
 }
 
 func reviewMedia(msg *tg.Message) string {
-	var kind string
-	var id int64
-	var spoiler bool
-	switch media := msg.Media.(type) {
-	case nil, *tg.MessageMediaWebPage:
-		if msg.Message != "" && msg.GroupedID == 0 {
-			return "text"
-		}
-	case *tg.MessageMediaPhoto:
-		if photo, ok := media.Photo.(*tg.Photo); ok && media.TTLSeconds == 0 {
-			kind, id, spoiler = "photo", photo.ID, media.Spoiler
-		}
-	case *tg.MessageMediaDocument:
-		if doc, ok := media.Document.(*tg.Document); ok && media.TTLSeconds == 0 {
-			kind, id, spoiler = "document", doc.ID, media.Spoiler
-		}
-	}
-	if id == 0 {
-		return ""
-	}
-	flag := "False"
-	if spoiler {
-		flag = "True"
-	}
-	return fmt.Sprintf("%s:%d:%s", kind, id, flag)
+	return forwarder.RelayMediaKey(msg)
 }
 
 // Use the same bounded album window as monitor_clone.read_members. An adjacent

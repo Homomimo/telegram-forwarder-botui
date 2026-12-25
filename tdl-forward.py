@@ -458,6 +458,7 @@ class TaskQueue:
                 if task.mode == 'monitor_copy':
                     m = self.bot.monitor_message_map()
                     received_at = None
+                    recovered_route = '回执恢复'
                     if task.auto_tdl_attempt and state in ('sending', 'review'):
                         try:
                             reserved = dict(task.auto_tdl_attempt['reserved'])
@@ -499,7 +500,10 @@ class TaskQueue:
                                     raise CopyOutcomeUnknown('TDL 回执与已保存的目标帖不一致')
                             if pairs:
                                 m.remember(task.source_chat_id, task.target_chat_id, new, f'tdl:{pairs.actor}',
+                                           pairs.source_keys, pairs.target_keys,
                                            album_member=task.grouped_id is not None)
+                                if pairs.route:
+                                    recovered_route = pairs.route + ' · 回执恢复'
                                 self.bot.confirm_alert_delivery(task, pairs)
                                 self.save_copy_receipts(task, pairs, state=state)
                                 received_at = pairs.received_at
@@ -545,7 +549,7 @@ class TaskQueue:
                         elif not missing_receipt:
                             received_at = None
                         try:
-                            self.bot.forward_log.confirm_copy(task, receipts, '回执恢复', received_at=received_at)
+                            self.bot.forward_log.confirm_copy(task, receipts, recovered_route, received_at=received_at)
                         except sqlite3.OperationalError as exc:
                             if not (startup and self.journal.ordered and sqlite_is_busy(exc)):
                                 raise
@@ -650,6 +654,7 @@ class TaskQueue:
         if maps.get(*task.edit_key) != mapped or sender.partition(':')[2] != str(actor):
             return
         if pairs:
+            self.bot.save_tdl_edit_result(task, mapped, pairs)
             self.bot.confirm_alert_delivery(task, mapped)
             self.journal.discard([task.job_id])
         elif not task.verify_edit:
@@ -3342,6 +3347,7 @@ class TelegramBot:
         self.tdl_monitor = None
         self._tdl_monitor_task = None
         self.listener_engine = None  # Standalone deployments retain the native Bot/user route.
+        self.clone_media_mode = 'auto'
         self._listener_change = None
         self._publisher_session = None
         self._publisher_id = None
@@ -3856,6 +3862,16 @@ class TelegramBot:
             since = self.route_since(source)
             journal.begin_channel_bootstrap(AUTOMATIC_CURSOR, source, min(now, since or now))
 
+    def set_clone_media_mode(self, mode, previous):
+        if not self.listener_engine or not self.console_data or mode not in ('auto', 'upload'):
+            raise ValueError('TDL 媒体发送方式无效。')
+        if previous != self.clone_media_mode:
+            raise ValueError('媒体发送方式已变化，请刷新后重新确认。')
+        if self._stopping or not self.task_queue.running:
+            raise ValueError('队列尚未就绪，请稍后重试。')
+        accounts.private_write(self.console_data / 'clone-media.json', mode)
+        self.clone_media_mode = mode
+
     async def switch_listener(self, engine, previous):
         if self.listener_engine is None or engine not in ('kurigram', 'tdl'):
             raise ValueError('监听引擎无效。')
@@ -4290,7 +4306,8 @@ class TelegramBot:
         # Only called after the per-member receipts and mappings have been confirmed.
         targets = [pairs[mid] for mid in sorted(pairs)]
         links = '\n'.join(target_post_ref(task.target_chat_id, mid, album_member=delivery.album) for mid in targets)
-        await self.report_monitor_status(f'✅ 自动复制成功 · 已发布 {len(targets)} 条消息\n{self.monitor_context(task)}\n目标帖：\n{links}')
+        route = f'\n{pairs.route}' if getattr(pairs, 'route', None) else ''
+        await self.report_monitor_status(f'✅ 自动复制成功 · 已发布 {len(targets)} 条消息{route}\n{self.monitor_context(task)}\n目标帖：\n{links}')
 
     async def clone_restricted_posts(self, task: ForwardTask, reserved: dict[int, int],
                                      client, source_peer, target_peer, delivery: Delivery) -> None:
@@ -4510,7 +4527,11 @@ class TelegramBot:
         # _run_command reaps the child before returning or raising. A timeout can
         # follow a successful RPC, so the caller still needs to inspect the receipt.
         try:
-            await self.tdl._run_command(command)
+            code, stdout, stderr = await self.tdl._run_command(command)
+            # A diagnostic may explain a missing intent, never override a receipt.
+            if code and any(reason in output for output in (stdout, stderr)
+                            for reason in ('relay source content is protected', 'relay album content is protected')):
+                task.auto_tdl_attempt['protected'] = True
         except Exception as exc:
             if any(process.returncode is None for process in self.tdl.active_processes):
                 raise CopyOutcomeUnknown('TDL 进程尚未退出，请核对目标帖') from exc
@@ -4643,8 +4664,11 @@ class TelegramBot:
             self._publisher_session = None
             async with self._monitor_db_lock:
                 self.monitor_message_map().release_rejected(source, target, reserved)
+                protected = task.auto_tdl_attempt.get('protected')
                 task.auto_tdl_attempt = None
                 task.send_started = False
+                if protected:
+                    raise ValueError('源帖已开启内容保护，未复制。请核对授权或跳过该帖。')
                 if task.retries < len(COPY_RETRY_DELAYS):
                     queue.retry_later(task, COPY_RETRY_DELAYS[task.retries], reason='TDL 发布前检查未通过')
                 else:
@@ -4652,8 +4676,10 @@ class TelegramBot:
             return
         try:
             queue.save_copy_receipts(task, pairs)
+            delivery.route = pairs.route or 'TDL Clone'
             async with self._monitor_db_lock:
                 self.monitor_message_map().remember(source, target, pairs, f'tdl:{pairs.actor}',
+                                                    pairs.source_keys, pairs.target_keys,
                                                     album_member=whole_album)
                 self.confirm_alert_delivery(task, pairs)
             await queue.finish_copy(task, [], delivery, pairs)
@@ -4662,7 +4688,6 @@ class TelegramBot:
                 raise
             raise CopyOutcomeUnknown('TDL 投递已确认，但未能保存映射', confirmed_pairs=pairs) from exc
         await queue.reconcile_early_edits(task, pairs)
-        delivery.route = 'TDL Clone'
         await self.report_copy_success(task, delivery, pairs)
         task.status = TaskStatus.COMPLETED
 
@@ -4715,23 +4740,38 @@ class TelegramBot:
         if pairs is None:
             self._publisher_session = None
             actor = task.auto_tdl_attempt['actor']
+            protected = task.auto_tdl_attempt.get('protected')
             task.auto_tdl_attempt = None
             task.send_started = False
-            if task.retries < 2:
+            if not protected and task.retries < 2:
                 queue.retry_later(task, 2 ** (task.retries + 1), reason='TDL 编辑前检查未通过')
                 return
+            reason = '源帖已开启内容保护，未编辑目标帖。' if protected else 'TDL 编辑前检查失败，未编辑目标帖。'
             # Only a missing durable send intent proves that this edit was never dispatched.
             if not task.verify_edit and not task.followup:
                 task.retry_safe = True
                 task.retry_edit_binding = [mapped, actor]
-                task.pause_reason = 'TDL 编辑前检查失败，未编辑目标帖。修复后可重试编辑。'
+                task.pause_reason = reason + '修复后可重试编辑。'
                 queue.journal.save(task, 'review')
                 task.delivery_recorded = True
-            raise ValueError('TDL 发布前检查失败，未编辑目标帖')
+            raise ValueError(reason)
+        self.save_tdl_edit_result(task, mapped, pairs)
         logger.info("已同步 TDL 频道编辑：任务=%s %s → %s/%s",
                     task.job_id, task.link, task.target_chat_id, mapped)
         self.confirm_alert_delivery(task, mapped)
         task.status = TaskStatus.COMPLETED
+
+    def save_tdl_edit_result(self, task, mapped, pairs):
+        mid = task.message_ids[0]
+        if mid in pairs.source_keys:
+            self.monitor_message_map().update_cloned_media_keys(
+                *task.edit_key, pairs.source_keys[mid], pairs.target_keys[mid])
+        if pairs.route:
+            delivery = Delivery('自动编辑', pairs.route, dict(pairs), source_channel=task.source_chat_id,
+                                job_id=task.job_id)
+            self.forward_log.add(task.link, task.target_chat_id, True, target_message_id=mapped,
+                                 delivery=delivery, operation_key=f'edit:{task.job_id}',
+                                 replay=True, received_at=pairs.received_at)
 
     async def process_monitor_task(self, task: ForwardTask) -> None:
         source_id, target_id = task.source_chat_id, task.target_chat_id

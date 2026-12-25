@@ -707,6 +707,46 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         user.get_messages.assert_awaited()
         self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 22, TARGET), 722)
 
+    async def test_protected_source_stops_before_send_without_reupload_retry(self):
+        user = self.use_kurigram()
+        self.bot.prepare_listener_cursors(1)
+        user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
+        self.bot.report_monitor_status = AsyncMock()
+        self.bot.tdl._run_command.side_effect = lambda cmd: (
+            (0, '{"actor":42}', '') if cmd[-1] == 'relay-identity'
+            else (1, '', 'relay source content is protected'))
+        await self.enqueue(self.event(23))
+        with self.assertLogs(app.logger, 'ERROR'):
+            task = await self.process()
+        self.assertIn('内容保护', task.error_msg)
+        self.assertFalse(task.send_started)
+        self.assertFalse(self.bot.task_queue._retry_timers)
+        self.assertIsNotNone(self.bot.task_queue.journal.review(task.job_id))
+
+    async def test_media_mode_only_changes_new_attempts_after_confirmation(self):
+        self.use_kurigram()
+        self.bot.task_queue.running = True
+        console = Console(self.bot, app, self.bot.console_data)
+        task = self.task([18])
+        command = relay_delivery.prepare_automatic_clone(self.bot, task, 42, {18: 123})
+        self.assertNotIn('--relay-upload', command)
+        request = dict(mode='upload', previous='auto', confirmed=True)
+        with self.assertRaises(ValueError):
+            await console.command('clone-media', dict(request, confirmed=False))
+        with self.assertRaises(ValueError):
+            await console.command('clone-media', dict(request, mode='unknown'))
+        await console.command('clone-media', request)
+        self.assertEqual(json.loads((self.bot.console_data / 'clone-media.json').read_text()), 'upload')
+        self.assertNotIn('--relay-upload', command)
+        next_command = relay_delivery.prepare_automatic_clone(self.bot, self.task([19]), 42, {19: 124})
+        self.assertIn('--relay-upload', next_command)
+        with self.assertRaises(ValueError):
+            await console.command('clone-media', request)
+        with patch.object(accounts, 'private_write', side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.bot.set_clone_media_mode('auto', 'upload')
+        self.assertEqual(self.bot.clone_media_mode, 'upload')
+
     async def test_listener_switch_keeps_progress_and_rejects_stale_confirmation(self):
         user = self.use_kurigram()
         queue = self.bot.task_queue
@@ -1054,6 +1094,35 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(log.clear))
         log.confirm_copy(review, {45: 745}, '管理员核验')
         self.assertEqual(log.get_all(), [])
+
+    async def test_clone_receipt_tracks_media_and_caption_without_counting_twice(self):
+        self.use_kurigram()
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        def publish(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            self.reply(command)
+            path = Path(command[command.index('--relay-receipt') + 1])
+            row = json.loads(path.read_text())
+            row.update(route='caption' if row['operation'] == 'edit' else 'rejected_reference',
+                       source_key='photo:100:False', target_key='photo:200:False')
+            path.write_text(json.dumps(row), 'ascii')
+            return 0, '', ''
+
+        self.bot.tdl._run_command.side_effect = publish
+        await self.enqueue(self.event(27))
+        await self.process()
+        self.assertEqual(self.bot.monitor_message_map().cloned_media_keys(SOURCE, 27, TARGET),
+                         ('photo:100:False', 'photo:200:False'))
+        await self.enqueue(self.event(27), edited=True)
+        await self.process()
+        command = self.bot.tdl._run_command.await_args.args[0]
+        self.assertEqual(command[command.index('--relay-media-pair') + 1], 'photo:100:False|photo:200:False')
+        records, count = log.dashboard_history(0)
+        self.assertEqual(count, 1)
+        self.assertIn('拒绝媒体引用', records[0]['route'])
+        self.assertIn('仅更新文案', records[1]['route'])
+        await asyncio.to_thread(log.flush)
 
     async def test_edit_uses_original_target_and_tdl_account(self):
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {27: 808}, 'tdl:42')

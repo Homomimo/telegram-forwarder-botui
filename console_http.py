@@ -168,6 +168,7 @@ class Console:
                 pairing=bot.pairing_state(),
                 accounts=accounts.summary(self.data),
                 listener_engine=bot.listener_engine,
+                clone_media_mode=bot.clone_media_mode,
                 listener_status=bot.automatic_listener_status(),
             )
             if not compact:
@@ -243,6 +244,10 @@ class Console:
             return {'id': int(identifier) if action == 'pause' else result,
                     'state': result if action == 'pause' else 'pending'}
         check(queue.running and not bot._stopping, "Bot 队列尚未就绪")
+        if op == "clone-media":
+            check(p.get("confirmed") is True, "请确认切换媒体发送方式")
+            bot.set_clone_media_mode(p.get("mode"), p.get("previous"))
+            return {"ok": True}
         if op == "listener-engine":
             check(p.get("confirmed") is True, "请确认切换监听引擎")
             await bot.switch_listener(p.get("engine"), p.get("previous"))
@@ -666,7 +671,7 @@ class Handler(BaseHTTPRequestHandler):
                       else self.server.console.dispatch(self.path[5:], p))
             self.reply(200, result if self.path in HISTORY_WRITE_ERRORS or self.path in (
                 "/api/preview-channel", "/api/clear-mappings", "/api/channel-pair", "/api/download-control",
-                "/api/listener-engine", "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/resolve-copy",
+                "/api/listener-engine", "/api/clone-media", "/api/sync-pacing", "/api/mapping-retention", "/api/clear-held-edit", "/api/resolve-copy",
                 "/api/queue-cleanup", "/api/retry-edit")
                        else {"id": result})
         except TimeoutError:

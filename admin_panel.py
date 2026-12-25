@@ -496,7 +496,7 @@ class AdminPanel:
             action = 'channels'
         s.in_channels = (action in ('channels', 'monitor', 'input:target', 'input:add', 'syncpace')
                          or action.startswith(('pairs:', 'pair:', 'remove:', 'del:', 'syncpace:',
-                                               'syncpace-targets:', 'syncpace-edit:', 'listener:')))
+                                               'syncpace-targets:', 'syncpace-edit:', 'listener:', 'clone-media:')))
         if action in ('home', 'cancel'):
             s.start_link = ''
             await self._screen(s, *self.home_view(), replace=s.result_receipt)
@@ -534,6 +534,13 @@ class AdminPanel:
             await self._mapping_retention_input(s, int(action.split(':')[1]))
         elif action == 'channels':
             await self._channels_view(s)
+        elif action in ('clone-media:auto', 'clone-media:upload'):
+            mode = action.partition(':')[2]
+            detail = ('自动选择会优先复用 Telegram 媒体引用。' if mode == 'auto' else
+                      '强制重新上传会使用服务器流量和临时磁盘空间。')
+            await self._confirm(s, ('clone-media', mode, self.bot.clone_media_mode),
+                                detail + '从下一次 TDL Clone 开始生效，仅修改文案时保留原媒体。',
+                                ok_label='确认切换', cancel_action='syncpace')
         elif action in ('listener:tdl', 'listener:kurigram'):
             engine = action.partition(':')[2]
             name = 'TDL' if engine == 'tdl' else 'Kurigram'
@@ -614,6 +621,10 @@ class AdminPanel:
         lines = ['自动同步设置']
         listener_rows = []
         if self.bot.listener_engine:
+            auto = self.bot.clone_media_mode == 'auto'
+            lines.append('媒体发送：' + ('自动选择' if auto else '强制重新上传'))
+            listener_rows.append([('切换到强制重新上传…', 'clone-media:upload') if auto else
+                                  ('切换到自动选择…', 'clone-media:auto')])
             lines.extend(('', f'监听状态：{self.bot.automatic_listener_status()}', '发布与编辑：TDL Clone',
                           '同一目标频道按原帖顺序发布，队首异常时暂停后续新帖。'))
             if self.bot.listener_engine == 'kurigram':
@@ -1790,6 +1801,16 @@ class AdminPanel:
             await result('配置已改变或操作已失效。未执行，请重新开始。')
             return
         s.command, s.expires = (), 0
+        if cmd[0] == 'clone-media':
+            try:
+                self.bot.set_clone_media_mode(cmd[1], cmd[2])
+                notice = '已更新媒体发送方式。'
+            except ValueError as exc:
+                notice = str(exc)
+            except OSError:
+                notice = '媒体设置保存失败，请检查数据卷。'
+            await self._sync_pacing_settings(s, notice=notice)
+            return
         if cmd[0] == 'listener':
             try:
                 await self.bot.switch_listener(cmd[1], cmd[2])

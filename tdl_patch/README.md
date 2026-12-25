@@ -1,6 +1,8 @@
 # Bundled TDL extension
 
-These changes to TDL are licensed under AGPL-3.0, as is upstream TDL. This is a modified version, identified as `0.20.4-relay6`.
+These changes to TDL are licensed under AGPL-3.0, as is upstream TDL. This is a modified version, identified as `0.20.4-relay7`.
+
+Relay tries reusable media references by default. `--relay-upload` forces a fresh upload for media changes. A typed file-reference rejection permits one fallback using the original publication intent and random IDs. `--relay-media-pair` carries the confirmed source and destination keys for caption-only edits. Optional receipt fields describe the route and per-member media identities.
 
 The read-only `relay-identity verify` command checks the publisher and compares the requested source and target messages when an administrator binds a post after losing a send receipt. It does not publish or edit messages.
 

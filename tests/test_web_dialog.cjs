@@ -67,6 +67,21 @@ test("listener switch confirms the displayed engine even if state refreshes", as
   assert.deepEqual(calls, [{ engine: "tdl", previous: "kurigram", confirmed: true }]);
 });
 
+test("clone mode confirms the displayed setting even after a refresh", async () => {
+  const calls = [];
+  const { select, context } = loadWorkbench(async (url, options) => {
+    if (url !== "/api/clone-media") return new Promise(() => {});
+    calls.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ ok: true }) };
+  });
+  vm.runInContext('notify = () => {}; refresh = async () => {}; s = { clone_media_mode: "auto" }; handlers.switchMedia();', context);
+  assert.match(select("#fields").innerHTML, /流量/);
+  assert.equal(calls.length, 0);
+  vm.runInContext('s.clone_media_mode = "upload";', context);
+  await select("#form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls, [{ mode: "upload", previous: "auto", confirmed: true }]);
+});
+
 test("queue cleanup previews selected counts before sending confirmation", async () => {
   const calls = [];
   const { select, context } = loadWorkbench(async (url, options) => {

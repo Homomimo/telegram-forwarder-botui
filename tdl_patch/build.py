@@ -76,6 +76,8 @@ edit('cmd/forward.go', '\treturn cmd\n', '''\tcmd.Flags().StringVar(&opts.RelayR
 \tcmd.Flags().IntVar(&opts.RelayEditTarget, "relay-edit-target", 0, "Web: edit this existing target message only")
 \tcmd.Flags().Int64Var(&opts.RelayActor, "relay-actor", 0, "Web: required original sending account")
 \tcmd.Flags().StringVar(&opts.RelayIntent, "relay-intent", "", "Web: durable marker created immediately before publishing")
+\tcmd.Flags().BoolVar(&opts.RelayUpload, "relay-upload", false, "Web: force media re-upload")
+\tcmd.Flags().StringVar(&opts.RelayMediaPair, "relay-media-pair", "", "Web: last confirmed source and target media keys")
 \treturn cmd
 ''')
 edit('app/forward/forward.go', '\t"github.com/gotd/td/telegram/peers"\n',
@@ -88,6 +90,8 @@ edit('app/forward/forward.go', '\tDesc   bool\n', '''\tDesc   bool
 \tRelayEditTarget int
 \tRelayActor int64
 \tRelayIntent string
+\tRelayUpload bool
+\tRelayMediaPair string
 ''')
 edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\tvar relay *forwarder.Relay
 \tif opts.RelayReceipt != "" {
@@ -100,14 +104,15 @@ edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\t
 \t\tfile, err := os.OpenFile(opts.RelayReceipt, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 \t\tif err != nil { return err }
 \t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(file))
-\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, IntentPath: opts.RelayIntent}
+\t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, IntentPath: opts.RelayIntent, ForceUpload: opts.RelayUpload}
+\t\trelay.MediaPair = opts.RelayMediaPair
 \t\tif opts.RelayIntent != "" {
 \t\t\tpublisher, err := c.Pool(1)
 \t\t\tif err != nil { return err }
 \t\t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(publisher))
 \t\t\trelay.Publisher = tg.NewClient(publisher)
 \t\t}
-\t} else if opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayIntent != "" {
+\t} else if opts.RelayUpload || opts.RelayMediaPair != "" || opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayIntent != "" {
 \t\treturn fmt.Errorf("web relay options require --relay-receipt")
 \t}
 \tfw := forwarder.New(forwarder.Options{
@@ -135,10 +140,17 @@ edit('core/forwarder/forwarder.go', '\t\tif err := f.forwardMessage(ctx, elem); 
      '\t\tif err := f.forwardMessage(ctx, elem); err != nil {\n\t\t\tif f.opts.Relay != nil { return err }\n')
 edit('core/forwarder/forwarder.go', '\tf.opts.Progress.OnAdd(elem)',
      '\tif f.opts.Relay != nil { if err := f.opts.Relay.Validate(elem, grouped); err != nil { return err } }\n\tf.opts.Progress.OnAdd(elem)')
+edit('core/forwarder/forwarder.go', '\t\treturn inputMedia, nil',
+     '''\t\tif relay := f.opts.Relay; relay != nil {
+            relay.recordMedia(msg, &tg.Message{Media: messageMedia})
+        }
+        return inputMedia, nil''')
 edit('core/forwarder/forwarder.go', '\tswitch elem.Mode() {',
      '\tif f.opts.Relay != nil && f.opts.Relay.EditTarget != 0 { return f.relayEdit(ctx, elem, convForwardedMedia) }\n\tswitch elem.Mode() {')
-edit('core/forwarder/forwarder.go', '(!protectedDialog(elem.From()) && !protectedMessage(msg)) || !photoOrDocument(msg.Media)',
-     '(f.opts.Relay == nil && !protectedDialog(elem.From()) && !protectedMessage(msg)) || !photoOrDocument(msg.Media)')
+edit('core/forwarder/forwarder.go', 'if (!protectedDialog(elem.From()) && !protectedMessage(msg)) || !photoOrDocument(msg.Media) {',
+     '''if relay := f.opts.Relay; relay != nil && photoOrDocument(msg.Media) {
+            if media := relay.reference(msg); media != nil { return media, nil }
+        } else if (!protectedDialog(elem.From()) && !protectedMessage(msg)) || !photoOrDocument(msg.Media) {''')
 edit('core/forwarder/forwarder.go', '\t\tif _, err := f.forwardClient(ctx, elem).MessagesSendMessage(ctx, req); err != nil {\n\t\t\treturn errors.Wrap(err, "send message")\n\t\t}\n\t\treturn nil',
      '\t\tupdates, err := f.forwardClient(ctx, elem).MessagesSendMessage(ctx, req)\n\t\tif err != nil { return errors.Wrap(err, "send message") }\n\t\treturn f.relaySent(elem, updates, []int{msg.ID}, []int64{req.RandomID})')
 edit('core/forwarder/forwarder.go', '\t\t\t\t\tlog.Debug("Can\'t convert forwarded media", zap.Error(err))',
@@ -165,6 +177,19 @@ for rpc in ('MessagesSendMessage', 'MessagesSendMultiMedia', 'MessagesSendMedia'
     indent = '\t\t\t\t' if rpc == 'MessagesSendMultiMedia' else '\t\t'
     send = f'{indent}updates, err := f.forwardClient(ctx, elem).{rpc}(ctx, req)\n{indent}if err != nil {{ return errors.Wrap(err, "'
     publish = f'{indent}updates, err := f.relayPublishClient(ctx, elem).{rpc}(ctx, req)\n'
+    if rpc != 'MessagesSendMessage':
+        # Replace only the rejected media. Keep the original request, random IDs and durable intent.
+        publish += indent + 'if f.opts.Relay.retryReference(err) {\n'
+        if rpc == 'MessagesSendMultiMedia':
+            publish += '''for i, msg := range grouped {
+                req.MultiMedia[i].Media, err = convForwardedMedia(msg)
+                if err != nil { return err }
+            }
+            if err := f.relayCheckAlbum(ctx, elem); err != nil { return err }
+            '''
+        else:
+            publish += 'req.Media, err = convForwardedMedia(elem.Msg())\nif err != nil { return err }\n'
+        publish += f'updates, err = f.relayPublishClient(ctx, elem).{rpc}(ctx, req)\n{indent}}}\n'
     edit('core/forwarder/forwarder.go', send,
          f'{indent}if err := f.relayBeforeSend(ctx, elem); err != nil {{ return err }}\n{publish}'
          f'{indent}if err != nil {{ return errors.Wrap(f.relayPublishError(err), "')
