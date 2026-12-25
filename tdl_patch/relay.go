@@ -27,6 +27,7 @@ type Relay struct {
 	IntentPath  string
 	Publisher   *tg.Client
 	ForceUpload bool
+	protected   bool
 	MediaPair   string
 	keys        map[int][2]string
 	route       string
@@ -69,6 +70,10 @@ func (r *Relay) recordMedia(source, target *tg.Message) {
 }
 
 func (r *Relay) reference(msg *tg.Message) tg.InputMediaClass {
+	if r.protected || protectedMessage(msg) {
+		r.route = "protected_upload"
+		return nil
+	}
 	if r.ForceUpload {
 		r.route = "upload"
 		return nil
@@ -220,9 +225,7 @@ type relayReceipt struct {
 }
 
 func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
-	if protectedDialog(elem.From()) || protectedMessage(elem.Msg()) {
-		return fmt.Errorf("relay source content is protected")
-	}
+	r.protected = protectedDialog(elem.From()) || protectedMessage(elem.Msg())
 	if elem.AsDryRun() || elem.Mode() != ModeClone || elem.From().ID() == elem.To().ID() {
 		return fmt.Errorf("relay requires a real clone to a different channel")
 	}
@@ -241,7 +244,7 @@ func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
 		ids = nil
 		for _, m := range grouped {
 			if protectedMessage(m) {
-				return fmt.Errorf("relay album content is protected")
+				r.protected = true
 			}
 			ids = append(ids, m.ID)
 		}
