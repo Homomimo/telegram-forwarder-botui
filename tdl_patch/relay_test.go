@@ -184,9 +184,15 @@ func (relayTestProgress) OnClone(Elem, ProgressState) {}
 func (relayTestProgress) OnDone(Elem, error)          {}
 
 func TestAutomaticRelayClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
+	for _, mode := range []string{"auto", "force", "expired", "lost", "protected", "rate"} {
+		t.Run(mode, func(t *testing.T) { checkAlbumRoute(t, mode) })
+	}
+}
+
+func checkAlbumRoute(t *testing.T, mode string) {
 	group := make([]*tg.Message, 0, 3)
 	for id := 41; id <= 43; id++ {
-		photo := &tg.Photo{ID: int64(id), DCID: 1, Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "m", Size: 4}}}
+		photo := &tg.Photo{ID: int64(id), DCID: 1, AccessHash: 88, FileReference: []byte("ref"), Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "m", Size: 4}}}
 		media := &tg.MessageMediaPhoto{}
 		media.SetPhoto(photo)
 		message := &tg.Message{ID: id, PeerID: &tg.PeerChannel{ChannelID: 11}, Message: fmt.Sprint(id)}
@@ -198,6 +204,7 @@ func TestAutomaticRelayClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
 	dir := t.TempDir()
 	intent := filepath.Join(dir, "intent")
 	uploads, sends := 0, 0
+	var original []int64
 	client := tg.NewClient(relayTestInvoker(func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
 		switch req := in.(type) {
 		case *tg.UploadGetFileRequest:
@@ -219,12 +226,27 @@ func TestAutomaticRelayClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
 			out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesMessages{Messages: messages}
 		case *tg.MessagesSendMultiMediaRequest:
 			sends++
+			if mode == "lost" {
+				return errors.New("response lost")
+			}
+			if mode == "rate" {
+				return tgerr.New(420, "FLOOD_WAIT_5")
+			}
+			if mode == "expired" && sends == 1 {
+				for _, item := range req.MultiMedia {
+					original = append(original, item.RandomID)
+				}
+				return tgerr.New(400, "FILE_REFERENCE_1_EXPIRED")
+			}
 			token, err := os.ReadFile(intent)
 			if err != nil || string(token) != "album" || len(req.MultiMedia) != len(group) {
 				return fmt.Errorf("invalid album send: intent=%q count=%d error=%v", token, len(req.MultiMedia), err)
 			}
 			var updates []tg.UpdateClass
 			for i, item := range req.MultiMedia {
+				if len(original) > 0 && item.RandomID != original[i] {
+					t.Fatal("changed random ID")
+				}
 				if item.Message != group[i].Message {
 					return fmt.Errorf("album caption out of order: %s", item.Message)
 				}
@@ -247,12 +269,34 @@ func TestAutomaticRelayClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
 		IntentPath: filepath.Join(dir, "missing", "intent")}
 	f := New(Options{Pool: relayTestPool{client}, Progress: relayTestProgress{}, Threads: 1, Relay: relay})
 
+	if mode == "protected" {
+		group[1].SetNoforwards(true)
+		if err := f.forwardMessage(t.Context(), elem, group...); err == nil || sends != 0 || uploads != 0 {
+			t.Fatal("protected member was not rejected")
+		}
+		return
+	}
 	if err := f.forwardMessage(t.Context(), elem, group...); !errors.Is(err, os.ErrNotExist) || sends != 0 {
 		t.Fatalf("send proceeded without persisted intent: sends=%d error=%v", sends, err)
 	}
 	relay.IntentPath = intent
-	if err := f.forwardMessage(t.Context(), elem, group...); err != nil || sends != 1 {
-		t.Fatalf("album clone failed: sends=%d error=%v", sends, err)
+	relay.ForceUpload = mode == "force"
+	err = f.forwardMessage(t.Context(), elem, group...)
+	if mode == "lost" || mode == "rate" {
+		if err == nil || sends != 1 || uploads != 0 {
+			t.Fatal("unexpected fallback")
+		}
+		return
+	}
+	wantSends, wantUploads := 1, 0
+	if mode == "expired" {
+		wantSends = 2
+	}
+	if mode != "auto" {
+		wantUploads = len(group)
+	}
+	if err != nil || sends != wantSends || uploads != wantUploads {
+		t.Fatalf("album clone failed: sends=%d uploads=%d error=%v", sends, uploads, err)
 	}
 }
 

@@ -1,6 +1,6 @@
 # Bundled TDL extension
 
-These changes to TDL are licensed under AGPL-3.0, as is upstream TDL. This is a modified version, identified as `0.20.4-relay6`.
+These changes to TDL are licensed under AGPL-3.0, as is upstream TDL. This is a modified version, identified as `0.20.4-relay7`.
 
 The read-only `relay-identity verify` command checks the publisher and compares the requested source and target messages when an administrator binds a post after losing a send receipt. It does not publish or edit messages.
 

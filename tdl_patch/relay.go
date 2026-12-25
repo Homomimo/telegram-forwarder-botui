@@ -13,18 +13,67 @@ import (
 
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+	"github.com/iyear/tdl/core/tmedia"
 	"github.com/iyear/tdl/core/util/tutil"
 )
 
 // Relay records only API-confirmed results. No history/time-window matching.
 type Relay struct {
-	File       *os.File
-	Token      string
-	Actor      int64
-	EditTarget int
-	Members    []int
-	IntentPath string
-	Publisher  *tg.Client
+	File        *os.File
+	Token       string
+	Actor       int64
+	EditTarget  int
+	Members     []int
+	IntentPath  string
+	Publisher   *tg.Client
+	ForceUpload bool
+	route       string
+	fallback    bool
+}
+
+func (r *Relay) reference(msg *tg.Message) tg.InputMediaClass {
+	if r.ForceUpload {
+		r.route = "upload"
+		return nil
+	}
+	if r.fallback {
+		return nil
+	}
+	media, ok := tmedia.ConvInputMedia(msg.Media)
+	if ok {
+		switch m := media.(type) {
+		case *tg.InputMediaPhoto:
+			id, valid := m.ID.(*tg.InputPhoto)
+			ok = valid && id.ID != 0 && id.AccessHash != 0 && len(id.FileReference) != 0
+		case *tg.InputMediaDocument:
+			id, valid := m.ID.(*tg.InputDocument)
+			ok = valid && id.ID != 0 && id.AccessHash != 0 && len(id.FileReference) != 0
+		default:
+			ok = false
+		}
+	}
+	if !ok {
+		r.route = "missing_reference"
+		return nil
+	}
+	if r.route == "" {
+		r.route = "reference"
+	}
+	return media
+}
+
+// Only a typed, definitive rejection can permit one more publication attempt.
+func (r *Relay) retryReference(err error) bool {
+	if r == nil || err == nil || r.ForceUpload || r.fallback || r.route != "reference" {
+		return false
+	}
+	rpc, ok := tgerr.As(err)
+	if !ok || rpc.Code != 400 || !rpc.IsOneOf("FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID", "FILEREF_UPGRADE_NEEDED") {
+		return false
+	}
+	r.fallback = true
+	r.route = "rejected_reference"
+	return true
 }
 
 func (f *Forwarder) relayPublishClient(ctx context.Context, elem Elem) *tg.Client {
@@ -55,7 +104,7 @@ func (f *Forwarder) relayPublishError(sendErr error) error {
 	return sendErr
 }
 
-func (f *Forwarder) relayBeforeSend(ctx context.Context, elem Elem) error {
+func (f *Forwarder) relayCheckAlbum(ctx context.Context, elem Elem) error {
 	relay := f.opts.Relay
 	if relay == nil {
 		return nil
@@ -79,6 +128,15 @@ func (f *Forwarder) relayBeforeSend(ctx context.Context, elem Elem) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (f *Forwarder) relayBeforeSend(ctx context.Context, elem Elem) error {
+	if err := f.relayCheckAlbum(ctx, elem); err != nil {
+		return err
+	}
+	if relay := f.opts.Relay; relay != nil && relay.IntentPath != "" {
 		file, err := os.OpenFile(relay.IntentPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			return err
@@ -112,9 +170,13 @@ type relayReceipt struct {
 	Source    int    `json:"source"`
 	Target    int    `json:"target"`
 	Operation string `json:"operation"`
+	Route     string `json:"route,omitempty"`
 }
 
 func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
+	if protectedDialog(elem.From()) || protectedMessage(elem.Msg()) {
+		return fmt.Errorf("relay source content is protected")
+	}
 	if elem.AsDryRun() || elem.Mode() != ModeClone || elem.From().ID() == elem.To().ID() {
 		return fmt.Errorf("relay requires a real clone to a different channel")
 	}
@@ -132,6 +194,9 @@ func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
 		sort.Slice(grouped, func(i, j int) bool { return grouped[i].ID < grouped[j].ID })
 		ids = nil
 		for _, m := range grouped {
+			if protectedMessage(m) {
+				return fmt.Errorf("relay album content is protected")
+			}
 			ids = append(ids, m.ID)
 		}
 	}
@@ -197,7 +262,8 @@ func (r *Relay) Write(elem Elem, sources, targets []int, operation string) error
 		if source <= 0 || targets[i] <= 0 {
 			return fmt.Errorf("invalid relay message ID")
 		}
-		v := relayReceipt{1, r.Token, r.Actor, elem.From().ID(), elem.To().ID(), source, targets[i], operation}
+		v := relayReceipt{Version: 1, Token: r.Token, Actor: r.Actor, From: elem.From().ID(),
+			To: elem.To().ID(), Source: source, Target: targets[i], Operation: operation, Route: r.route}
 		if err := json.NewEncoder(r.File).Encode(v); err != nil {
 			return err
 		}
@@ -247,7 +313,16 @@ func (f *Forwarder) relayEdit(ctx context.Context, elem Elem, convert func(*tg.M
 	if err := f.relayBeforeSend(ctx, elem); err != nil {
 		return err
 	}
-	if _, err = f.relayPublishClient(ctx, elem).MessagesEditMessage(ctx, req); err != nil && !tgerr.Is(err, "MESSAGE_NOT_MODIFIED") {
+	_, err = f.relayPublishClient(ctx, elem).MessagesEditMessage(ctx, req)
+	if r.retryReference(err) {
+		media, convertErr := convert(msg)
+		if convertErr != nil {
+			return convertErr
+		}
+		req.SetMedia(media)
+		_, err = f.relayPublishClient(ctx, elem).MessagesEditMessage(ctx, req)
+	}
+	if err != nil && !tgerr.Is(err, "MESSAGE_NOT_MODIFIED") {
 		return fmt.Errorf("edit existing message: %w", f.relayPublishError(err))
 	}
 	return r.Write(elem, []int{msg.ID}, []int{r.EditTarget}, "edit")
