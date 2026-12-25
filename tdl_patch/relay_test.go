@@ -233,7 +233,7 @@ func (relayTestProgress) OnClone(Elem, ProgressState) {}
 func (relayTestProgress) OnDone(Elem, error)          {}
 
 func TestAutomaticRelayClonesAlbumInOneSendAfterPersistingIntent(t *testing.T) {
-	for _, mode := range []string{"auto", "force", "expired", "lost", "protected", "rate"} {
+	for _, mode := range []string{"auto", "force", "expired", "lost", "protected", "protected_channel", "protected_force", "rate"} {
 		t.Run(mode, func(t *testing.T) { checkAlbumRoute(t, mode) })
 	}
 }
@@ -309,6 +309,11 @@ func checkAlbumRoute(t *testing.T, mode string) {
 	}))
 	manager := peers.Options{}.Build(client)
 	elem := relayTestElem{from: manager.Channel(&tg.Channel{ID: 11}), to: manager.Channel(&tg.Channel{ID: 22}), msg: group[0], grouped: true}
+	if mode == "protected_channel" {
+		channel := &tg.Channel{ID: 11}
+		channel.SetNoforwards(true)
+		elem.from = manager.Channel(channel)
+	}
 	file, err := os.Create(filepath.Join(dir, "album.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -318,18 +323,15 @@ func checkAlbumRoute(t *testing.T, mode string) {
 		IntentPath: filepath.Join(dir, "missing", "intent")}
 	f := New(Options{Pool: relayTestPool{client}, Progress: relayTestProgress{}, Threads: 1, Relay: relay})
 
-	if mode == "protected" {
+	if mode == "protected" || mode == "protected_force" {
 		group[1].SetNoforwards(true)
-		if err := f.forwardMessage(t.Context(), elem, group...); err == nil || sends != 0 || uploads != 0 {
-			t.Fatal("protected member was not rejected")
-		}
-		return
 	}
 	if err := f.forwardMessage(t.Context(), elem, group...); !errors.Is(err, os.ErrNotExist) || sends != 0 {
 		t.Fatalf("send proceeded without persisted intent: sends=%d error=%v", sends, err)
 	}
 	relay.IntentPath = intent
-	relay.ForceUpload = mode == "force"
+	uploads = 0
+	relay.ForceUpload = mode == "force" || mode == "protected_force"
 	err = f.forwardMessage(t.Context(), elem, group...)
 	if mode == "lost" || mode == "rate" {
 		if err == nil || sends != 1 || uploads != 0 {
@@ -346,6 +348,9 @@ func checkAlbumRoute(t *testing.T, mode string) {
 	}
 	if err != nil || sends != wantSends || uploads != wantUploads {
 		t.Fatalf("album clone failed: sends=%d uploads=%d error=%v", sends, uploads, err)
+	}
+	if (mode == "protected" || mode == "protected_channel" || mode == "protected_force") && relay.route != "protected_upload" {
+		t.Fatal("protected album did not use the upload route")
 	}
 }
 

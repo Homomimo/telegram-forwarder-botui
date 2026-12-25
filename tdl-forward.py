@@ -4527,11 +4527,7 @@ class TelegramBot:
         # _run_command reaps the child before returning or raising. A timeout can
         # follow a successful RPC, so the caller still needs to inspect the receipt.
         try:
-            code, stdout, stderr = await self.tdl._run_command(command)
-            # A diagnostic may explain a missing intent, never override a receipt.
-            if code and any(reason in output for output in (stdout, stderr)
-                            for reason in ('relay source content is protected', 'relay album content is protected')):
-                task.auto_tdl_attempt['protected'] = True
+            await self.tdl._run_command(command)
         except Exception as exc:
             if any(process.returncode is None for process in self.tdl.active_processes):
                 raise CopyOutcomeUnknown('TDL 进程尚未退出，请核对目标帖') from exc
@@ -4664,11 +4660,8 @@ class TelegramBot:
             self._publisher_session = None
             async with self._monitor_db_lock:
                 self.monitor_message_map().release_rejected(source, target, reserved)
-                protected = task.auto_tdl_attempt.get('protected')
                 task.auto_tdl_attempt = None
                 task.send_started = False
-                if protected:
-                    raise ValueError('源帖已开启内容保护，未复制。请核对授权或跳过该帖。')
                 if task.retries < len(COPY_RETRY_DELAYS):
                     queue.retry_later(task, COPY_RETRY_DELAYS[task.retries], reason='TDL 发布前检查未通过')
                 else:
@@ -4740,13 +4733,12 @@ class TelegramBot:
         if pairs is None:
             self._publisher_session = None
             actor = task.auto_tdl_attempt['actor']
-            protected = task.auto_tdl_attempt.get('protected')
             task.auto_tdl_attempt = None
             task.send_started = False
-            if not protected and task.retries < 2:
+            if task.retries < 2:
                 queue.retry_later(task, 2 ** (task.retries + 1), reason='TDL 编辑前检查未通过')
                 return
-            reason = '源帖已开启内容保护，未编辑目标帖。' if protected else 'TDL 编辑前检查失败，未编辑目标帖。'
+            reason = 'TDL 编辑前检查失败，未编辑目标帖。'
             # Only a missing durable send intent proves that this edit was never dispatched.
             if not task.verify_edit and not task.followup:
                 task.retry_safe = True

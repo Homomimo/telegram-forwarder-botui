@@ -75,6 +75,7 @@ class Delivered(dict):
 
 
 ROUTES = {
+    'protected_upload': '重新上传（源帖内容保护）',
     'text': '文字',
     'copy': '直接复制',
     'caption': '仅更新文案',

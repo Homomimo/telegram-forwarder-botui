@@ -707,21 +707,32 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         user.get_messages.assert_awaited()
         self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 22, TARGET), 722)
 
-    async def test_protected_source_stops_before_send_without_reupload_retry(self):
+    async def test_protected_source_upload_receipt_is_counted_once(self):
         user = self.use_kurigram()
         self.bot.prepare_listener_cursors(1)
         user._channel_updates[AUTOMATIC_CURSOR, SOURCE] = _ChannelUpdates(10, caught_up=True)
         self.bot.report_monitor_status = AsyncMock()
-        self.bot.tdl._run_command.side_effect = lambda cmd: (
-            (0, '{"actor":42}', '') if cmd[-1] == 'relay-identity'
-            else (1, '', 'relay source content is protected'))
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        def publish(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            self.reply(command)
+            path = Path(command[command.index('--relay-receipt') + 1])
+            row = json.loads(path.read_text())
+            row['route'] = 'protected_upload'
+            path.write_text(json.dumps(row), 'ascii')
+            return 0, '', ''
+        self.bot.tdl._run_command.side_effect = publish
         await self.enqueue(self.event(23))
-        with self.assertLogs(app.logger, 'ERROR'):
-            task = await self.process()
-        self.assertIn('内容保护', task.error_msg)
-        self.assertFalse(task.send_started)
+        task = await self.process()
+        self.assertEqual(task.status, app.TaskStatus.COMPLETED)
         self.assertFalse(self.bot.task_queue._retry_timers)
-        self.assertIsNotNone(self.bot.task_queue.journal.review(task.job_id))
+        self.assertFalse(self.bot.task_queue.journal.restore())
+        records, count = log.dashboard_history(0)
+        self.assertEqual(count, 1)
+        self.assertIn('源帖内容保护', records[0]['route'])
+        self.assertEqual(self.bot.monitor_message_map().get(SOURCE, 23, TARGET), 723)
+        await asyncio.to_thread(log.flush)
 
     async def test_media_mode_only_changes_new_attempts_after_confirmation(self):
         self.use_kurigram()
