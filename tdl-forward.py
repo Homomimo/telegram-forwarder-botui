@@ -3347,6 +3347,7 @@ class TelegramBot:
         self.tdl_monitor = None
         self._tdl_monitor_task = None
         self.listener_engine = None  # Standalone deployments retain the native Bot/user route.
+        self.clone_media_mode = 'auto'
         self._listener_change = None
         self._publisher_session = None
         self._publisher_id = None
@@ -3861,6 +3862,16 @@ class TelegramBot:
             since = self.route_since(source)
             journal.begin_channel_bootstrap(AUTOMATIC_CURSOR, source, min(now, since or now))
 
+    def set_clone_media_mode(self, mode, previous):
+        if not self.listener_engine or not self.console_data or mode not in ('auto', 'upload'):
+            raise ValueError('TDL 媒体发送方式无效。')
+        if previous != self.clone_media_mode:
+            raise ValueError('媒体发送方式已变化，请刷新后重新确认。')
+        if self._stopping or not self.task_queue.running:
+            raise ValueError('队列尚未就绪，请稍后重试。')
+        accounts.private_write(self.console_data / 'clone-media.json', mode)
+        self.clone_media_mode = mode
+
     async def switch_listener(self, engine, previous):
         if self.listener_engine is None or engine not in ('kurigram', 'tdl'):
             raise ValueError('监听引擎无效。')
@@ -4295,7 +4306,8 @@ class TelegramBot:
         # Only called after the per-member receipts and mappings have been confirmed.
         targets = [pairs[mid] for mid in sorted(pairs)]
         links = '\n'.join(target_post_ref(task.target_chat_id, mid, album_member=delivery.album) for mid in targets)
-        await self.report_monitor_status(f'✅ 自动复制成功 · 已发布 {len(targets)} 条消息\n{delivery.route}\n{self.monitor_context(task)}\n目标帖：\n{links}')
+        route = f'\n{pairs.route}' if getattr(pairs, 'route', None) else ''
+        await self.report_monitor_status(f'✅ 自动复制成功 · 已发布 {len(targets)} 条消息{route}\n{self.monitor_context(task)}\n目标帖：\n{links}')
 
     async def clone_restricted_posts(self, task: ForwardTask, reserved: dict[int, int],
                                      client, source_peer, target_peer, delivery: Delivery) -> None:
@@ -4515,7 +4527,11 @@ class TelegramBot:
         # _run_command reaps the child before returning or raising. A timeout can
         # follow a successful RPC, so the caller still needs to inspect the receipt.
         try:
-            await self.tdl._run_command(command)
+            code, stdout, stderr = await self.tdl._run_command(command)
+            # A diagnostic may explain a missing intent, never override a receipt.
+            if code and any(reason in output for output in (stdout, stderr)
+                            for reason in ('relay source content is protected', 'relay album content is protected')):
+                task.auto_tdl_attempt['protected'] = True
         except Exception as exc:
             if any(process.returncode is None for process in self.tdl.active_processes):
                 raise CopyOutcomeUnknown('TDL 进程尚未退出，请核对目标帖') from exc
@@ -4648,8 +4664,11 @@ class TelegramBot:
             self._publisher_session = None
             async with self._monitor_db_lock:
                 self.monitor_message_map().release_rejected(source, target, reserved)
+                protected = task.auto_tdl_attempt.get('protected')
                 task.auto_tdl_attempt = None
                 task.send_started = False
+                if protected:
+                    raise ValueError('源帖已开启内容保护，未复制。请核对授权或跳过该帖。')
                 if task.retries < len(COPY_RETRY_DELAYS):
                     queue.retry_later(task, COPY_RETRY_DELAYS[task.retries], reason='TDL 发布前检查未通过')
                 else:
@@ -4721,19 +4740,21 @@ class TelegramBot:
         if pairs is None:
             self._publisher_session = None
             actor = task.auto_tdl_attempt['actor']
+            protected = task.auto_tdl_attempt.get('protected')
             task.auto_tdl_attempt = None
             task.send_started = False
-            if task.retries < 2:
+            if not protected and task.retries < 2:
                 queue.retry_later(task, 2 ** (task.retries + 1), reason='TDL 编辑前检查未通过')
                 return
+            reason = '源帖已开启内容保护，未编辑目标帖。' if protected else 'TDL 编辑前检查失败，未编辑目标帖。'
             # Only a missing durable send intent proves that this edit was never dispatched.
             if not task.verify_edit and not task.followup:
                 task.retry_safe = True
                 task.retry_edit_binding = [mapped, actor]
-                task.pause_reason = 'TDL 编辑前检查失败，未编辑目标帖。修复后可重试编辑。'
+                task.pause_reason = reason + '修复后可重试编辑。'
                 queue.journal.save(task, 'review')
                 task.delivery_recorded = True
-            raise ValueError('TDL 发布前检查失败，未编辑目标帖')
+            raise ValueError(reason)
         self.save_tdl_edit_result(task, mapped, pairs)
         logger.info("已同步 TDL 频道编辑：任务=%s %s → %s/%s",
                     task.job_id, task.link, task.target_chat_id, mapped)

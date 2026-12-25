@@ -79,6 +79,7 @@ ROUTES = {
     'copy': '直接复制',
     'caption': '仅更新文案',
     'reference': '复用媒体引用',
+    'mixed': '复用引用并重新上传部分成员（媒体引用不完整）',
     'upload': '强制重新上传',
     'missing_reference': '重新上传（媒体引用不完整）',
     'rejected_reference': '重新上传（Telegram 拒绝媒体引用）',

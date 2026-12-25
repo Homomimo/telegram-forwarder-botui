@@ -90,11 +90,17 @@ func (r *Relay) reference(msg *tg.Message) tg.InputMediaClass {
 		}
 	}
 	if !ok {
-		r.route = "missing_reference"
+		if r.route == "reference" || r.route == "mixed" {
+			r.route = "mixed"
+		} else {
+			r.route = "missing_reference"
+		}
 		return nil
 	}
 	if r.route == "" {
 		r.route = "reference"
+	} else if r.route == "missing_reference" {
+		r.route = "mixed"
 	}
 	r.recordMedia(msg, msg)
 	return media
@@ -102,7 +108,7 @@ func (r *Relay) reference(msg *tg.Message) tg.InputMediaClass {
 
 // Only a typed, definitive rejection can permit one more publication attempt.
 func (r *Relay) retryReference(err error) bool {
-	if r == nil || err == nil || r.ForceUpload || r.fallback || r.route != "reference" {
+	if r == nil || err == nil || r.ForceUpload || r.fallback || (r.route != "reference" && r.route != "mixed") {
 		return false
 	}
 	rpc, ok := tgerr.As(err)

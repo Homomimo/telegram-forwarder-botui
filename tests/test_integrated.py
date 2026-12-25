@@ -487,6 +487,13 @@ class IntegratedTests(fixtures.MonitorHarness, unittest.IsolatedAsyncioTestCase)
             self.assertEqual({(row['type'], row['id']) for row in payload['tasks']['items']}, {('forward', own)})
             status, payload = await asyncio.to_thread(request, '/api/state?queue_filter=review&queue_page=42')
             self.assertEqual((status, payload['tasks']['page'], payload['tasks']['total']), (200, 1, 1))
+            self.assertEqual(payload['clone_media_mode'], 'auto')
+            with patch.object(bot, 'listener_engine', 'kurigram'), patch.object(queue, 'running', True):
+                change = dict(mode='upload', previous='auto', confirmed=True)
+                for options, expected in [({'session': False}, 401), ({'csrf_ok': False}, 403), ({}, 200), ({}, 400)]:
+                    status, _ = await asyncio.to_thread(request, '/api/clone-media', change, **options)
+                    self.assertEqual(status, expected)
+                self.assertEqual(bot.clone_media_mode, 'upload')
             status, _ = await asyncio.to_thread(request, '/api/state?queue_page=1&queue_page=2')
             self.assertEqual(status, 400)
             with patch.object(bot, 'resolve_copy', return_value='已处理') as resolve, patch.object(queue, 'running', True):

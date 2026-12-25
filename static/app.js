@@ -715,9 +715,12 @@ function draw() {
       `<tr><td>${esc(channelLabel(target))}</td><td>${secondsLabel(seconds)}</td><td>${btn("syncInterval", "设置间隔", "", target)}</td></tr>`
     );
     const nextListener = s.listener_engine === "kurigram" ? "TDL" : "Kurigram";
+    const autoMedia = s.clone_media_mode !== "upload";
     body += card("自动同步",
       (s.listener_engine ? `<div class="pair channel"><span>监听状态</span><div class="actions"><span>${esc(s.listener_status)}</span>${btn("switchListener", `切换到 ${nextListener} 监听`)}</div></div>` +
-        pair("发布与编辑", "TDL Clone") + '<p class="hint">同一目标频道按原帖顺序发布，队首异常时暂停后续新帖。</p>' : "") +
+        pair("发布与编辑", "TDL Clone") +
+        `<div class="pair channel"><span>媒体发送</span><div class="actions"><span>${autoMedia ? "自动选择" : "强制重新上传"}</span>${btn("switchMedia", autoMedia ? "切换到强制重新上传" : "切换到自动选择")}</div></div>` +
+        '<p class="hint">同一目标频道按原帖顺序发布，队首异常时暂停后续新帖。</p>' : "") +
       `<h3>频道发送间隔</h3><p class="hint">${syncSendHint}</p>` +
       table(["目标频道", "发送间隔", "操作"], intervals, "还没有设置目标频道。配置默认目标或频道配对后，就可以在这里设置发送间隔。") +
       `<h3>编辑等待时间</h3><div class="pair channel"><span>所有频道</span><div class="actions"><span>${secondsLabel(config.edit_window)}</span>${btn("editWindow", "设置编辑等待时间")}</div></div>` +
@@ -1417,6 +1420,17 @@ const handlers = {
   },
   addPair: () => editPair(),
   editPair,
+  switchMedia: () => {
+    const previous = s.clone_media_mode;
+    const mode = previous === "upload" ? "auto" : "upload";
+    const detail = mode === "auto" ? "优先复用 Telegram 媒体引用，引用不可用时尝试重新上传。" :
+      "下载媒体到服务器再上传，会使用额外的流量和临时磁盘空间。";
+    modal(mode === "auto" ? "切换到自动选择" : "切换到强制重新上传",
+      `<p>${detail}从下一次 TDL Clone 开始生效，仅修改文案时保留原媒体。</p>`, "确认切换", async () => {
+        await act("clone-media", { mode, previous, confirmed: true });
+        notify("已更新媒体发送方式。");
+      });
+  },
   switchListener: () => {
     const previous = s.listener_engine;
     const engine = previous === "kurigram" ? "tdl" : "kurigram";

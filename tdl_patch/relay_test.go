@@ -349,6 +349,30 @@ func checkAlbumRoute(t *testing.T, mode string) {
 	}
 }
 
+func TestDocumentReferenceAndFallbackGuards(t *testing.T) {
+	doc := &tg.Document{ID: 77, AccessHash: 11, FileReference: []byte("ref")}
+	msg := &tg.Message{ID: 42, Media: &tg.MessageMediaDocument{Document: doc, Spoiler: true}}
+	r := &Relay{}
+	ref, ok := r.reference(msg).(*tg.InputMediaDocument)
+	if !ok || !ref.Spoiler || r.keys[42][0] != "document:77:True" {
+		t.Fatal("document identity or spoiler lost")
+	}
+	for _, err := range []error{context.DeadlineExceeded, errors.New("FILE_REFERENCE_EXPIRED"),
+		tgerr.New(400, "CHAT_FORWARDS_RESTRICTED"), tgerr.New(403, "CHAT_WRITE_FORBIDDEN"), tgerr.New(420, "SLOWMODE_WAIT_12")} {
+		if r.retryReference(err) {
+			t.Fatalf("unsafe fallback for %v", err)
+		}
+	}
+	doc.FileReference = nil
+	if r.reference(msg) != nil || r.route != "mixed" {
+		t.Fatal("missing reference should re-upload only this member")
+	}
+	expired := tgerr.New(400, "FILE_REFERENCE_EXPIRED")
+	if !r.retryReference(expired) || r.retryReference(expired) {
+		t.Fatal("fallback must happen exactly once")
+	}
+}
+
 func TestAutomaticRelayOnlyRecordsExplicitRateLimitAsRejected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "intent")
 	f := New(Options{Relay: &Relay{IntentPath: path, Token: "attempt"}})

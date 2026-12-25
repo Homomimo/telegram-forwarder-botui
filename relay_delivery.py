@@ -95,6 +95,8 @@ async def clone(bot, task, channel, ids, target=None, actor=None, *, progress=No
     args, receipt, token = prepare_clone(
         bot.console_data, bot.tdl.tdl_path, {"id": task.job_id, "dest": dest}, request
     )
+    if bot.clone_media_mode == 'upload':
+        args.append('--relay-upload')
     if task.manual_meta is not None:
         task.manual_meta['tdl_attempt'] = dict(directory=receipt.parent.name, token=token,
                                                members=ids, source=channel, dest=dest)
@@ -135,6 +137,8 @@ def prepare_automatic_clone(bot, task, actor, reserved, *, edit_target=None):
     dest = bot.tdl.normalize_chat_id(task.target_chat_id)
     command, receipt, token = prepare_clone(bot.console_data, bot.tdl.tdl_path,
                                             {"id": task.job_id, "dest": dest}, request)
+    if bot.clone_media_mode == 'upload':
+        command.append('--relay-upload')
     if edit_target is not None:
         source_key, target_key = bot.monitor_message_map().cloned_media_keys(*task.edit_key)
         if source_key and target_key:
@@ -320,6 +324,9 @@ async def publish(bot, task, route, channel, batches, mark, delivery, *, progres
             bot.task_queue.journal.save(task, "sending")
             mark(dict.fromkeys(ids, UNKNOWN))
             pairs = await clone(bot, task, channel, ids, **options)
+            if getattr(pairs, 'route', None):
+                delivery.route = pairs.route
+                task.manual_meta['route'] = delivery.route
         mark(pairs)
         task.manual_meta.pop('tdl_attempt', None)
         confirmed += len(pairs)

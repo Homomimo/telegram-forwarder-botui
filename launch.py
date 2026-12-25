@@ -246,6 +246,11 @@ async def serve(data):
     bot.listener_engine = json.loads(preference.read_text('utf-8')) if preference.exists() else 'kurigram'
     if bot.listener_engine not in ('kurigram', 'tdl'):
         raise ValueError('listener.json 中的监听引擎无效')
+    preference = data / 'clone-media.json'
+    if preference.exists():
+        bot.clone_media_mode = json.loads(preference.read_text('utf-8'))
+        if bot.clone_media_mode not in ('auto', 'upload'):
+            raise ValueError('clone-media.json 中的媒体发送方式无效')
     bot.tdl_monitor = TDLMonitor(bot, data)
     bot.register_monitor_events(bot.tdl_monitor, tdl=True)
     if downloads := mounted_downloads():
