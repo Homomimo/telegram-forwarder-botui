@@ -99,6 +99,55 @@ func (e relayTestElem) AsSilent() bool   { return false }
 func (e relayTestElem) AsDryRun() bool   { return false }
 func (e relayTestElem) AsGrouped() bool  { return e.grouped }
 
+func TestCaptionEditChecksBothMediaKeysAndSpoiler(t *testing.T) {
+	for _, tc := range []struct {
+		target           int64
+		pair             string
+		spoiler, replace bool
+	}{
+		{9, "", false, false},
+		{99, "photo:9:False|photo:99:False", false, false},
+		{99, "photo:9:False|photo:99:False", true, true},
+		{100, "photo:9:False|photo:99:False", false, true},
+		{99, "photo:8:False|photo:99:False", false, true},
+	} {
+		target := &tg.Message{ID: 71, PeerID: &tg.PeerChannel{ChannelID: 22}, Media: &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: tc.target}}}
+		client := tg.NewClient(relayTestInvoker(func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+			switch req := in.(type) {
+			case *tg.MessagesGetHistoryRequest:
+				out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesMessages{Messages: []tg.MessageClass{target}}
+			case *tg.MessagesEditMessageRequest:
+				if (req.Media != nil) != tc.replace || req.ID != 71 || req.Message != "new" {
+					t.Fatalf("wrong edit: %+v", tc)
+				}
+				out.(*tg.UpdatesBox).Updates = &tg.Updates{}
+			default:
+				t.Fatalf("unexpected %T", in)
+			}
+			return nil
+		}))
+		manager := peers.Options{}.Build(client)
+		msg := &tg.Message{ID: 42, Message: "new", Media: &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: 9}, Spoiler: tc.spoiler}}
+		elem := relayTestElem{from: manager.Channel(&tg.Channel{ID: 11}), to: manager.Channel(&tg.Channel{ID: 22}), msg: msg}
+		file, err := os.CreateTemp(t.TempDir(), "receipt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := &Relay{File: file, Actor: 77, EditTarget: 71, MediaPair: tc.pair}
+		f := New(Options{Pool: relayTestPool{client}, Relay: r})
+		err = f.relayEdit(t.Context(), elem, func(*tg.Message) (tg.InputMediaClass, error) {
+			if !tc.replace {
+				t.Fatal("caption edit attempted to upload")
+			}
+			return &tg.InputMediaPhoto{}, nil
+		})
+		file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestRelayEditNeverSendsNewMessageAndKeepsTargetID(t *testing.T) {
 	for _, media := range []tg.InputMediaClass{nil, &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: 99}}} {
 		editCalls := 0

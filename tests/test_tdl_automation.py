@@ -1055,6 +1055,35 @@ class TDLAutomationTests(MonitorHarness, unittest.IsolatedAsyncioTestCase):
         log.confirm_copy(review, {45: 745}, '管理员核验')
         self.assertEqual(log.get_all(), [])
 
+    async def test_clone_receipt_tracks_media_and_caption_without_counting_twice(self):
+        self.use_kurigram()
+        log = self.bot.forward_log = ForwardLog(self.bot.console_data / 'history.json')
+        def publish(command):
+            if command[-1] == 'relay-identity':
+                return 0, '{"actor":42}', ''
+            self.reply(command)
+            path = Path(command[command.index('--relay-receipt') + 1])
+            row = json.loads(path.read_text())
+            row.update(route='caption' if row['operation'] == 'edit' else 'rejected_reference',
+                       source_key='photo:100:False', target_key='photo:200:False')
+            path.write_text(json.dumps(row), 'ascii')
+            return 0, '', ''
+
+        self.bot.tdl._run_command.side_effect = publish
+        await self.enqueue(self.event(27))
+        await self.process()
+        self.assertEqual(self.bot.monitor_message_map().cloned_media_keys(SOURCE, 27, TARGET),
+                         ('photo:100:False', 'photo:200:False'))
+        await self.enqueue(self.event(27), edited=True)
+        await self.process()
+        command = self.bot.tdl._run_command.await_args.args[0]
+        self.assertEqual(command[command.index('--relay-media-pair') + 1], 'photo:100:False|photo:200:False')
+        records, count = log.dashboard_history(0)
+        self.assertEqual(count, 1)
+        self.assertIn('拒绝媒体引用', records[0]['route'])
+        self.assertIn('仅更新文案', records[1]['route'])
+        await asyncio.to_thread(log.flush)
+
     async def test_edit_uses_original_target_and_tdl_account(self):
         self.bot.monitor_message_map().remember(SOURCE, TARGET, {27: 808}, 'tdl:42')
         task = self.task([27])

@@ -27,8 +27,45 @@ type Relay struct {
 	IntentPath  string
 	Publisher   *tg.Client
 	ForceUpload bool
+	MediaPair   string
+	keys        map[int][2]string
 	route       string
 	fallback    bool
+}
+
+func RelayMediaKey(msg *tg.Message) string {
+	var kind string
+	var id int64
+	var spoiler bool
+	switch media := msg.Media.(type) {
+	case nil, *tg.MessageMediaWebPage:
+		if msg.Message != "" && msg.GroupedID == 0 {
+			return "text"
+		}
+	case *tg.MessageMediaPhoto:
+		if photo, ok := media.Photo.(*tg.Photo); ok && media.TTLSeconds == 0 {
+			kind, id, spoiler = "photo", photo.ID, media.Spoiler
+		}
+	case *tg.MessageMediaDocument:
+		if doc, ok := media.Document.(*tg.Document); ok && media.TTLSeconds == 0 {
+			kind, id, spoiler = "document", doc.ID, media.Spoiler
+		}
+	}
+	if id == 0 {
+		return ""
+	}
+	flag := "False"
+	if spoiler {
+		flag = "True"
+	}
+	return fmt.Sprintf("%s:%d:%s", kind, id, flag)
+}
+
+func (r *Relay) recordMedia(source, target *tg.Message) {
+	if r.keys == nil {
+		r.keys = make(map[int][2]string)
+	}
+	r.keys[source.ID] = [2]string{RelayMediaKey(source), RelayMediaKey(target)}
 }
 
 func (r *Relay) reference(msg *tg.Message) tg.InputMediaClass {
@@ -59,6 +96,7 @@ func (r *Relay) reference(msg *tg.Message) tg.InputMediaClass {
 	if r.route == "" {
 		r.route = "reference"
 	}
+	r.recordMedia(msg, msg)
 	return media
 }
 
@@ -171,6 +209,8 @@ type relayReceipt struct {
 	Target    int    `json:"target"`
 	Operation string `json:"operation"`
 	Route     string `json:"route,omitempty"`
+	SourceKey string `json:"source_key,omitempty"`
+	TargetKey string `json:"target_key,omitempty"`
 }
 
 func (r *Relay) Validate(elem Elem, grouped []*tg.Message) error {
@@ -264,6 +304,15 @@ func (r *Relay) Write(elem Elem, sources, targets []int, operation string) error
 		}
 		v := relayReceipt{Version: 1, Token: r.Token, Actor: r.Actor, From: elem.From().ID(),
 			To: elem.To().ID(), Source: source, Target: targets[i], Operation: operation, Route: r.route}
+		v.SourceKey, v.TargetKey = r.keys[source][0], r.keys[source][1]
+		if v.Route == "" {
+			switch elem.Msg().Media.(type) {
+			case nil, *tg.MessageMediaWebPage:
+				v.Route = "text"
+			default:
+				v.Route = "copy"
+			}
+		}
 		if err := json.NewEncoder(r.File).Encode(v); err != nil {
 			return err
 		}
@@ -291,6 +340,9 @@ func (f *Forwarder) relayEdit(ctx context.Context, elem Elem, convert func(*tg.M
 		return fmt.Errorf("read edit target: %w", err)
 	}
 	req := &tg.MessagesEditMessageRequest{Peer: elem.To().InputPeer(), ID: r.EditTarget}
+	if target == nil || target.ID != r.EditTarget {
+		return fmt.Errorf("edit target is unavailable")
+	}
 	req.SetMessage(msg.Message)
 	req.SetEntities(msg.Entities)
 	switch msg.Media.(type) {
@@ -301,6 +353,12 @@ func (f *Forwarder) relayEdit(ctx context.Context, elem Elem, convert func(*tg.M
 			return fmt.Errorf("cannot remove existing target media by editing")
 		}
 	case *tg.MessageMediaPhoto, *tg.MessageMediaDocument:
+		sourceKey, targetKey := RelayMediaKey(msg), RelayMediaKey(target)
+		if sourceKey != "" && targetKey != "" && (sourceKey == targetKey || r.MediaPair == sourceKey+"|"+targetKey) {
+			r.recordMedia(msg, target)
+			r.route = "caption"
+			break
+		}
 		media, e := convert(msg)
 		if e != nil {
 			return e

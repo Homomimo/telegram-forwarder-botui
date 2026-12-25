@@ -77,6 +77,7 @@ edit('cmd/forward.go', '\treturn cmd\n', '''\tcmd.Flags().StringVar(&opts.RelayR
 \tcmd.Flags().Int64Var(&opts.RelayActor, "relay-actor", 0, "Web: required original sending account")
 \tcmd.Flags().StringVar(&opts.RelayIntent, "relay-intent", "", "Web: durable marker created immediately before publishing")
 \tcmd.Flags().BoolVar(&opts.RelayUpload, "relay-upload", false, "Web: force media re-upload")
+\tcmd.Flags().StringVar(&opts.RelayMediaPair, "relay-media-pair", "", "Web: last confirmed source and target media keys")
 \treturn cmd
 ''')
 edit('app/forward/forward.go', '\t"github.com/gotd/td/telegram/peers"\n',
@@ -90,6 +91,7 @@ edit('app/forward/forward.go', '\tDesc   bool\n', '''\tDesc   bool
 \tRelayActor int64
 \tRelayIntent string
 \tRelayUpload bool
+\tRelayMediaPair string
 ''')
 edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\tvar relay *forwarder.Relay
 \tif opts.RelayReceipt != "" {
@@ -103,13 +105,14 @@ edit('app/forward/forward.go', '\tfw := forwarder.New(forwarder.Options{', '''\t
 \t\tif err != nil { return err }
 \t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(file))
 \t\trelay = &forwarder.Relay{File: file, Token: opts.RelayToken, Actor: self.ID(), EditTarget: opts.RelayEditTarget, Members: opts.RelayMembers, IntentPath: opts.RelayIntent, ForceUpload: opts.RelayUpload}
+\t\trelay.MediaPair = opts.RelayMediaPair
 \t\tif opts.RelayIntent != "" {
 \t\t\tpublisher, err := c.Pool(1)
 \t\t\tif err != nil { return err }
 \t\t\tdefer multierr.AppendInvoke(&rerr, multierr.Close(publisher))
 \t\t\trelay.Publisher = tg.NewClient(publisher)
 \t\t}
-\t} else if opts.RelayUpload || opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayIntent != "" {
+\t} else if opts.RelayUpload || opts.RelayMediaPair != "" || opts.RelayEditTarget != 0 || opts.RelayActor != 0 || opts.RelayToken != "" || len(opts.RelayMembers) != 0 || opts.RelayIntent != "" {
 \t\treturn fmt.Errorf("web relay options require --relay-receipt")
 \t}
 \tfw := forwarder.New(forwarder.Options{
@@ -137,6 +140,11 @@ edit('core/forwarder/forwarder.go', '\t\tif err := f.forwardMessage(ctx, elem); 
      '\t\tif err := f.forwardMessage(ctx, elem); err != nil {\n\t\t\tif f.opts.Relay != nil { return err }\n')
 edit('core/forwarder/forwarder.go', '\tf.opts.Progress.OnAdd(elem)',
      '\tif f.opts.Relay != nil { if err := f.opts.Relay.Validate(elem, grouped); err != nil { return err } }\n\tf.opts.Progress.OnAdd(elem)')
+edit('core/forwarder/forwarder.go', '\t\treturn inputMedia, nil',
+     '''\t\tif relay := f.opts.Relay; relay != nil {
+            relay.recordMedia(msg, &tg.Message{Media: messageMedia})
+        }
+        return inputMedia, nil''')
 edit('core/forwarder/forwarder.go', '\tswitch elem.Mode() {',
      '\tif f.opts.Relay != nil && f.opts.Relay.EditTarget != 0 { return f.relayEdit(ctx, elem, convForwardedMedia) }\n\tswitch elem.Mode() {')
 edit('core/forwarder/forwarder.go', 'if (!protectedDialog(elem.From()) && !protectedMessage(msg)) || !photoOrDocument(msg.Media) {',

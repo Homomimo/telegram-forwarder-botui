@@ -135,6 +135,10 @@ def prepare_automatic_clone(bot, task, actor, reserved, *, edit_target=None):
     dest = bot.tdl.normalize_chat_id(task.target_chat_id)
     command, receipt, token = prepare_clone(bot.console_data, bot.tdl.tdl_path,
                                             {"id": task.job_id, "dest": dest}, request)
+    if edit_target is not None:
+        source_key, target_key = bot.monitor_message_map().cloned_media_keys(*task.edit_key)
+        if source_key and target_key:
+            command.extend(['--relay-media-pair', f'{source_key}|{target_key}'])
     task.auto_tdl_attempt = {
         "directory": receipt.parent.name, "token": token, "actor": actor,
         "reserved": list(reserved.items()), "edit_target": edit_target,

@@ -69,6 +69,20 @@ class Delivered(dict):
         super().__init__(mapping)
         self.actor = str(actor)
         self.received_at = received_at
+        self.source_keys = {}
+        self.target_keys = {}
+        self.route = None
+
+
+ROUTES = {
+    'text': '文字',
+    'copy': '直接复制',
+    'caption': '仅更新文案',
+    'reference': '复用媒体引用',
+    'upload': '强制重新上传',
+    'missing_reference': '重新上传（媒体引用不完整）',
+    'rejected_reference': '重新上传（Telegram 拒绝媒体引用）',
+}
 
 
 def read_receipts(path, token, channel, dest, members, target=None, actor=None):
@@ -104,7 +118,18 @@ def read_receipts(path, token, channel, dest, members, target=None, actor=None):
             sender = row["actor"]
         if set(result) != set(members) or not result:
             raise ValueError
-        return Delivered(result, sender, received_at=metadata.st_mtime)
+        delivered = Delivered(result, sender, received_at=metadata.st_mtime)
+        for row in rows:
+            # Metadata is optional. Older receipts still prove delivery.
+            source, target_key = row.get('source_key'), row.get('target_key')
+            if all(isinstance(key, str) and re.fullmatch(r'(photo|document):-?[1-9][0-9]*:(True|False)', key)
+                   for key in (source, target_key)):
+                delivered.source_keys[row['source']] = source
+                delivered.target_keys[row['source']] = target_key
+        route = rows[0].get('route')
+        if isinstance(route, str) and route in ROUTES and all(row.get('route') == route for row in rows):
+            delivered.route = 'TDL Clone · ' + ROUTES[route]
+        return delivered
     except OSError as e:
         if not isinstance(e, FileNotFoundError):
             raise ReceiptUnavailable("TDL 回执暂时无法读取，请勿直接重发") from e
